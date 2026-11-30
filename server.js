@@ -4939,13 +4939,14 @@ async function featureSettingsSave(patch) {
 // background images via POST /api/admin/bg-theme/upload.
 function bgThemesDefault() {
   return {
-    activeId: 'default',
+    activeId: 'green',
     at: new Date().toISOString(),
     themes: [
       { id: 'default', name: 'ដើម · Original', imageUrl: null, gradient: ['#e8f5f0', '#f2faf6', '#ffffff'], acc1: '#ff2d78', acc2: '#ff7a18', dark: false, ink: '#1f2937', muted: '#6b7280' },
       { id: 'sunset', name: 'ថ្ងៃលិច · Sunset', imageUrl: null, gradient: ['#ffe0b8', '#ffb08a', '#ff7e9d'], acc1: '#ff512f', acc2: '#dd2476', dark: false, ink: '#3d2b1f', muted: '#7a5a4a' },
       { id: 'ocean', name: 'សមុទ្រ · Ocean', imageUrl: null, gradient: ['#d6f0fa', '#a8e0f5', '#6ec6e8'], acc1: '#0288d1', acc2: '#26c6da', dark: false, ink: '#12303f', muted: '#4a6b7a' },
       { id: 'forest', name: 'ព្រៃ · Forest', imageUrl: null, gradient: ['#dcf5d0', '#a8e6a3', '#5ec98a'], acc1: '#11998e', acc2: '#38ef7d', dark: false, ink: '#17301f', muted: '#4f6b52' },
+      { id: 'green', name: 'បៃតង · Green', imageUrl: null, gradient: ['#04150b', '#0a2e1a', '#020a05'], acc1: '#22c55e', acc2: '#4ade80', dark: true, ink: '#e7f0ec', muted: '#9ca3af' },
       { id: 'midnight', name: 'រាត្រី · Midnight', imageUrl: null, gradient: ['#0f0c29', '#302b63', '#24243e'], acc1: '#7c3aed', acc2: '#ec4899', dark: true, ink: '#f3f4f6', muted: '#9ca3af' },
       { id: 'rose', name: 'ផ្កាកុលាប · Rose', imageUrl: null, gradient: ['#ffe3ee', '#fbc2eb', '#c5a3ff'], acc1: '#ec4899', acc2: '#8b5cf6', dark: false, ink: '#3a2233', muted: '#7a5a70' },
     ],
