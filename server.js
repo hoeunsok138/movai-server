@@ -5005,6 +5005,9 @@ async function bgThemesLoad() {
     if (!j || typeof j !== 'object') return bgThemesDefault();
     const v = bgThemesValidate({ activeId: j.activeId, themes: j.themes }, bgThemesDefault());
     if (!v.ok) return bgThemesDefault();
+    // If the stored list predates the Green theme (no 'green' id), it is
+    // stale — use the seed, which has Green as the active theme.
+    if (!v.themes.some((t) => t.id === 'green')) return bgThemesDefault();
     return { activeId: v.activeId, at: (typeof j.at === 'string' ? j.at : new Date().toISOString()), themes: v.themes };
   } catch (e) { return bgThemesDefault(); }
 }
