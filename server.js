@@ -5786,6 +5786,24 @@ function genRateCheck(email) {
   rec.count += 1;
   return { ok: true };
 }
+// Auto-Repair client-report throttle (2026-12-05): max 20 reports per
+// IP per minute — enough for a genuinely broken client retrying, low
+// enough to stop abuse. Same in-memory pattern as genRateCheck above.
+// (The global ipRateCheck 120/min guard still applies on top.)
+const REPAIR_REPORT_LIMIT_PER_MIN = 20;
+const REPAIR_REPORT_WINDOW_MS = 60 * 1000;
+const _repairReportRate = new Map();
+function repairReportRateCheck(ip) {
+  const now = Date.now();
+  const key = ip || 'unknown';
+  let rec = _repairReportRate.get(key);
+  if (!rec || (now - rec.windowStart) >= REPAIR_REPORT_WINDOW_MS) { rec = { count: 0, windowStart: now }; _repairReportRate.set(key, rec); }
+  if (rec.count >= REPAIR_REPORT_LIMIT_PER_MIN) {
+    return { ok: false, waitSec: Math.ceil((REPAIR_REPORT_WINDOW_MS - (now - rec.windowStart)) / 1000) };
+  }
+  rec.count += 1;
+  return { ok: true };
+}
 const GEN_THROTTLE_MS = 800;
 const GEN_THROTTLE_WAIT_MS = 20000;
 const _genLastCreate = new Map();
@@ -13722,6 +13740,60 @@ async function apiRoute(req, res, urlPath) {
     if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
     const limit = Math.min(Math.max(parseInt(new URL(req.url, 'http://localhost').searchParams.get('limit') || '200', 10) || 200, 1), 500);
     const list = await loadKvDoc('purchase-events', []);
+    const arr = Array.isArray(list) ? list : [];
+    return sendJSON(res, 200, { ok: true, events: arr.slice().reverse().slice(0, limit) });
+  }
+  // ---- Auto-Repair client reports (2026-12-05) ----
+  // POST /api/public/client-report — PUBLIC (no admin key). The website
+  // calls this when it auto-recovers from a problem (new version loaded,
+  // server down/recovered, frozen page, failed fetch) so the admin can
+  // see what the client fixed by itself. Body accepts ONLY
+  // {type, page, message, ts/timestamp, email} — anything else is
+  // stripped and never stored (no passwords, keys, tokens, long
+  // payloads). Types: version-update | server-down | server-recovered |
+  // freeze | fetch-failed. message is truncated to 500 chars.
+  // Rate-limited to 20 reports/IP/minute (repairReportRateCheck).
+  // Stored in kv_docs 'repair-log', capped at 2000 newest events —
+  // the same pattern as 'purchase-events' above. Never throws a 500:
+  // bad reports get a 400 and the server keeps running.
+  const REPAIR_REPORT_TYPES = ['version-update', 'server-down', 'server-recovered', 'freeze', 'fetch-failed'];
+  if (req.method === 'POST' && urlPath === '/api/public/client-report') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      try {
+        const ip = getClientIp(req);
+        const rl = repairReportRateCheck(ip);
+        if (!rl.ok) {
+          try { res.setHeader('Retry-After', String(rl.waitSec || 60)); } catch (e) {}
+          return sendJSON(res, 429, { ok: false, error: 'too_many_reports', message: 'Too many reports — please wait ' + (rl.waitSec || 60) + 's' });
+        }
+        const b = body && typeof body === 'object' ? body : {};
+        const type = typeof b.type === 'string' ? b.type.trim().toLowerCase().slice(0, 40) : '';
+        if (REPAIR_REPORT_TYPES.indexOf(type) < 0) return sendJSON(res, 400, { ok: false, error: 'bad_type', message: 'type must be one of: ' + REPAIR_REPORT_TYPES.join(', ') });
+        const page = typeof b.page === 'string' ? b.page.trim().slice(0, 120) : '';
+        const message = typeof b.message === 'string' ? b.message.trim().slice(0, 500) : '';
+        if (!message) return sendJSON(res, 400, { ok: false, error: 'bad_message', message: 'message is required' });
+        const email = normEmail(b.email);
+        const clientTs = (typeof b.ts === 'number' && b.ts > 0) ? b.ts : (typeof b.timestamp === 'number' && b.timestamp > 0 ? b.timestamp : null);
+        const ev = { id: 'rl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), type, page, message, email: email || '', ts: clientTs, at: new Date().toISOString(), ip: ip || '' };
+        const list = await loadKvDoc('repair-log', []);
+        const arr = Array.isArray(list) ? list : [];
+        arr.push(ev);
+        const capped = arr.length > 2000 ? arr.slice(arr.length - 2000) : arr;
+        await saveKvDoc('repair-log', capped, 'repair-log.json');
+        return sendJSON(res, 200, { ok: true });
+      } catch (e) {
+        return sendJSON(res, 400, { ok: false, error: 'bad_request', message: 'Could not record report' });
+      }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // GET /api/admin/repair-log?limit=200 — admin key required. Newest first.
+  // Same shape as GET /api/admin/purchase-events: {ok:true, events:[...]}.
+  if (req.method === 'GET' && urlPath === '/api/admin/repair-log') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    const limit = Math.min(Math.max(parseInt(new URL(req.url, 'http://localhost').searchParams.get('limit') || '200', 10) || 200, 1), 500);
+    const list = await loadKvDoc('repair-log', []);
     const arr = Array.isArray(list) ? list : [];
     return sendJSON(res, 200, { ok: true, events: arr.slice().reverse().slice(0, limit) });
   }
