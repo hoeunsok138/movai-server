@@ -5804,6 +5804,26 @@ function repairReportRateCheck(ip) {
   rec.count += 1;
   return { ok: true };
 }
+// Song-recovery check throttle (2026-12-06): max 10 checks per IP per
+// minute, plus a per-task 30s throttle in the endpoint itself (the
+// client calls it when it sees 1-of-2; the provider re-check must not
+// be hammered by polling). Same in-memory pattern as above.
+const SONG_RECOVERY_LIMIT_PER_MIN = 10;
+const SONG_RECOVERY_WINDOW_MS = 60 * 1000;
+const SONG_RECOVERY_TASK_MS = 30 * 1000;
+const _songRecoveryRate = new Map();
+const _songRecoveryLast = new Map(); // taskId -> {at, out}
+function songRecoveryRateCheck(ip) {
+  const now = Date.now();
+  const key = ip || 'unknown';
+  let rec = _songRecoveryRate.get(key);
+  if (!rec || (now - rec.windowStart) >= SONG_RECOVERY_WINDOW_MS) { rec = { count: 0, windowStart: now }; _songRecoveryRate.set(key, rec); }
+  if (rec.count >= SONG_RECOVERY_LIMIT_PER_MIN) {
+    return { ok: false, waitSec: Math.ceil((SONG_RECOVERY_WINDOW_MS - (now - rec.windowStart)) / 1000) };
+  }
+  rec.count += 1;
+  return { ok: true };
+}
 const GEN_THROTTLE_MS = 800;
 const GEN_THROTTLE_WAIT_MS = 20000;
 const _genLastCreate = new Map();
@@ -5903,6 +5923,7 @@ const sunoCallbacks = new Map();
 // so the status endpoint can recover it after a restart.
 const sunoStreamState = new Map();
 const sunoRecInfoCache = new Map(); // taskId -> {at, out} (12s throttle)
+const _sunoRecoveryRunning = new Set(); // taskIds with a recovery check in flight (2026-12-06)
 function sunoStreamKey(taskId) { return 'suno-stream:' + taskId; }
 // Per-song stream/audio URLs straight from a Suno payload (callback or
 // record-info). Unlike sunoSongsFromData this keeps stream_audio_url and
@@ -5912,7 +5933,13 @@ function sunoStreamSongsFromData(d) {
   const resp = (d && d.response) || {};
   const arr = Array.isArray(resp.sunoData) ? resp.sunoData : (Array.isArray(d && d.sunoData) ? d.sunoData : []);
   const taskId = typeof (d && d.taskId) === 'string' ? d.taskId : (typeof resp.taskId === 'string' ? resp.taskId : '');
-  return arr.filter((c) => c && ((typeof c.audio_url === 'string' && c.audio_url) || (typeof c.stream_audio_url === 'string' && c.stream_audio_url))).map((c) => ({
+  // Song-recovery (2026-12-06, loss point L4): a clip the provider lists
+  // but gives NO audio URL for used to be dropped here entirely, so the
+  // 2nd song vanished without a trace. Keep such clips in the state
+  // (with empty URLs) so the missing-song check can see them and report
+  // the true reason ("provider gave no audio URL for this clip").
+  // sunoStreamToSongs still filters URL-less songs out of responses.
+  return arr.filter((c) => c && (((typeof c.audio_url === 'string' && c.audio_url) || (typeof c.stream_audio_url === 'string' && c.stream_audio_url)) || (typeof c.id === 'string' && c.id) || (typeof c.audioId === 'string' && c.audioId) || (typeof c.title === 'string' && c.title))).map((c) => ({
     audioId: typeof c.id === 'string' ? c.id : (typeof c.audioId === 'string' ? c.audioId : ''),
     title: typeof c.title === 'string' ? c.title : '',
     image: typeof c.image_url === 'string' ? c.image_url : '',
@@ -5934,12 +5961,30 @@ function sunoStreamLyricsFromData(d) {
   if (typeof resp.lyric === 'string' && resp.lyric) return resp.lyric;
   return '';
 }
+// Song recovery (2026-12-06): every generation must produce 2 songs.
+// SUNO_EXPECTED_SONGS is that contract (the API v2 create response
+// already promises `songs: 2, expectedSongs: 2`).
+const SUNO_EXPECTED_SONGS = 2;
+// The provider's own failure text for a clip/task, from any of the
+// shapes the gateway returns. '' when the provider gave no reason —
+// callers must say that plainly, never invent a cause.
+function sunoFailReasonFromData(d) {
+  if (!d || typeof d !== 'object') return '';
+  var cands = [];
+  if (typeof d.errorMessage === 'string') cands.push(d.errorMessage);
+  if (d.data && typeof d.data.errorMessage === 'string') cands.push(d.data.errorMessage);
+  if (d.response && typeof d.response.errorMessage === 'string') cands.push(d.response.errorMessage);
+  if (typeof d.msg === 'string') cands.push(d.msg);
+  if (d.data && typeof d.data.msg === 'string') cands.push(d.data.msg);
+  for (var i = 0; i < cands.length; i++) { var s = String(cands[i]).trim(); if (s && s.toLowerCase() !== 'success') return s.slice(0, 200); }
+  return '';
+}
 // Merge a Suno payload into the streaming state. Returns {state, changed}.
 // Duplicate callbacks for the same taskId + Suno status are ignored
 // (changed=false) — the clip-level merge only adds what is new.
 function sunoStreamMerge(taskId, d, sunoStatus) {
   var st = sunoStreamState.get(taskId);
-  if (!st) { st = { taskId, status: 'generating', lyrics: '', songs: [], updatedAt: Date.now(), saveStarted: false, lastCbStatus: '' }; sunoStreamState.set(taskId, st); }
+  if (!st) { st = { taskId, status: 'generating', lyrics: '', songs: [], updatedAt: Date.now(), saveStarted: false, saveRunning: false, lastCbStatus: '', failReason: '', recoveryAttempted: false, recoveryLoggedMissing: false, recoveryLoggedRecovered: false, recoveryLoggedUnrecoverable: false }; sunoStreamState.set(taskId, st); }
   var changed = false;
   var clips = sunoStreamSongsFromData(d);
   var lyric = sunoStreamLyricsFromData(d);
@@ -5948,7 +5993,18 @@ function sunoStreamMerge(taskId, d, sunoStatus) {
     for (var i = 0; i < st.songs.length; i++) {
       var s = st.songs[i];
       if (s.audioId && c.audioId && s.audioId === c.audioId) return s;
-      if (!s.audioId && !c.audioId && s.title && c.title && s.title === c.title) return s;
+      if (!s.audioId && !c.audioId && s.title && c.title && s.title === c.title) {
+        // Song-recovery (2026-12-06, loss point L2): the two clips of
+        // one generation share the SAME title, so a title-only match is
+        // NOT identity — it used to collapse the 2nd clip into the 1st
+        // whenever both arrived without an audioId. Only title-match
+        // when no SAME-KIND URL proves they are different clips (an
+        // audio URL and a stream URL differ even for one clip, so only
+        // same-kind URLs count as proof).
+        var sameKindDiffers = (s.audioUrl && c.audioUrl && s.audioUrl !== c.audioUrl) || (s.streamAudioUrl && c.streamAudioUrl && s.streamAudioUrl !== c.streamAudioUrl);
+        if (sameKindDiffers) continue;
+        return s;
+      }
     }
     return null;
   }
@@ -5978,6 +6034,8 @@ function sunoStreamMerge(taskId, d, sunoStatus) {
     });
     if (!clips.length && !st.songs.length) { st.status = 'failed'; changed = true; }
   } else if (sunoStatus && sunoStatusIsFailed(sunoStatus)) {
+    var _fr = sunoFailReasonFromData(d);
+    if (_fr && st.failReason !== _fr) { st.failReason = _fr; changed = true; }
     if (st.status !== 'failed') { st.status = 'failed'; st.songs.forEach(function(x) { x.status = 'failed'; }); changed = true; }
   }
   if (sunoStatus && st.lastCbStatus !== sunoStatus) { st.lastCbStatus = sunoStatus; changed = true; }
@@ -5990,7 +6048,7 @@ function sunoStreamPersist(taskId) {
   try {
     var st = sunoStreamState.get(taskId);
     if (!st) return;
-    var clean = { taskId: st.taskId, status: st.status, lyrics: st.lyrics || '', songs: st.songs.map(function(x) { return { audioId: x.audioId, title: x.title, image: x.image || '', duration: x.duration || 0, streamAudioUrl: x.streamAudioUrl || '', audioUrl: x.audioUrl || '', permanentMp3Url: x.permanentMp3Url || '', status: x.status, taskId: x.taskId }; }), updatedAt: st.updatedAt };
+    var clean = { taskId: st.taskId, status: st.status, lyrics: st.lyrics || '', lastCbStatus: st.lastCbStatus || '', failReason: st.failReason || '', recoveryAttempted: !!st.recoveryAttempted, recoveryLoggedMissing: !!st.recoveryLoggedMissing, recoveryLoggedRecovered: !!st.recoveryLoggedRecovered, recoveryLoggedUnrecoverable: !!st.recoveryLoggedUnrecoverable, songs: st.songs.map(function(x) { return { audioId: x.audioId, title: x.title, image: x.image || '', duration: x.duration || 0, streamAudioUrl: x.streamAudioUrl || '', audioUrl: x.audioUrl || '', permanentMp3Url: x.permanentMp3Url || '', status: x.status, saveFailed: !!x.saveFailed, saveError: x.saveError || '', taskId: x.taskId }; }), updatedAt: st.updatedAt };
     saveKvDoc(sunoStreamKey(taskId), clean).catch(function() {});
   } catch (e) {}
 }
@@ -6005,7 +6063,7 @@ async function sunoStreamLoad(taskId) {
       // 'saving' doc must load with saveStarted=false — otherwise the
       // status endpoint never re-triggers the save and the task sits in
       // 'saving' forever. ('ready' stays true: nothing left to save.)
-      st = { taskId: doc.taskId, status: doc.status || 'generating', lyrics: doc.lyrics || '', songs: doc.songs, updatedAt: doc.updatedAt || Date.now(), saveStarted: (doc.status === 'ready'), lastCbStatus: '' };
+      st = { taskId: doc.taskId, status: doc.status || 'generating', lyrics: doc.lyrics || '', songs: doc.songs, updatedAt: doc.updatedAt || Date.now(), saveStarted: (doc.status === 'ready'), saveRunning: false, lastCbStatus: typeof doc.lastCbStatus === 'string' ? doc.lastCbStatus : '', failReason: typeof doc.failReason === 'string' ? doc.failReason : '', recoveryAttempted: !!doc.recoveryAttempted, recoveryLoggedMissing: !!doc.recoveryLoggedMissing, recoveryLoggedRecovered: !!doc.recoveryLoggedRecovered, recoveryLoggedUnrecoverable: !!doc.recoveryLoggedUnrecoverable };
       sunoStreamState.set(taskId, st);
       return st;
     }
@@ -6027,8 +6085,45 @@ function sunoStreamToSongs(state, preferFinal) {
     var url = x.permanentMp3Url || (preferFinal ? (x.audioUrl || x.streamAudioUrl) : (x.streamAudioUrl || x.audioUrl)) || '';
     var st = x.status || state.status || '';
     if (preferFinal && !x.permanentMp3Url) st = '';
-    return { url, title: x.title || '', image: x.image || '', duration: x.duration || 0, audioId: x.audioId || '', taskId: x.taskId || state.taskId || '', songStatus: st, streamAudioUrl: x.streamAudioUrl || '', audioUrl: x.audioUrl || '', permanentMp3Url: x.permanentMp3Url || '' };
+    return { url, title: x.title || '', image: x.image || '', duration: x.duration || 0, audioId: x.audioId || '', taskId: x.taskId || state.taskId || '', songStatus: st, streamAudioUrl: x.streamAudioUrl || '', audioUrl: x.audioUrl || '', permanentMp3Url: x.permanentMp3Url || '', saveFailed: !!x.saveFailed };
   }).filter(function(x) { return !!x.url; });
+}
+// Song recovery (2026-12-06): which songs of a task are missing, with
+// the TRUE reason taken from the state — never invented. [] when the
+// task has 2 ready songs. `onlyDefinitive` (used while the save is
+// still running) skips clips that may still become ready and clips
+// that never arrived at all, reporting only what is already certain
+// (a clip with no URL, or a clip the provider failed).
+function sunoMissingSongs(st, onlyDefinitive) {
+  if (!st || !Array.isArray(st.songs)) return [];
+  var ready = st.songs.filter(function (x) { return x && x.status === 'ready' && (x.permanentMp3Url || x.audioUrl || x.streamAudioUrl); });
+  if (ready.length >= SUNO_EXPECTED_SONGS) return [];
+  var out = [];
+  st.songs.forEach(function (x) {
+    if (!x) return;
+    if (x.status === 'ready' && (x.permanentMp3Url || x.audioUrl || x.streamAudioUrl)) return;
+    if (onlyDefinitive && (x.status === 'saving' || x.status === 'streaming' || x.status === 'generating') && (x.audioUrl || x.permanentMp3Url)) return;
+    var reason;
+    if (x.status === 'failed' && st.failReason) reason = 'provider reported this clip failed: ' + st.failReason;
+    else if (!x.audioUrl && !x.streamAudioUrl && !x.permanentMp3Url) reason = 'provider gave no audio URL for this clip';
+    else if (x.status === 'failed') reason = 'provider reported this clip failed; provider gave no reason';
+    else if (!x.audioUrl && !x.permanentMp3Url && x.streamAudioUrl) reason = 'provider never sent the final audio URL for this clip (only a preview); provider gave no reason';
+    else if (x.saveFailed) reason = 'permanent save failed: ' + (x.saveError || 'unknown error');
+    else if (x.status === 'saving' || x.status === 'streaming' || x.status === 'generating') reason = 'clip never finished — still ' + x.status + ' when the task ended; provider gave no reason';
+    else reason = 'provider gave no reason';
+    out.push({ audioId: x.audioId || '', title: x.title || '', reason: reason });
+  });
+  // Clips that never arrived in the state at all (provider sent < 2).
+  // Not definitive while the save is still running — a late clip may
+  // still arrive — so the filler is skipped in onlyDefinitive mode.
+  if (!onlyDefinitive) {
+    var absent = SUNO_EXPECTED_SONGS - st.songs.length;
+    var title0 = (st.songs[0] && st.songs[0].title) || '';
+    for (var i = 0; i < absent; i++) {
+      out.push({ audioId: '', title: title0, reason: 'only ' + st.songs.length + ' of 2 clips arrived from the provider; provider gave no reason' });
+    }
+  }
+  return out;
 }
 function sunoApiModel(m) {
   const s = String(m || '').trim().toLowerCase();
@@ -8233,24 +8328,283 @@ async function apiRoute(req, res, urlPath) {
   // URL, which the client's histStoreSongNow then saves), the task
   // becomes 'ready' and the client switches the player to the permanent
   // URL and enables Download.
-  async function sunoStreamSave(taskId) {
+  async function sunoStreamSave(taskId, opts) {
     var st = sunoStreamState.get(taskId);
-    if (!st || st.saveStarted) return;
+    if (!st || st.saveRunning) return;
+    // Song-recovery (2026-12-06, loss point L3): the old `saveStarted`
+    // gate meant a clip whose final URL arrived AFTER the save ran was
+    // never saved at all. Re-runs are now allowed whenever a clip is
+    // still unsaved; concurrent runs are still blocked by saveRunning.
+    var pending = st.songs.filter(function(x) { return x.audioUrl && !x.permanentMp3Url && x.status !== 'failed'; });
+    if (st.saveStarted && !pending.length) return;
     st.saveStarted = true;
+    st.saveRunning = true;
     try {
-      var pending = st.songs.filter(function(x) { return x.audioUrl && !x.permanentMp3Url && x.status !== 'failed'; });
       for (const x of pending) {
         try {
           const stored = await cloudinaryStoreSong(x.audioUrl, x.title || '');
-          if (stored && stored.mp3Url) { x.permanentMp3Url = stored.mp3Url; x.status = 'ready'; }
-          else { x.status = 'ready'; }
-        } catch (e) { try { console.error('[suno-stream] cloudinary save failed for ' + taskId + ': ' + String((e && e.message) || e).slice(0, 120)); } catch (e2) {} x.status = 'ready'; }
+          if (stored && stored.mp3Url) { x.permanentMp3Url = stored.mp3Url; x.status = 'ready'; x.saveFailed = false; x.saveError = ''; }
+          // Song-recovery (2026-12-06, loss point L1): a failed
+          // permanent save used to be silently marked 'ready' with no
+          // trace. The song stays playable via its provider URL (the
+          // client's histStoreSongNow is still the fallback), but the
+          // failure is now recorded on the song (saveFailed/saveError,
+          // persisted and exposed as saveFailed in the status
+          // response) so a later save re-run can retry it.
+          else { x.saveFailed = true; x.saveError = 'permanent save returned no file'; x.status = 'ready'; }
+        } catch (e) { try { console.error('[suno-stream] cloudinary save failed for ' + taskId + ': ' + String((e && e.message) || e).slice(0, 120)); } catch (e2) {} x.saveFailed = true; x.saveError = String((e && e.message) || e).slice(0, 120); x.status = 'ready'; }
       }
-      var allReady = st.songs.length > 0 && st.songs.every(function(x) { return x.status === 'ready' || x.status === 'failed'; });
+      // A clip with no final URL at all can never be saved — it must not
+      // block the task from becoming 'ready' (the missing-song check
+      // reports it instead of leaving the task stuck in 'saving').
+      var allReady = st.songs.length > 0 && st.songs.every(function(x) { return x.status === 'ready' || x.status === 'failed' || (!x.audioUrl && !x.permanentMp3Url); });
       if (allReady) st.status = 'ready';
       st.updatedAt = Date.now();
       sunoStreamPersist(taskId);
     } catch (e) {}
+    st.saveRunning = false;
+    // Terminal check (fire-and-forget, never blocks generation): when
+    // the task ended with fewer than 2 ready songs, detect it, log the
+    // true reason and try to recover the missing clip. Skipped when the
+    // recovery checker itself triggered this save (fromRecovery).
+    if (!opts || !opts.fromRecovery) {
+      try { sunoSongRecoveryCheck(taskId, '', 0).catch(function () {}); } catch (e) {}
+    }
+  }
+  // Append one event to the repair log (kv_docs 'repair-log', capped at
+  // 2000 newest) — the same pattern as POST /api/public/client-report.
+  // Never throws; the message is neutral ("the provider", never a brand
+  // name) because the admin log is user-visible.
+  async function appendRepairLog(type, fields) {
+    try {
+      var ev = { id: 'rl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), type: type, at: new Date().toISOString() };
+      if (fields && typeof fields === 'object') {
+        var _keys = Object.keys(fields);
+        for (var i = 0; i < _keys.length; i++) { var k = _keys[i]; if (k === 'id' || k === 'type' || k === 'at') continue; ev[k] = fields[k]; }
+      }
+      var list = await loadKvDoc('repair-log', []);
+      var arr = Array.isArray(list) ? list : [];
+      arr.push(ev);
+      await saveKvDoc('repair-log', arr.length > 2000 ? arr.slice(arr.length - 2000) : arr, 'repair-log.json');
+    } catch (e) {}
+  }
+  // Add recovered songs to a user's history_items (dedupe by audioId /
+  // URL first; only saves when something was actually added). The full
+  // history is loaded first, so saveHistory's delete pass cannot drop
+  // rows — same load-then-save pattern as the other history writers.
+  async function sunoRecoveryEnsureHistory(email, songs) {
+    try {
+      if (!email || !Array.isArray(songs) || !songs.length) return false;
+      var h = await loadHistory();
+      var arr = Array.isArray(h[email]) ? h[email] : [];
+      var changed = false;
+      for (var i = 0; i < songs.length; i++) {
+        var s = songs[i] || {};
+        var url = s.permanentMp3Url || s.audioUrl || s.url || '';
+        if (!url) continue;
+        var exists = false;
+        for (var j = 0; j < arr.length; j++) {
+          var it = arr[j] || {};
+          if ((s.audioId && it.id && it.id === s.audioId) || (it.src && it.src === url) || (it.url && it.url === url)) { exists = true; break; }
+        }
+        if (exists) continue;
+        arr.unshift({ id: s.audioId || ('task:' + (s.taskId || '')), title: s.title || '', src: url, url: url, audioId: s.audioId || '', taskId: s.taskId || '', ts: Date.now(), createdAt: new Date().toISOString() });
+        changed = true;
+      }
+      if (!changed) return false;
+      h[email] = arr;
+      await saveHistory(h);
+      return true;
+    } catch (e) { return false; }
+  }
+  // Song recovery (2026-12-06): detect a 1-of-2 terminal task, log the
+  // TRUE reason, re-fetch the missing clip from the provider's
+  // record-info endpoint, re-run the permanent save for it and add it
+  // to history_items (when an email is given). Returns
+  // {recovered, reason, songs, missing}. `waitSaveMs` bounds how long
+  // an on-demand call waits for a running save (0 = do not wait, just
+  // kick it). NEVER touches credits — no deduct/refund call exists
+  // anywhere in this path (verified by grep in the recovery test).
+  async function sunoSongRecoveryCheck(taskId, email, waitSaveMs) {
+    var em = typeof email === 'string' ? email : '';
+    var waitMs = typeof waitSaveMs === 'number' && waitSaveMs > 0 ? waitSaveMs : 0;
+    try {
+      var st = null;
+      try { st = await sunoStreamLoad(taskId); } catch (e) {}
+      if (!st) return { recovered: false, reason: 'task not found', songs: [], missing: [] };
+      var songs = [];
+      try { songs = sunoStreamToSongs(st, true); } catch (e) {}
+      var missingNow = [];
+      try { missingNow = sunoMissingSongs(st); } catch (e) {}
+      // On-demand only: retry the permanent save for a playable song
+      // whose earlier save failed (auto path skips this — the save just
+      // ran there, an immediate retry would almost certainly fail again).
+      // This runs BEFORE the complete check below, or a 2-ready task
+      // with a failed permanent save would never get its retry.
+      if (waitMs > 0 && st.songs.some(function (x) { return x && x.saveFailed && x.audioUrl && !x.permanentMp3Url; })) {
+        try { await Promise.race([sunoStreamSave(taskId, { fromRecovery: true }).catch(function () {}), new Promise(function (r) { setTimeout(function () { r(false); }, waitMs); })]); } catch (e) {}
+        try { st = await sunoStreamLoad(taskId); songs = sunoStreamToSongs(st, true); missingNow = sunoMissingSongs(st); } catch (e) {}
+      }
+      // Already complete (covers a 2nd clip that arrived late): if a
+      // missing song was logged before, record the recovery once.
+      if (!missingNow.length) {
+        if (st.recoveryLoggedMissing && !st.recoveryLoggedRecovered) {
+          st.recoveryLoggedRecovered = true;
+          try { sunoStreamPersist(taskId); } catch (e) {}
+          try { await appendRepairLog('song-recovered', { taskId: taskId, email: em, message: 'Both songs are ready for task ' + taskId + ' (' + songs.length + ' songs)', songs: songs.length }); } catch (e) {}
+        }
+        if (em) { try { await sunoRecoveryEnsureHistory(em, songs); } catch (e) {} }
+        return { recovered: false, reason: 'ok', songs: songs, missing: [] };
+      }
+      // A clip is still being saved — let the save finish first, then
+      // re-evaluate. Auto path: kick it and report the current state.
+      var savePending = st.songs.some(function (x) { return x && x.audioUrl && !x.permanentMp3Url && x.status !== 'failed' && x.status !== 'ready'; });
+      if (savePending) {
+        if (waitMs > 0) {
+          try { await Promise.race([sunoStreamSave(taskId).catch(function () {}), new Promise(function (r) { setTimeout(function () { r(false); }, waitMs); })]); } catch (e) {}
+          try { st = await sunoStreamLoad(taskId); songs = sunoStreamToSongs(st, true); missingNow = sunoMissingSongs(st); } catch (e) {}
+          savePending = !!st && st.songs.some(function (x) { return x && x.audioUrl && !x.permanentMp3Url && x.status !== 'failed' && x.status !== 'ready'; });
+          if (!savePending && missingNow.length) { /* fall through to the terminal check below */ }
+          else if (!savePending && !missingNow.length) {
+            if (em) { try { await sunoRecoveryEnsureHistory(em, songs); } catch (e) {} }
+            return { recovered: false, reason: 'ok', songs: songs, missing: [] };
+          } else {
+            return { recovered: false, reason: 'save still running — try again shortly', songs: songs, missing: missingNow };
+          }
+        } else {
+          try { sunoStreamSave(taskId).catch(function () {}); } catch (e) {}
+          return { recovered: false, reason: 'save still running — try again shortly', songs: songs, missing: missingNow };
+        }
+      }
+      // Terminal only from here: SUCCESS seen (or 'ready'/'saving'/'failed'
+      // status, which all imply the provider already answered). A task
+      // still generating/streaming is not missing anything yet.
+      var terminal = (st.lastCbStatus === 'SUCCESS' || st.status === 'ready' || st.status === 'saving' || st.status === 'failed');
+      if (!terminal || st.saveRunning) {
+        return { recovered: false, reason: 'generation still running', songs: songs, missing: [] };
+      }
+      if (st.status === 'failed') {
+        return { recovered: false, reason: st.failReason ? 'provider reported generation failed: ' + st.failReason : 'provider reported generation failed; provider gave no reason', songs: songs, missing: missingNow };
+      }
+      if (_sunoRecoveryRunning.has(taskId)) return { recovered: false, reason: 'recovery already running', songs: songs, missing: missingNow };
+      _sunoRecoveryRunning.add(taskId);
+      try {
+        // Log the detection ONCE, with the true reason from the state.
+        var miss0 = missingNow[0] || {};
+        var missTitle = miss0.title || '';
+        var missAudioId = miss0.audioId || '';
+        if (!st.recoveryLoggedMissing) {
+          st.recoveryLoggedMissing = true;
+          try { sunoStreamPersist(taskId); } catch (e) {}
+          try { await appendRepairLog('song-missing', { taskId: taskId, email: em, audioId: missAudioId, title: missTitle, reason: miss0.reason || 'provider gave no reason', message: 'Song missing for task ' + taskId + ': "' + missTitle + '" — ' + (miss0.reason || 'provider gave no reason') + ' (' + songs.length + ' of 2 songs ready)', songs: songs.length, missing: missingNow.length }); } catch (e) {}
+        }
+        // Auto path: one provider re-check per task. The on-demand
+        // endpoint may retry (the user explicitly asked).
+        if (!waitMs && st.recoveryAttempted) {
+          return { recovered: false, reason: (miss0.reason || 'provider gave no reason'), songs: songs, missing: missingNow };
+        }
+        st.recoveryAttempted = true;
+        try { sunoStreamPersist(taskId); } catch (e) {}
+        // Re-fetch the provider record for this task.
+        var keys = [];
+        try { keys = (await adminProviderKeyList('suno')).filter(function (e2) { return e2 && e2.endpoint; }); } catch (e) {}
+        if (!keys.length) {
+          var noKeyReason = 'no provider key or gateway endpoint configured on the server';
+          if (!st.recoveryLoggedUnrecoverable) {
+            st.recoveryLoggedUnrecoverable = true;
+            try { sunoStreamPersist(taskId); } catch (e) {}
+            try { await appendRepairLog('song-unrecoverable', { taskId: taskId, email: em, audioId: missAudioId, title: missTitle, reason: noKeyReason, message: 'Song could not be recovered for task ' + taskId + ' — ' + noKeyReason, songs: songs.length }); } catch (e) {}
+          }
+          return { recovered: false, reason: noKeyReason, songs: songs, missing: missingNow };
+        }
+        var rec = null;
+        var recErr = '';
+        try {
+          rec = await withProviderKeyRotation('suno', async function (k, endpoint) {
+            var ep = String(endpoint || '').replace(/\/+$/, '');
+            var r = await fetch(ep + '/api/v1/generate/record-info?taskId=' + encodeURIComponent(taskId), { headers: { 'Authorization': 'Bearer ' + k }, signal: AbortSignal.timeout(30000) });
+            var j = await r.json().catch(function () { return null; });
+            if (r.status === 401 || r.status === 403 || r.status === 429) throw rotErr('provider: ' + sunoErrText(j, 'HTTP ' + r.status), r.status);
+            var d = (j && j.data) || null;
+            if (!d || typeof d.status !== 'string') throw rotErr('provider: could not find this task', r.status);
+            return { status: String(d.status).toUpperCase(), data: d, errorMessage: (d && typeof d.errorMessage === 'string') ? d.errorMessage : '' };
+          }, '', keys);
+        } catch (e) { recErr = String((e && e.message) || e).slice(0, 200); }
+        if (!rec) {
+          var recFailReason = 'could not re-check with the provider: ' + (recErr || 'unknown error');
+          if (!st.recoveryLoggedUnrecoverable) {
+            st.recoveryLoggedUnrecoverable = true;
+            try { sunoStreamPersist(taskId); } catch (e) {}
+            try { await appendRepairLog('song-unrecoverable', { taskId: taskId, email: em, audioId: missAudioId, title: missTitle, reason: recFailReason, message: 'Song could not be recovered for task ' + taskId + ' — ' + recFailReason, songs: songs.length }); } catch (e) {}
+          }
+          return { recovered: false, reason: recFailReason, songs: songs, missing: missingNow };
+        }
+        if (sunoStatusIsFailed(rec.status)) {
+          if (rec.errorMessage) st.failReason = rec.errorMessage;
+          try { var fm = sunoStreamMerge(taskId, rec.data, rec.status); if (fm.changed) sunoStreamPersist(taskId); } catch (e) {}
+          var failReason = 'provider reports this task failed' + (rec.errorMessage ? ': ' + rec.errorMessage : '; provider gave no reason');
+          if (!st.recoveryLoggedUnrecoverable) {
+            st.recoveryLoggedUnrecoverable = true;
+            try { sunoStreamPersist(taskId); } catch (e) {}
+            try { await appendRepairLog('song-unrecoverable', { taskId: taskId, email: em, audioId: missAudioId, title: missTitle, reason: failReason, message: 'Song could not be recovered for task ' + taskId + ' — ' + failReason, songs: songs.length }); } catch (e) {}
+          }
+          try { st = await sunoStreamLoad(taskId); songs = sunoStreamToSongs(st, true); missingNow = sunoMissingSongs(st); } catch (e) {}
+          return { recovered: false, reason: failReason, songs: songs, missing: missingNow };
+        }
+        if (rec.status !== 'SUCCESS') {
+          return { recovered: false, reason: 'provider still reports the task as working', songs: songs, missing: missingNow };
+        }
+        // SUCCESS: merge the provider record, then re-run the permanent
+        // save for any clip that arrived (the save never re-runs itself
+        // from here — fromRecovery skips its own terminal hook).
+        try { var sm = sunoStreamMerge(taskId, rec.data, 'SUCCESS'); if (sm.changed) sunoStreamPersist(taskId); } catch (e) {}
+        try { st = await sunoStreamLoad(taskId); } catch (e) {}
+        var saveP = sunoStreamSave(taskId, { fromRecovery: true }).catch(function () {});
+        if (waitMs > 0) {
+          try { await Promise.race([saveP, new Promise(function (r) { setTimeout(function () { r(false); }, waitMs); })]); } catch (e) {}
+        } else {
+          try { await saveP; } catch (e) {}
+        }
+        try { st = await sunoStreamLoad(taskId); songs = sunoStreamToSongs(st, true); missingNow = sunoMissingSongs(st); } catch (e) {}
+        // The bounded wait expired while the save was still running
+        // (on-demand path only) — report that, never log unrecoverable.
+        var stillSaving = !!st && st.songs.some(function (x) { return x && x.audioUrl && !x.permanentMp3Url && x.status !== 'failed' && x.status !== 'ready'; });
+        if (stillSaving) return { recovered: false, reason: 'save still running — try again shortly', songs: songs, missing: missingNow };
+        if (!missingNow.length) {
+          if (!st.recoveryLoggedRecovered) {
+            st.recoveryLoggedRecovered = true;
+            try { sunoStreamPersist(taskId); } catch (e) {}
+            try { await appendRepairLog('song-recovered', { taskId: taskId, email: em, audioId: missAudioId, title: missTitle, reason: 'recovered from the provider record', message: 'Song recovered for task ' + taskId + ': "' + missTitle + '" — re-fetched from the provider record and saved (' + songs.length + ' of 2 songs ready)', songs: songs.length }); } catch (e) {}
+          }
+          if (em) { try { await sunoRecoveryEnsureHistory(em, songs); } catch (e) {} }
+          return { recovered: true, reason: 'recovered from the provider record', songs: songs, missing: [] };
+        }
+        // Still missing after the re-fetch: the provider record itself
+        // lacks the clip (or lists it with no audio URL).
+        var m1 = missingNow[0] || {};
+        var unrecReason = m1.reason || 'provider gave no reason';
+        try {
+          var rc = sunoStreamSongsFromData(rec.data);
+          if (rc.length < SUNO_EXPECTED_SONGS) unrecReason = 'provider record has only ' + rc.length + ' of 2 clips' + (rec.errorMessage ? ': ' + rec.errorMessage : '; provider gave no reason');
+          else {
+            for (var ci = 0; ci < rc.length; ci++) {
+              if (m1.audioId && rc[ci].audioId === m1.audioId && !rc[ci].audioUrl) { unrecReason = 'provider record shows this clip with no audio URL'; break; }
+            }
+          }
+        } catch (e) {}
+        if (!st.recoveryLoggedUnrecoverable) {
+          st.recoveryLoggedUnrecoverable = true;
+          try { sunoStreamPersist(taskId); } catch (e) {}
+          try { await appendRepairLog('song-unrecoverable', { taskId: taskId, email: em, audioId: m1.audioId || '', title: m1.title || '', reason: unrecReason, message: 'Song could not be recovered for task ' + taskId + ' — ' + unrecReason, songs: songs.length }); } catch (e) {}
+        }
+        return { recovered: false, reason: unrecReason, songs: songs, missing: missingNow };
+      } finally {
+        _sunoRecoveryRunning.delete(taskId);
+      }
+    } catch (e) {
+      try { _sunoRecoveryRunning.delete(taskId); } catch (e2) {}
+      return { recovered: false, reason: 'recovery check failed: ' + String((e && e.message) || e).slice(0, 120), songs: [], missing: [] };
+    }
   }
   // POST /api/suno/callback — PUBLIC (no admin key). sunoapi.org calls
   // this when a generation changes stage (text / first / complete).
@@ -8565,7 +8919,11 @@ async function apiRoute(req, res, urlPath) {
           var _ss = null;
           try { _ss = await sunoStreamLoad(jobId); } catch (e) {}
           if (_ss && _ss.status === 'ready' && _ss.songs && _ss.songs.length) {
-            return sendJSON(res, 200, { ok: true, status: 'done', songs: sunoStreamToSongs(_ss) });
+            // Song-recovery (2026-12-06): when a song is missing, tell
+            // the client why (task-level `missing`, only when non-empty).
+            var _readyOut = { ok: true, status: 'done', songs: sunoStreamToSongs(_ss) };
+            try { var _readyMiss = sunoMissingSongs(_ss); if (_readyMiss.length) _readyOut.missing = _readyMiss; } catch (e) {}
+            return sendJSON(res, 200, _readyOut);
           }
           if (_ss && _ss.status === 'streaming' && _ss.songs && _ss.songs.length) {
             var _sp = sunoStreamToSongs(_ss);
@@ -8579,10 +8937,15 @@ async function apiRoute(req, res, urlPath) {
             // URLs; the client upgrades to the permanent URL when the
             // save finishes. Only fall back to 'working' when no final
             // audio URL exists yet (stream-only).
-            if (!_ss.saveStarted) { try { sunoStreamSave(jobId).catch(function() {}); } catch (e) {} }
+            // Song-recovery (2026-12-06, L3): re-trigger the save
+            // whenever a clip is still unsaved, not only when the
+            // save never started (a late-arriving URL needs a re-run).
+            try { sunoStreamSave(jobId).catch(function() {}); } catch (e) {}
             var _hasFinal = _ss.songs.some(function(x) { return x.audioUrl || x.permanentMp3Url; });
             if (_hasFinal) {
-              return sendJSON(res, 200, { ok: true, status: 'done', songs: sunoStreamToSongs(_ss, true) });
+              var _savOut = { ok: true, status: 'done', songs: sunoStreamToSongs(_ss, true) };
+              try { var _savMiss = sunoMissingSongs(_ss, true); if (_savMiss.length) _savOut.missing = _savMiss; } catch (e) {}
+              return sendJSON(res, 200, _savOut);
             }
             return sendJSON(res, 200, { ok: true, status: 'working', providerStatus: 'saving', songs: sunoStreamToSongs(_ss) });
           }
@@ -8596,7 +8959,12 @@ async function apiRoute(req, res, urlPath) {
             return sendJSON(res, 200, { ok: false, error: 'Suno: បង្កើតមិនបានទេ' });
           }
           if (cb && cb.status === 'SUCCESS' && cb.songs && cb.songs.length) {
-            return sendJSON(res, 200, { ok: true, status: 'done', songs: sunoSongsKeepEarlyUrl(cb.songs, cb.firstSongs) });
+            var _cbOut = { ok: true, status: 'done', songs: sunoSongsKeepEarlyUrl(cb.songs, cb.firstSongs) };
+            try {
+              var _cbMiss = sunoMissingSongs({ songs: cb.songs.map(function (s) { return { audioId: s.audioId || '', title: s.title || '', status: 'ready', audioUrl: s.url || '', streamAudioUrl: '', permanentMp3Url: '' }; }), failReason: '' });
+              if (_cbMiss.length) _cbOut.missing = _cbMiss;
+            } catch (e) {}
+            return sendJSON(res, 200, _cbOut);
           }
           if (cb && cb.status === 'FIRST_SUCCESS' && (cb.preview || (cb.songs && cb.songs.length) || (cb.firstSongs && cb.firstSongs.length))) {
             var _fs = (cb.firstSongs && cb.firstSongs.length) ? cb.firstSongs : (cb.songs && cb.songs.length ? cb.songs : []);
@@ -8649,6 +9017,10 @@ async function apiRoute(req, res, urlPath) {
                 return { status: 'working', providerStatus: 'queued' };
               }
               _jobFailed = true;
+              // Song-recovery (2026-12-06): record the provider's own
+              // failure reason in the stream state so the missing-song
+              // check can report it truthfully.
+              try { var _fm = sunoStreamMerge(jobId, d, st); if (_fm.changed) sunoStreamPersist(jobId); } catch (e2) {}
               try { await coverPendingRefund(jobId); } catch (e2) {}
               throw rotErr('Suno: ' + (d.errorMessage || ('បង្កើតមិនបានទេ · ' + st)), r.status);
             }, '', sunoKeys);
@@ -13049,7 +13421,11 @@ async function apiRoute(req, res, urlPath) {
         let ss = null;
         try { ss = await sunoStreamLoad(jobId); } catch (e) {}
         if (ss && ss.status === 'ready' && ss.songs && ss.songs.length) {
-          return sendJSON(res, 200, Object.assign({ ok: true, status: 'done', songs: sunoStreamToSongs(ss) }, modelFields));
+          // Song-recovery (2026-12-06): task-level `missing` (only when
+          // a song is missing), same as POST /api/gen/song/status.
+          var _v1Out = { ok: true, status: 'done', songs: sunoStreamToSongs(ss) };
+          try { var _v1Miss = sunoMissingSongs(ss); if (_v1Miss.length) _v1Out.missing = _v1Miss; } catch (e) {}
+          return sendJSON(res, 200, Object.assign(_v1Out, modelFields));
         }
         if (ss && ss.status === 'streaming' && ss.songs && ss.songs.length) {
           const sp = sunoStreamToSongs(ss);
@@ -13091,6 +13467,10 @@ async function apiRoute(req, res, urlPath) {
               return { status: 'working', providerStatus: st === 'TEXT_SUCCESS' ? 'text' : 'queued' };
             }
             jobFailed = true;
+            // Song-recovery (2026-12-06): record the provider's own
+            // failure reason in the stream state so the missing-song
+            // check can report it truthfully.
+            try { const smf = sunoStreamMerge(jobId, d, st); if (smf.changed) sunoStreamPersist(jobId); } catch (e2) {}
             throw rotErr('Suno: ' + (d.errorMessage || ('generation failed · ' + st)), r.status);
           }, '', sunoKeys);
         } catch (e) {
@@ -13756,7 +14136,7 @@ async function apiRoute(req, res, urlPath) {
   // Stored in kv_docs 'repair-log', capped at 2000 newest events —
   // the same pattern as 'purchase-events' above. Never throws a 500:
   // bad reports get a 400 and the server keeps running.
-  const REPAIR_REPORT_TYPES = ['version-update', 'server-down', 'server-recovered', 'freeze', 'fetch-failed'];
+  const REPAIR_REPORT_TYPES = ['version-update', 'server-down', 'server-recovered', 'freeze', 'fetch-failed', 'song-missing', 'song-recovered', 'song-unrecoverable'];
   if (req.method === 'POST' && urlPath === '/api/public/client-report') {
     readJSONBody(req, 64 * 1024).then(async (body) => {
       try {
@@ -13796,6 +14176,46 @@ async function apiRoute(req, res, urlPath) {
     const list = await loadKvDoc('repair-log', []);
     const arr = Array.isArray(list) ? list : [];
     return sendJSON(res, 200, { ok: true, events: arr.slice().reverse().slice(0, limit) });
+  }
+  // POST /api/public/song-recovery-check — PUBLIC (no admin key).
+  // {taskId, email} → {ok, recovered, reason, songs[, missing]}.
+  // Re-runs the missing-song check + recovery attempt for one task on
+  // demand (the client calls it when it sees 1-of-2 songs). Rate-limited
+  // to 10 checks/IP/minute plus one provider re-check per task per 30s
+  // (a repeat inside the window returns the cached result with
+  // throttled:true). NEVER charges credits — no credit code exists in
+  // this path (sunoSongRecoveryCheck only reads the provider record,
+  // re-saves to permanent storage and adds to history_items). Never
+  // throws a 500: bad input gets a 400 and the server keeps running.
+  if (req.method === 'POST' && urlPath === '/api/public/song-recovery-check') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      try {
+        const ip = getClientIp(req);
+        const rl = songRecoveryRateCheck(ip);
+        if (!rl.ok) {
+          try { res.setHeader('Retry-After', String(rl.waitSec || 60)); } catch (e) {}
+          return sendJSON(res, 429, { ok: false, error: 'too_many_requests', reason: 'Too many recovery checks — please wait ' + (rl.waitSec || 60) + 's', recovered: false, songs: [] });
+        }
+        const b = body && typeof body === 'object' ? body : {};
+        const taskId = typeof b.taskId === 'string' ? b.taskId.trim().slice(0, 200) : '';
+        const email = normEmail(b.email);
+        if (!taskId) return sendJSON(res, 400, { ok: false, error: 'taskId is required', recovered: false, songs: [] });
+        const now = Date.now();
+        const last = _songRecoveryLast.get(taskId);
+        if (last && last.out && (now - last.at) < SONG_RECOVERY_TASK_MS) {
+          return sendJSON(res, 200, Object.assign({ ok: true }, last.out, { throttled: true }));
+        }
+        const out = await sunoSongRecoveryCheck(taskId, email, 20000);
+        const resp = { ok: true, recovered: !!out.recovered, reason: out.reason || 'ok', songs: Array.isArray(out.songs) ? out.songs : [] };
+        if (Array.isArray(out.missing) && out.missing.length) resp.missing = out.missing;
+        _songRecoveryLast.set(taskId, { at: Date.now(), out: resp });
+        if (_songRecoveryLast.size > 200) { const k = _songRecoveryLast.keys().next().value; _songRecoveryLast.delete(k); }
+        return sendJSON(res, 200, resp);
+      } catch (e) {
+        return sendJSON(res, 400, { ok: false, error: 'bad_request', recovered: false, songs: [] });
+      }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
   }
   // GET /api/admin/purchase-requests?status=pending|approved|rejected|all
   // — admin key required. Pending first, then newest first.
