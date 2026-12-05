@@ -10841,6 +10841,51 @@ async function apiRoute(req, res, urlPath) {
     const list = await Promise.all(Object.values(users).sort((x, y) => String(y.createdAt || '').localeCompare(String(x.createdAt || ''))).map(async (x) => { const _pu = await pubUser(x, modelLogins, await deviceInfoForUser(users, x)); _pu.hasPurchase = _buyers.has(String(_pu.email || '').toLowerCase()); return _pu; }));
     return sendJSON(res, 200, { ok: true, users: list });
   }
+  // GET /api/admin/user-songs?email=... — admin key required. One user's
+  // created songs (from history_items), newest first, max 300. Songs
+  // only (sellIsSongItem: not image/video/3d, has an audio URL), with
+  // the same tombstone filter as GET /api/public/history.
+  if (req.method === 'GET' && urlPath === '/api/admin/user-songs') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    const email = normEmail(new URL(req.url, 'http://localhost').searchParams.get('email') || '');
+    if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail ត្រឹមត្រូវ' });
+    const h = await loadHistory();
+    const tombs = await loadDeletedItems();
+    const arr = (Array.isArray(h[email]) ? h[email] : []).filter((it) => { const k = histKey(it); return k && !tombs.history[k]; }).filter(sellIsSongItem);
+    const songs = arr.slice(0, 300).map((it) => {
+      const url = typeof it.url === 'string' ? it.url.trim() : (typeof it.src === 'string' ? it.src.trim() : '');
+      const ts = numOr(it.ts, 0);
+      return {
+        id: typeof it.id === 'string' ? it.id : '',
+        title: typeof it.title === 'string' ? it.title.trim().slice(0, 200) : '',
+        url: url.slice(0, 2000),
+        cover: typeof it.cover === 'string' ? it.cover.trim().slice(0, 2000) : (typeof it.image === 'string' ? it.image.trim().slice(0, 2000) : ''),
+        ts,
+        createdAt: typeof it.createdAt === 'string' ? it.createdAt : (ts ? new Date(ts).toISOString() : ''),
+        duration: numOr(it.duration, 0),
+        style: typeof it.style === 'string' ? it.style.trim().slice(0, 200) : '',
+        model: typeof it.model === 'string' ? it.model.trim().slice(0, 100) : '',
+      };
+    });
+    return sendJSON(res, 200, { ok: true, email, total: songs.length, songs });
+  }
+  // GET /api/admin/song-counts — admin key required. Created-song count
+  // per user (one loadHistory() call). Same song definition and tombstone
+  // filter as GET /api/admin/user-songs.
+  if (req.method === 'GET' && urlPath === '/api/admin/song-counts') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    const h = await loadHistory();
+    const tombs = await loadDeletedItems();
+    const counts = {};
+    let total = 0;
+    for (const email of Object.keys(h)) {
+      const n = (Array.isArray(h[email]) ? h[email] : []).filter((it) => { const k = histKey(it); return k && !tombs.history[k]; }).filter(sellIsSongItem).length;
+      if (n) { counts[email] = n; total += n; }
+    }
+    return sendJSON(res, 200, { ok: true, counts, total });
+  }
   // GET /api/admin/user?email=... — admin key required.
   if (req.method === 'GET' && urlPath === '/api/admin/user') {
     const a = await adminKeyOk(req);
