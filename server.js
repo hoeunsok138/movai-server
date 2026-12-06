@@ -10355,6 +10355,43 @@ async function apiRoute(req, res, urlPath) {
       ws.on('close', () => { if (audio.length === 0) fail(new Error('Edge TTS closed with no audio')); });
     });
   }
+  // Google Translate TTS fallback (owner order 2026-12-06): Microsoft Edge
+  // TTS rejects the WebSocket handshake with 403 from this server (the
+  // static token is dead and the token endpoint 404s), so when Edge fails
+  // we speak with Google Translate's voice instead — the same voice the
+  // Translate app on the phone uses. Detects Khmer (U+1780-U+17FF) vs
+  // English, chunks to <=180 chars per request (Google's limit), fetches
+  // each chunk as MP3 and concatenates. Returns a Buffer or throws.
+  async function googleTTS(text) {
+    const isKh = /[\u1780-\u17FF]/.test(text);
+    const tl = isKh ? 'km' : 'en';
+    const parts = String(text).split(/(?<=[.!?។\n])\s+/).filter((p) => p.trim());
+    const chunks = [];
+    let cur = '';
+    for (const p of parts.length ? parts : [text]) {
+      const piece = p.trim();
+      if (!piece) continue;
+      if ((cur + ' ' + piece).trim().length <= 180) { cur = (cur + ' ' + piece).trim(); continue; }
+      if (cur) chunks.push(cur);
+      if (piece.length <= 180) { cur = piece; continue; }
+      for (let i = 0; i < piece.length; i += 180) chunks.push(piece.slice(i, i + 180));
+      cur = '';
+    }
+    if (cur) chunks.push(cur);
+    const bufs = [];
+    for (const c of chunks.length ? chunks : [text.slice(0, 180)]) {
+      const u = 'https://translate.google.com/translate_tts?ie=UTF-8&q=' + encodeURIComponent(c) + '&tl=' + tl + '&client=tw-ob';
+      let r;
+      try {
+        r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36' }, signal: AbortSignal.timeout(15000) });
+      } catch (e) { throw new Error('Google TTS: ' + (e && e.message ? String(e.message).slice(0, 100) : 'request failed')); }
+      if (!r.ok) throw new Error('Google TTS: HTTP ' + r.status);
+      const ab = await r.arrayBuffer();
+      if (!ab || ab.byteLength < 100) throw new Error('Google TTS: no audio');
+      bufs.push(Buffer.from(ab));
+    }
+    return Buffer.concat(bufs);
+  }
   // POST /api/chat/tts — {text, voice:'male'|'female'} — PUBLIC.
   // Returns MP3 audio of the text spoken in Khmer (Edge TTS, no key).
   if (req.method === 'POST' && urlPath === '/api/chat/tts') {
@@ -10362,14 +10399,18 @@ async function apiRoute(req, res, urlPath) {
       const text = typeof body.text === 'string' ? body.text.trim().slice(0, 2000) : '';
       if (!text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរអត្ថបទជាមុនសិន' });
       const voice = body.voice === 'female' ? 'km-KH-SreymomNeural' : 'km-KH-PisethNeural';
+      let mp3 = null;
+      let edgeErr = '';
       try {
-        const mp3 = await edgeTTS(text, voice);
-        if (!mp3 || mp3.length < 100) return sendJSON(res, 200, { ok: false, error: 'Microsoft TTS មិនបានឆ្លើយតបទេ · Microsoft TTS did not respond' });
-        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': mp3.length, 'Cache-Control': 'no-store' });
-        return res.end(mp3);
-      } catch (e) {
-        return sendJSON(res, 200, { ok: false, error: 'Microsoft TTS មានបញ្ហា · ' + (e && e.message ? String(e.message).slice(0, 120) : 'request failed') });
+        mp3 = await edgeTTS(text, voice);
+        if (!mp3 || mp3.length < 100) { edgeErr = 'Microsoft TTS did not respond'; mp3 = null; }
+      } catch (e) { edgeErr = (e && e.message ? String(e.message).slice(0, 120) : 'request failed'); }
+      if (!mp3) {
+        try { mp3 = await googleTTS(text); } catch (e) { return sendJSON(res, 200, { ok: false, error: 'Microsoft TTS មានបញ្ហា · ' + edgeErr + ' — Google TTS ក៏មិនបានដែរ · ' + (e && e.message ? String(e.message).slice(0, 100) : 'request failed') }); }
+        if (!mp3 || mp3.length < 100) return sendJSON(res, 200, { ok: false, error: 'Microsoft TTS មានបញ្ហា · ' + edgeErr });
       }
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': mp3.length, 'Cache-Control': 'no-store' });
+      return res.end(mp3);
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
