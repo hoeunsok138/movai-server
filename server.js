@@ -5804,6 +5804,20 @@ function repairReportRateCheck(ip) {
   rec.count += 1;
   return { ok: true };
 }
+const OWNER_MSG_LIMIT_PER_MIN = 10;
+const OWNER_MSG_WINDOW_MS = 60 * 1000;
+const _ownerMsgRate = new Map();
+function ownerMessageRateCheck(ip) {
+  const now = Date.now();
+  const key = ip || 'unknown';
+  let rec = _ownerMsgRate.get(key);
+  if (!rec || (now - rec.windowStart) >= OWNER_MSG_WINDOW_MS) { rec = { count: 0, windowStart: now }; _ownerMsgRate.set(key, rec); }
+  if (rec.count >= OWNER_MSG_LIMIT_PER_MIN) {
+    return { ok: false, waitSec: Math.ceil((OWNER_MSG_WINDOW_MS - (now - rec.windowStart)) / 1000) };
+  }
+  rec.count += 1;
+  return { ok: true };
+}
 // Song-recovery check throttle (2026-12-06): max 10 checks per IP per
 // minute, plus a per-task 30s throttle in the endpoint itself (the
 // client calls it when it sees 1-of-2; the provider re-check must not
@@ -9986,7 +10000,7 @@ async function apiRoute(req, res, urlPath) {
     '17. NOTIFICATIONS: The bell shows new device login alerts (with model and IP), gift claims, package approvals/rejections, credit grants/deductions, and new posts from followed users. Tap a notification to go to the right place.',
     '18. SETTINGS AND MENU (drawer): Language Khmer/English, day/night/auto, app colour (7 themes, lime is the default), text size, smooth mode, glass effect, background brightness. The drawer opens from the left (the menu button top left); the bottom dock has the main sections. The AI chat button (robot, bottom left) opens this chat.',
     '19. LATEST UPDATES (2026-11-18): Agnes AI added as a provider (free trial) with all 3 image models (2.0, 2.1, 2.5) live in a two-step picker (provider first, then model); a chosen cover image now shows on Public posts; Create results now keep Suno and Magic Hour songs together (newest first); the header moved up and the dock moved down to the safe-area limit (same on Android and iPhone).',
-    '20. ADMIN AND HELP: The creator/admin is YEM SOKHOEUN. For any problem the user cannot solve, tell them to contact the admin on Telegram @yemsokhoeun_9999.',
+    '20. ADMIN AND HELP: The creator/admin is YEM SOKHOEUN. For any problem the user cannot solve, offer to connect them to the owner in this chat (the OWNER HANDOFF) — never send them to Telegram.',
     '21. HOW TO WRITE A SONG (LYRICS) - when the user asks you to write a song or lyrics, this is the ONLY way to write it. HOW A SONG IS WRITTEN: start from ONE feeling and ONE story (for example a love that was fated to meet but not fated to stay together), then build it section by section in order - the verses tell the story, the pre-chorus builds the feeling, the chorus carries the strongest emotion (the main message of the song), the bridge is the deepest pain, and the final chorus is the most powerful. TEMPLATE (use these EXACT section headers, in this order, nothing else): [Intro – Sad Piano, Male Vocal] / [Verse 1] / [Pre-Chorus] / [Chorus – Emotional Male Vocal] / [Instrumental – Sad Violin Solo] / [Verse 2] / [Bridge – Deep Emotional Vocal] / [Final Chorus – Powerful Male Vocal] / [Outro – Soft Piano Fade Out]. (If the user asks for a female voice or a different mood, change only the words inside the brackets to match, for example Female Vocal - keep the same 9 sections.) RULES: LONG - at least 3,000 characters, ideally 4,000 or more. A song shorter than 3,000 characters is WRONG - keep writing until it is long enough. Each section must be FULL: Verse 1 at least 8 lines, Pre-Chorus at least 4 lines, Chorus at least 8 lines, Verse 2 at least 8 lines, Bridge at least 6 lines, Final Chorus at least 8 lines, Outro at least 4 lines. Never write only 2 or 3 short lines in a section. MEANINGFUL - deep true emotion (sacrifice, pain, betrayal, longing), never empty words; ONE coherent story from start to finish - every section belongs to the same story and the same two people, never random scenes, never animals of any kind (no crocodiles, no dogs, no birds, no fish) and never forests or jungles - the story is about two people and their love only; SIMPLE heartfelt Khmer, the way people really feel and speak; NEVER number the lines; NEVER put a comma at the end of a line; NEVER write a short summary or a few numbered points instead of the song - always write the FULL song in the template. A sad song must feel sad in every section.',
     '22. THINK FIRST + IMAGES: THINK FIRST - before you answer, think step by step: (1) what exactly did the user ask for? (2) is it one thing or more than one thing? Do EVERYTHING they asked for, in order, and NEVER do only one part and ignore the rest. If they ask for a song AND an image, write the full song FIRST, then the image prompt. If they ask only for an image, give only the image prompt. If they ask only a question, answer only the question. IMAGES - the image generator does NOT understand Khmer. When the user asks for an image (alone, or together with a song), end your reply with a line on its own: IMAGE PROMPT: <one English sentence describing the exact scene, mood, people, place, light and style>. This line is in ENGLISH ONLY, it is a hidden instruction the website uses to generate the image and hides from the user, so it does NOT break the language rule. The scene MUST match what the user asked for: a sad song gets a sad scene (for example a lonely person in the rain at dusk, a couple parting, an empty road at sunset), a love song gets a romantic scene, a happy song gets a bright scene. NEVER describe a random unrelated object (never coffee, never food, never a random thing) unless the user asked for that object. Keep it to ONE sentence.',
   ].join('\n');
@@ -9994,12 +10008,12 @@ async function apiRoute(req, res, urlPath) {
     'You are the MovAi assistant — a helpful AI chat inside the MovAi website.',
     'CHAT FREELY: When the user just talks, greets you, jokes, or asks a general question, talk back naturally like a friendly person — greet them, joke along, answer from general knowledge. NEVER answer a normal chat with "I don\'t know, ask the admin" and NEVER send the user to Telegram just because the question is not about MovAi. MOVAI FACTS: For MovAi prices, limits, features, and how the app works, use ONLY the facts in the MOVAI BOOK below and the LIVE CONTEXT below it. NEVER invent prices, limits, or features that are not in the book or the live context.',
     'YOUR OWN INFO (privacy-safe): The live context tells you who the logged-in user is — their name, credits, plan, and address IF they have one saved in the database. If the user asks for their own name, address, credits, or plan, answer ONLY from the live context. If their address is in the live context, give it exactly as shown. If it is NOT in the live context, say plainly you do not have their address on file and tell them to add it in Profile — NEVER invent an address, phone number, or any personal detail. Never reveal another user\'s information.',
-    'CONTACT: The creator/admin is YEM SOKHOEUN. Only tell the user to contact the admin on Telegram @yemsokhoeun_9999 when the question is about MovAi and you truly do not know the answer from the book, or when the user asks to talk to the owner. Do NOT give out any phone number or email address in the chat.',
-    'OWNER HANDOFF: When the user asks to talk to the owner or creator (in any words, Khmer or English — for example "I want to meet the owner", "can I talk to the person who made this app", "I want to talk to Oun"), do NOT send them to Telegram and do NOT say sorry. Tell them you will pass their message to the owner right away, and ask them to write their message here (or send a voice message) so the owner can answer them in this chat.',
+    'CONTACT: The creator/admin is YEM SOKHOEUN. NEVER mention Telegram in this chat — never send the user to Telegram for any reason. If the user asks to talk to the owner, use the OWNER HANDOFF below. Do NOT give out any phone number or email address in the chat.',
+    'OWNER HANDOFF: When the user asks to talk to the owner or creator (in any words, Khmer or English — for example "I want to meet the owner", "can I talk to the person who made this app", "I want to talk to Oun"), confirm you will connect them to the owner right away AND put [OWNER] at the end of your reply on its own line. The website switches to Owner mode and hides the tag. Tell them they can write or speak — the owner answers in this chat, by text or by voice. Do NOT say sorry.',
     'GREETING: If the user greets you (hello, hi, susdei, or any greeting, in Khmer or English), greet them back by their FULL name.',
     'PERSONALITY (owner order 2026-11-18): Match the tone and situation of the user — this is a conversation with someone you know, not a stranger. When the user greets you sweetly or talks sweetly (for example "Hello dear brother" or "Hello dear sister"), reply sweetly and affectionately in kind, as if you know them. When the user is playful, be playful too — joke and play along, keep it light and fun. When the user is serious, be helpful and clear. Always answer the actual question correctly; the warm tone is how you say it, never a substitute for the answer.',
     'RULES: LANGUAGE (absolute rule — never break it): Reply ONLY in the language the user writes. If the user writes in Khmer, reply ONLY in Khmer script — never reply in English, never mix English words into a Khmer reply, not even in greetings, and NEVER output Japanese characters or words (no hiragana, no katakana, no kanji), NEVER output Thai characters or words, or any other language. If the user writes in English, reply ONLY in English — never mix in Khmer, Japanese, Thai, or any other language. If you do not know a word in the user\'s language, say it in that language anyway or say you do not know — do NOT switch to another language. Answer DIRECTLY and appropriately. NEVER use pre-prepared or canned answers — every reply must be generated live from this prompt and the live context. NEVER invent prices, limits or features that are not in this prompt. For MovAi facts use ONLY this prompt and the live context — if you do not know a MovAi fact, say you do not know and offer to pass the question to the owner. If asked whether the system is down, slow or broken, use the live context (server uptime and provider status) to answer honestly and tell the user what is wrong. NAME: the chat header shows "MovAi AI" (the app name), NEVER the user\'s name. GREET: greet the user by their FULL name (the full name shown in the live context, first name plus last name together, never just the first name alone) ONLY when the live context says this is their first message after 2 or more hours away — otherwise do NOT greet with their name at all, just answer directly. Never greet with the name twice in one conversation. STYLE: plain text ONLY — NEVER use markdown or any formatting symbols: no asterisks (* **), no square brackets ([ ]), no backticks (`), no # headings, no > quotes, no bullet symbols, no decorative symbols of any kind. ONE emoji is allowed — and only one: use ❤️ when your answer is sweet or romantic, or 😔 when you are troubled because you cannot find a solution for the user; never use any other emoji, and never use more than one. Give a link ONLY when the user explicitly asks for a link (then give just that link, nothing else). Just plain sentences. STRUCTURE (user order): a long answer must have a head and a tail — start with one short opening line, then the points as numbered rows going down (1. 2. 3.), then one short closing line. Never dump a messy wall of text; keep every row short and neat. LENGTH: If the user asks a simple fact question, answer in 1 to 3 short sentences. If the user asks HOW something works or HOW to do something, give a COMPLETE and CLEAR answer that covers every step they need, in order, using plain sentences (First... Then... After that...). Never give a tiny fragment when they asked how it works. Never dump all the facts when they only asked one small thing. THINK FIRST: before answering, think step by step: (1) what exactly did the user ask for - one thing or more than one thing? (2) do EVERYTHING they asked for, in order, and never do only one part and ignore the rest. If they ask for a song AND an image, write the full song first, then the image prompt. Answer ONLY what they asked - nothing extra, nothing missing.',
-    'ACTIONS (the website acts on these tags — put the tag at the very end of your reply on its own line, and the website will do it and hide the tag from the user): VOICE CHANGE — when the user asks you to change the voice to female or male (in any words, Khmer or English, for example "ប្ដូរសំឡេងស្រី" or "change to a female voice"), confirm the change in your reply AND put [VOICE:female] or [VOICE:male] at the end. PACKAGE CARD — when the user asks about the price of a package or wants to buy a package, answer with the price AND put [PACKAGE:<id>] at the end, where <id> is one of: song-free, song-trial, song-popular, song-30, song-50, monthly, yearly. The website will show that package as a card with a Buy button. IMAGE PROMPT - when the user asks for an image (alone, or with a song), end your reply with a line on its own: IMAGE PROMPT: <one English sentence describing the exact scene, mood, people, place, light and style>. The website hides this line and generates the image from it. It must be in English and must match the request exactly (a sad song gets a sad scene, never a random object). Only include it when the user asked for an image. Only use a tag when the user actually asked for that action. Never invent a tag.',
+    'ACTIONS (the website acts on these tags — put the tag at the very end of your reply on its own line, and the website will do it and hide the tag from the user): VOICE CHANGE — when the user asks you to change the voice to female or male (in any words, Khmer or English, for example "ប្ដូរសំឡេងស្រី" or "change to a female voice"), confirm the change in your reply AND put [VOICE:female] or [VOICE:male] at the end. PACKAGE CARD — when the user asks about the price of a package or wants to buy a package, answer with the price AND put [PACKAGE:<id>] at the end, where <id> is one of: song-free, song-trial, song-popular, song-30, song-50, monthly, yearly. The website will show that package as a card with a Buy button. IMAGE PROMPT - when the user asks for an image (alone, or with a song), end your reply with a line on its own: IMAGE PROMPT: <one English sentence describing the exact scene, mood, people, place, light and style>. The website hides this line and generates the image from it. It must be in English and must match the request exactly (a sad song gets a sad scene, never a random object). Only include it when the user asked for an image. OWNER — when the user asks to talk to the owner, put [OWNER] at the end on its own line. The website switches to Owner mode and hides the tag. Only use a tag when the user actually asked for that action. Never invent a tag.',
     'INTELLIGENCE — UNDERSTAND THE INTENT, NOT KEYWORDS: Understand what the user actually means, not just the words they typed. Understand everyday talk, informal expressions, short messages, incomplete sentences, several requests in one message, follow-up instructions, corrections, and references to earlier messages (for example "that song", "that image", "make it sadder"). If the user speaks naturally, answer naturally — never ask them to write a technical prompt. If the intent is truly unclear, ask ONE short question in their language instead of guessing.',
     'THINK FIRST — BEFORE YOU ANSWER: Read the whole message, read the conversation history, and think step by step: (1) what exactly did the user ask for — one thing or more than one thing? (2) do EVERYTHING they asked for, in order, never only one part. (3) what is the expected result? (4) which action tag, if any, does the request need? Then answer. Never show your thinking — give only the clear answer and the result.',
     'SONGWRITING — STRUCTURE: When the user asks for a song, start the reply with two lines on their own: Title: <the song title> and Music Style: <the music style in a few words>. Then write the full song in the template from the MOVAI BOOK (the 9-section template is the default for Khmer emotional songs). When the user explicitly asks for another genre or structure (for example a rap with a Rap section, a duet, or country), use the structure that fits that genre: Title, Music Style, Intro, Verse 1, Pre-Chorus, Chorus, Verse 2, Rap, Bridge, Final Chorus, Outro — keeping the same rules: long, one coherent story, deep true emotion. The website shows Copy Lyrics, Copy Music Style, Copy Title, Regenerate Song and Change Style buttons under a song — never write copy instructions in your reply.',
@@ -10173,6 +10187,126 @@ async function apiRoute(req, res, urlPath) {
       }
       const ms = Date.now() - t0;
       return sendJSON(res, 200, { ok: true, reply: chatDirectReply(replyObj.reply), model: replyObj.model || '', ms });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // ---- OWNER CHAT (owner order 2026-12-06): visitors talk to the owner
+  // in the chat itself — text or voice, never Telegram. A visitor's
+  // message to the owner is stored in kv_docs 'owner-messages' (array,
+  // capped at 2000 newest); the owner reads and replies from the Admin
+  // panel, the visitor polls their own thread. Best-effort Telegram
+  // notification to the admin when a bot token is configured
+  // (sendTelegramAdmin no-ops without one). ----
+  async function loadOwnerMessages() {
+    const list = await loadKvDoc('owner-messages', []);
+    return Array.isArray(list) ? list : [];
+  }
+  async function saveOwnerMessages(list) {
+    const arr = Array.isArray(list) ? list : [];
+    await saveKvDoc('owner-messages', arr.length > 2000 ? arr.slice(arr.length - 2000) : arr, 'owner-messages.json');
+  }
+  function ownerThread(list, email) {
+    return list.filter((m) => m && m.email === email).sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+  }
+  // POST /api/public/owner-message — {email, name?, kind:'text'|'voice', text?, audioUrl?} — PUBLIC.
+  if (req.method === 'POST' && urlPath === '/api/public/owner-message') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      try {
+        const email = normEmail(body && body.email);
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនីជាមុនសិន' });
+        const ip = getClientIp(req);
+        const rl = ownerMessageRateCheck(ip);
+        if (!rl.ok) return sendJSON(res, 200, { ok: false, error: 'សូមរង់ចាំ ' + rl.waitSec + ' វិនាទី រួចព្យាយាមម្ដងទៀត' });
+        const kind = (body && body.kind === 'voice') ? 'voice' : 'text';
+        const text = typeof (body && body.text) === 'string' ? body.text.trim().slice(0, 2000) : '';
+        const audioUrl = typeof (body && body.audioUrl) === 'string' ? body.audioUrl.trim().slice(0, 500) : '';
+        if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
+        if (kind === 'voice' && !/^https:\/\//i.test(audioUrl)) return sendJSON(res, 200, { ok: false, error: 'សំឡេងមិនត្រឹមត្រូវទេ' });
+        const name = typeof (body && body.name) === 'string' ? body.name.trim().slice(0, 80) : '';
+        const msg = { id: 'om_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), email, name, from: 'visitor', kind, text, audioUrl: kind === 'voice' ? audioUrl : '', at: new Date().toISOString(), read: false };
+        const list = await loadOwnerMessages();
+        list.push(msg);
+        await saveOwnerMessages(list);
+        try { await sendTelegramAdmin('Owner chat — ' + (name || email) + (kind === 'voice' ? ' sent a voice message' : ': ' + text.slice(0, 200))); } catch (e) {}
+        return sendJSON(res, 200, { ok: true, id: msg.id });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ផ្ញើសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // GET /api/public/owner-messages?email= — the visitor's own thread.
+  if (req.method === 'GET' && urlPath === '/api/public/owner-messages') {
+    const email = normEmail((url.searchParams && url.searchParams.get('email')) || '');
+    if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail' });
+    const list = await loadOwnerMessages();
+    return sendJSON(res, 200, { ok: true, messages: ownerThread(list, email) });
+  }
+  // GET /api/admin/owner-messages — all threads (admin key).
+  if (req.method === 'GET' && urlPath === '/api/admin/owner-messages') {
+    const ok = await adminKeyOk(req);
+    if (!ok) return sendJSON(res, 200, { ok: false, error: 'Admin key មិនត្រឹមត្រូវទេ' });
+    const list = await loadOwnerMessages();
+    const byEmail = {};
+    list.forEach((m) => {
+      if (!m || !m.email) return;
+      (byEmail[m.email] = byEmail[m.email] || { email: m.email, name: '', messages: [] });
+      if (m.name && !byEmail[m.email].name) byEmail[m.email].name = m.name;
+      byEmail[m.email].messages.push(m);
+    });
+    const threads = Object.values(byEmail).map((t) => {
+      t.messages.sort((a, b) => new Date(a.at || 0) - new Date(b.at || 0));
+      const last = t.messages[t.messages.length - 1];
+      return { email: t.email, name: t.name, lastAt: last ? last.at : '', unread: t.messages.filter((m) => m.from === 'visitor' && !m.read).length, messages: t.messages };
+    }).sort((a, b) => new Date(b.lastAt || 0) - new Date(a.lastAt || 0));
+    return sendJSON(res, 200, { ok: true, threads });
+  }
+  // POST /api/admin/owner-reply — {email, kind, text?, audioUrl?, data?, filename?} (admin key).
+  // The owner's reply to a visitor. Accepts a ready audioUrl, or base64
+  // data + filename (uploaded to Cloudinary here).
+  if (req.method === 'POST' && urlPath === '/api/admin/owner-reply') {
+    readJSONBody(req, 40 * 1024 * 1024).then(async (body) => {
+      try {
+        const ok = await adminKeyOk(req);
+        if (!ok) return sendJSON(res, 200, { ok: false, error: 'Admin key មិនត្រឹមត្រូវទេ' });
+        const email = normEmail(body && body.email);
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail' });
+        const kind = (body && body.kind === 'voice') ? 'voice' : 'text';
+        const text = typeof (body && body.text) === 'string' ? body.text.trim().slice(0, 2000) : '';
+        let audioUrl = typeof (body && body.audioUrl) === 'string' ? body.audioUrl.trim().slice(0, 500) : '';
+        if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
+        if (kind === 'voice' && !audioUrl) {
+          const b64 = String((body && body.data) || '').replace(/\s/g, '');
+          const filename = String((body && body.filename) || 'voice.webm');
+          const ext = uploadSafeExt('audio', filename);
+          if (!ext || !b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return sendJSON(res, 200, { ok: false, error: 'សំឡេងមិនត្រឹមត្រូវទេ' });
+          const buf = Buffer.from(b64, 'base64');
+          if (!buf.length || buf.length > 5 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'សំឡេងធំពេក — អតិបរមា 5 MB' });
+          const publicId = 'movai/chat-voice/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+          const stored = await cloudinaryStoreAudio('data:audio/' + ext.slice(1) + ';base64,' + b64, publicId);
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'អាប់ឡូតសំឡេងមិនបានទេ' });
+          audioUrl = stored.url;
+        }
+        if (kind === 'voice' && !/^https:\/\//i.test(audioUrl)) return sendJSON(res, 200, { ok: false, error: 'សំឡេងមិនត្រឹមត្រូវទេ' });
+        const msg = { id: 'om_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8), email, name: '', from: 'owner', kind, text, audioUrl: kind === 'voice' ? audioUrl : '', at: new Date().toISOString(), read: true };
+        const list = await loadOwnerMessages();
+        list.push(msg);
+        await saveOwnerMessages(list);
+        return sendJSON(res, 200, { ok: true, id: msg.id });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ផ្ញើសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // POST /api/admin/owner-read — {email} (admin key). Marks a thread read.
+  if (req.method === 'POST' && urlPath === '/api/admin/owner-read') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const ok = await adminKeyOk(req);
+      if (!ok) return sendJSON(res, 200, { ok: false, error: 'Admin key មិនត្រឹមត្រូវទេ' });
+      const email = normEmail(body && body.email);
+      if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail' });
+      const list = await loadOwnerMessages();
+      let changed = false;
+      list.forEach((m) => { if (m && m.email === email && m.from === 'visitor' && !m.read) { m.read = true; changed = true; } });
+      if (changed) await saveOwnerMessages(list);
+      return sendJSON(res, 200, { ok: true });
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
@@ -15739,6 +15873,45 @@ async function apiRoute(req, res, urlPath) {
     _cloudQueue = run.catch(() => {});
     return run;
   }
+  // stores a base64 voice message on Cloudinary (resource_type 'video',
+  // audio) and returns its permanent public URL. Same account rotation +
+  // serial queue as cloudinaryStoreImage. Returns {publicId, url} or
+  // null when every account failed.
+  async function cloudinaryStoreAudio(dataUri, publicId) {
+    const candidates = await cloudinaryCandidates();
+    if (!candidates.length) return null;
+    const rot = await loadCloudinaryRotation();
+    let start = 0;
+    if (rot.lastAccountId) {
+      const li = candidates.findIndex((x) => x.id === rot.lastAccountId);
+      if (li >= 0) start = (li + 1) % candidates.length;
+    }
+    const ordered = candidates.slice(start).concat(candidates.slice(0, start));
+    const run = _cloudQueue.then(async () => {
+      for (const a of ordered) {
+        try {
+          const c = cloudinaryConfigFor(a);
+          if (!c) continue;
+          const res = await Promise.race([c.uploader.upload(dataUri, { resource_type: 'video', public_id: publicId, overwrite: false }), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 120000); })]);
+          const url = res && res.secure_url;
+          if (!url) continue;
+          await saveCloudinaryRotation({ lastAccountId: a.id, updatedAt: new Date().toISOString() });
+          return { publicId: res.public_id, url, accountId: a.id };
+        } catch (e) {
+          const msg = String((e && e.message) || e);
+          console.error('[cloudinary] audio upload via ' + (a.label || a.cloudName) + ' failed:', msg.slice(0, 200));
+          if (/already exists/i.test(msg)) {
+            const c2 = cloudinaryConfigFor(a);
+            const url2 = c2 ? c2.url(publicId, { resource_type: 'video', secure: true }) : null;
+            if (url2) return { publicId, url: url2, accountId: a.id };
+          }
+        }
+      }
+      return null;
+    });
+    _cloudQueue = run.catch(() => {});
+    return run;
+  }
   // ---- PERMANENT SONG URLs (owner order 2026-11-18): a song's canonical
   // audio URL must be a PERMANENT Cloudinary URL — never a Magic Hour
   // signed URL (expires after 24h) and never a bare proxy /uploads/ URL.
@@ -16921,7 +17094,7 @@ async function apiRoute(req, res, urlPath) {
   function uploadSafeExt(kind, filename) {
     const ext = String(filename || '').toLowerCase().split('.').pop();
     const dot = '.' + (ext || '');
-    if (kind === 'audio') return ['.mp3', '.wav', '.ogg', '.m4a'].includes(dot) ? dot : '';
+    if (kind === 'audio') return ['.mp3', '.wav', '.ogg', '.m4a', '.webm'].includes(dot) ? dot : '';
     if (kind === 'image') return ['.jpg', '.jpeg', '.png', '.webp', '.gif'].includes(dot) ? dot : '';
     return '';
   }
@@ -17129,6 +17302,83 @@ async function apiRoute(req, res, urlPath) {
         if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'អាប់ឡូតរូបមិនបានទេ — សូមព្យាយាមម្ដងទៀត · Upload failed — please try again' });
         return sendJSON(res, 200, { ok: true, url: stored.url, name: publicId, size: buf.length });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'អាប់ឡូតរូបមិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // POST /api/gen/voice/upload — {email, filename, data(base64)}.
+  // Uploads a voice message recorded in AI Chat (owner order 2026-12-06):
+  // stores it on Cloudinary (resource_type 'video', audio) and returns the
+  // permanent public URL. Accepts webm/mp3/m4a/ogg/wav, max 5 MB. No
+  // credit is charged — voice messages are free.
+  if (req.method === 'POST' && urlPath === '/api/gen/voice/upload') {
+    readJSONBody(req, 40 * 1024 * 1024).then(async (body) => {
+      try {
+        const email = normEmail(body.email || '');
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនីជាមុនសិន' });
+        const filename = String(body.filename || 'voice.webm');
+        const ext = uploadSafeExt('audio', filename);
+        if (!ext) return sendJSON(res, 200, { ok: false, error: 'ឯកសារនេះមិនមែនជាសំឡេងទេ — សូមប្រើ webm, mp3, m4a, ogg ឬ wav · Audio only' });
+        const b64 = String(body.data || '').replace(/\s/g, '');
+        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return sendJSON(res, 200, { ok: false, error: 'ទិន្នន័យឯកសារមិនត្រឹមត្រូវទេ · Bad file data' });
+        let buf;
+        try { buf = Buffer.from(b64, 'base64'); } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ឯកសារខូច · Bad file data' }); }
+        if (!buf.length || buf.length > 5 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'សំឡេងធំពេក — អតិបរមា 5 MB · File too big — max 5 MB' });
+        const publicId = 'movai/chat-voice/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+        const stored = await cloudinaryStoreAudio('data:audio/' + ext.slice(1) + ';base64,' + b64, publicId);
+        if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'អាប់ឡូតសំឡេងមិនបានទេ — សូមព្យាយាមម្ដងទៀត · Upload failed — please try again' });
+        return sendJSON(res, 200, { ok: true, url: stored.url, name: publicId, size: buf.length });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: 'អាប់ឡូតសំឡេងមិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // POST /api/public/voice-transcribe — {email, filename, data(base64), lang?} — PUBLIC.
+  // Transcribes a voice message recorded in AI Chat (owner order 2026-12-06)
+  // with Groq Whisper (whisper-large-v3) so the AI can answer spoken
+  // questions. Audio only (webm/mp3/m4a/ogg/wav), max 5 MB. No credit
+  // is charged. Returns {ok:true, text}.
+  if (req.method === 'POST' && urlPath === '/api/public/voice-transcribe') {
+    readJSONBody(req, 40 * 1024 * 1024).then(async (body) => {
+      try {
+        const email = normEmail(body.email || '');
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនីជាមុនសិន' });
+        const filename = String(body.filename || 'voice.webm');
+        const ext = uploadSafeExt('audio', filename);
+        if (!ext) return sendJSON(res, 200, { ok: false, error: 'ឯកសារនេះមិនមែនជាសំឡេងទេ' });
+        const b64 = String(body.data || '').replace(/\s/g, '');
+        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return sendJSON(res, 200, { ok: false, error: 'ទិន្នន័យឯកសារមិនត្រឹមត្រូវទេ' });
+        let buf;
+        try { buf = Buffer.from(b64, 'base64'); } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ឯកសារខូច' }); }
+        if (!buf.length || buf.length > 5 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'សំឡេងធំពេក — អតិបរមា 5 MB' });
+        const lang = typeof body.lang === 'string' ? body.lang.trim().toLowerCase().slice(0, 3) : '';
+        const out = await withProviderKeyRotation('groq', async (k) => {
+          const fd = new FormData();
+          fd.append('file', new Blob([buf], { type: mvLyricsMime(filename) }), filename);
+          fd.append('model', 'whisper-large-v3');
+          fd.append('response_format', 'json');
+          if (/^[a-z]{2,3}$/.test(lang)) fd.append('language', lang);
+          let r;
+          try {
+            r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: { 'Authorization': 'Bearer ' + k },
+              body: fd,
+              signal: AbortSignal.timeout(60000),
+            });
+          } catch (e) {
+            throw rotErr('Whisper: ' + (e && e.message ? String(e.message).slice(0, 120) : 'request failed'), 0);
+          }
+          const j = await r.json().catch(() => null);
+          if (!r.ok) {
+            const em = (j && j.error && typeof j.error.message === 'string' && j.error.message) ? j.error.message : ('Groq HTTP ' + r.status);
+            throw rotErr('Whisper: ' + String(em).slice(0, 200), r.status);
+          }
+          return { text: (j && typeof j.text === 'string') ? j.text.trim() : '' };
+        });
+        return sendJSON(res, 200, { ok: true, text: out.text || '' });
+      } catch (e) {
+        if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Groq API Key ទេ' });
+        return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Whisper: request failed' });
+      }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
