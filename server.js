@@ -2759,6 +2759,8 @@ function apiVideoUnavailable() { return { ok: false, error: 'video_not_available
 // The canonical code goes through the SAME sunoApiModel() path as the
 // app's own POST /api/gen/song (genBody.model = sunoApiModel(model)).
 const API_SONG_MODELS = [
+  { code: 'v6_1', label: 'V6.1 Ultra', suno: 'V6_1' },
+  { code: 'v6_1-wild', label: 'V6.1 Wild', suno: 'V6_1_WILD' },
   { code: 'v6', label: 'V6 Ultra', suno: 'V6' },
   { code: 'v6-wild', label: 'V6 Pro', suno: 'V6_WILD' },
   { code: 'v6-mini', label: 'V6 Mini', suno: 'V6_MINI' },
@@ -2773,6 +2775,8 @@ function apiSongModelsPublic() {
 function apiSongModelNormalize(m) {
   if (m === undefined || m === null || (typeof m === 'string' && !m.trim())) return 'v6';
   const s = String(m).trim().toLowerCase();
+  if (s === 'v6_1' || s === 'v6.1') return 'v6_1';
+  if (s === 'v6_1-wild' || s === 'v6_1_wild' || s === 'v6.1-wild') return 'v6_1-wild';
   if (s === 'v6') return 'v6';
   if (s === 'v6-wild' || s === 'v6_wild') return 'v6-wild';
   if (s === 'v6-mini' || s === 'v6_mini') return 'v6-mini';
@@ -5612,7 +5616,7 @@ const UPDATES_FILE = path.join(DATA_DIR, 'updates.json');
 const UPDATES_SEED_MODELS = {
   groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
   novai: ['cogview-3-flash', 'cogvideox-flash'],
-  suno: ['v6', 'v6-wild', 'v6-mini'],
+  suno: ['v6', 'v6-wild', 'v6-mini', 'v6_1', 'v6_1-wild'],
   magichour: ['z-image-turbo', 'flux-2-klein', 'flux-schnell', 'qwen-image-2.1', 'krea-2', 'gpt-image-2', 'nano-banana-2.1', 'nano-banana-pro', 'ltx-2.5', 'minimax-h3', 'kling-3.0', 'kling-4.0', 'veo-3.1', 'seedance-2.0', 'seedance-2.5'],
   musicapi: ['suno-v6'],
   tavus: [],
@@ -6141,6 +6145,8 @@ function sunoMissingSongs(st, onlyDefinitive) {
 }
 function sunoApiModel(m) {
   const s = String(m || '').trim().toLowerCase();
+  if (s === 'v6_1-wild' || s === 'v6_1_wild' || s === 'v6.1-wild') return 'V6_1_WILD';
+  if (s === 'v6_1' || s === 'v6.1') return 'V6_1';
   if (s === 'v6-wild' || s === 'v6_wild') return 'V6_WILD';
   if (s === 'v6-mini' || s === 'v6_mini') return 'V6_MINI';
   if (s === 'v5_5' || s === 'v5.5') return 'V5_5';
