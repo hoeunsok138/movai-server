@@ -6222,6 +6222,25 @@ function sunoContentRejection(j, msg) {
 // '413' in the message) so the caller can refund + show the
 // plain-language message instead of a generic error. Only 413 evidence
 // counts here — any other failure is a generic failure (still refunded).
+// Resilient creation (owner order 2026-12-15): his songs are his own
+// original work and must succeed. If the chosen model fails at submit
+// for a NON-content reason (key/credit/network/provider hiccup — key
+// rotation already ran), automatically fall back to another V6 model
+// before giving up. Charged once only (deduction happens before, the
+// fallback is inside the same request); exact refund if every route
+// fails. Definitive content rejections never fall back silently — the
+// provider's exact reason reaches the user, who can tap Try again.
+function sunoModelFallbackChain(apiModel) {
+  const chains = {
+    V6_1: ['V6_1', 'V6'],
+    V6_1_WILD: ['V6_1_WILD', 'V6_WILD', 'V6'],
+    V6_WILD: ['V6_WILD', 'V6'],
+    V6_MINI: ['V6_MINI', 'V6'],
+    V6: ['V6', 'V6_WILD'],
+    V5_5: ['V5_5', 'V6'],
+  };
+  return chains[apiModel] || [apiModel || 'V6'];
+}
 function sunoCoverRejected(j) {
   if (!j || typeof j !== 'object') return false;
   if (j.code === 413) return true;
@@ -8919,25 +8938,38 @@ async function apiRoute(req, res, urlPath) {
           if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: SONG_POOL, balance: _ded.balance, cost: SONG_COST });
           let out;
           try {
-            out = await withProviderKeyRotation('suno', async (k, endpoint) => {
-              const ep = endpoint.replace(/\/+$/, '');
-              let r;
+            // Model fallback chain (no fallback for My Voice persona —
+            // its model is forced). Content rejection stops the chain.
+            const _chain = genBody.personaId ? [genBody.model] : sunoModelFallbackChain(genBody.model);
+            let _lastErr = null;
+            for (const _tryModel of _chain) {
               try {
-                r = await fetch(ep + '/api/v1/generate', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify(genBody), signal: AbortSignal.timeout(60000) });
-              } catch (fe) {
-                const ne = rotErr('Suno: ' + String((fe && fe.message) || fe || 'network error'), 0);
-                ne.rotateOnly = true; throw ne;
+                out = await withProviderKeyRotation('suno', async (k, endpoint) => {
+                  const ep = endpoint.replace(/\/+$/, '');
+                  let r;
+                  try {
+                    r = await fetch(ep + '/api/v1/generate', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({}, genBody, { model: _tryModel })), signal: AbortSignal.timeout(60000) });
+                  } catch (fe) {
+                    const ne = rotErr('Suno: ' + String((fe && fe.message) || fe || 'network error'), 0);
+                    ne.rotateOnly = true; throw ne;
+                  }
+                  const j = await r.json().catch(() => null);
+                  const data = (j && j.data) || {};
+                  const taskId = typeof data.taskId === 'string' ? data.taskId : '';
+                  if (j && j.code === 200 && taskId) return { jobId: taskId, modelUsed: _tryModel };
+                  const _msg = sunoErrText(j, 'HTTP ' + r.status);
+                  const _e = rotErr('Suno: ' + _msg, (j && typeof j.code === 'number' && j.code) ? j.code : r.status);
+                  if (sunoContentRejection(j, _msg)) _e.nonRotatable = true;
+                  else if (r.status >= 500) _e.rotateOnly = true;
+                  throw _e;
+                }, '', sunoKeys);
+                break;
+              } catch (e2) {
+                _lastErr = e2;
+                if (e2 && e2.nonRotatable) throw e2;
               }
-              const j = await r.json().catch(() => null);
-              const data = (j && j.data) || {};
-              const taskId = typeof data.taskId === 'string' ? data.taskId : '';
-              if (j && j.code === 200 && taskId) return { jobId: taskId };
-              const _msg = sunoErrText(j, 'HTTP ' + r.status);
-              const _e = rotErr('Suno: ' + _msg, (j && typeof j.code === 'number' && j.code) ? j.code : r.status);
-              if (sunoContentRejection(j, _msg)) _e.nonRotatable = true;
-              else if (r.status >= 500) _e.rotateOnly = true;
-              throw _e;
-            }, '', sunoKeys);
+            }
+            if (!out) throw (_lastErr || new Error('Suno: request failed'));
           } catch (e) {
             await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : '') + ' failed');
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed' });
@@ -8945,7 +8977,7 @@ async function apiRoute(req, res, urlPath) {
           // Record what was actually charged (12 or 20) so a later
           // failure/timeout refunds the exact amount to this user.
           await sunoJobCostSave(out.jobId, body.email, SONG_COST, maxModeReq);
-          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: genBody.model, cost: SONG_COST, maxMode: maxModeReq });
+          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: genBody.model, modelUsed: out.modelUsed || genBody.model, modelFallback: !!(out.modelUsed && out.modelUsed !== genBody.model), cost: SONG_COST, maxMode: maxModeReq });
         }
         if (provider === 'magichour') {
           // Magic Hour music — POST /v1/ai-music-generator.
@@ -9910,12 +9942,16 @@ async function apiRoute(req, res, urlPath) {
         // check job); a reused job already carries its own lyrics.
         let out;
         try {
+          const _coverChain = _coverPersonaId ? [model] : sunoModelFallbackChain(model);
+          let _coverLastErr = null;
+          for (const _tryModel of _coverChain) {
+          try {
           out = await withProviderKeyRotation('suno', async (k, endpoint) => {
             const ep = endpoint.replace(/\/+$/, '');
             // v2.2.47: instrumental is ALWAYS sent (false unless the
             // user asked for instrumental) — Suno must never default
             // to instrumental on a cover.
-            const coverBody = { model, callBackUrl: SUNO_CALLBACK_URL, instrumental };
+            const coverBody = { model: _tryModel, callBackUrl: SUNO_CALLBACK_URL, instrumental };
             // v2.2.48: re-host on Suno's file host first (see cover-check).
             if (hasUpload) coverBody.uploadUrl = await sunoHostAudioUrl(k, uploadUrl, title);
             else { coverBody.taskId = taskId; coverBody.audioId = audioId; }
@@ -9935,7 +9971,9 @@ async function apiRoute(req, res, urlPath) {
             // v2.2.44: NO timeout on the upload-cover call — Suno's timing
             // is followed exactly (owner 12:18); the phone's Cancel button
             // stops the wait. Suno takes ~60s to accept a long upload.
-            const r = await fetch(ep + '/api/v1/generate/upload-cover', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify(coverBody) });
+            let r;
+            try { r = await fetch(ep + '/api/v1/generate/upload-cover', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify(coverBody) }); }
+            catch (fe) { const ne = rotErr('Suno: ' + String((fe && fe.message) || fe || 'network error'), 0); ne.rotateOnly = true; throw ne; }
             const j = await r.json().catch(() => null);
             if (sunoCoverRejected(j)) {
               // 413 = Suno's copyright/dedup guard: the source IS a
@@ -9953,9 +9991,20 @@ async function apiRoute(req, res, urlPath) {
               eCat.sunoMsg = sunoErrText(j, '');
               throw eCat;
             }
-            if (j && j.code === 200 && j.data && typeof j.data.taskId === 'string' && j.data.taskId) return { jobId: j.data.taskId };
-            throw rotErr('Suno: ' + sunoErrText(j, 'HTTP ' + r.status), r.status);
+            if (j && j.code === 200 && j.data && typeof j.data.taskId === 'string' && j.data.taskId) return { jobId: j.data.taskId, modelUsed: _tryModel };
+            const _cmsg = sunoErrText(j, 'HTTP ' + r.status);
+            const _ce = rotErr('Suno: ' + _cmsg, (j && typeof j.code === 'number' && j.code) ? j.code : r.status);
+            if (sunoContentRejection(j, _cmsg)) _ce.nonRotatable = true;
+            else if (r.status >= 500) _ce.rotateOnly = true;
+            throw _ce;
           }, '', sunoKeys);
+          break;
+          } catch (e2) {
+            _coverLastErr = e2;
+            if (e2 && (e2.coverRejected || e2.coverCatalog || e2.nonRotatable)) throw e2;
+          }
+          }
+          if (!out) throw (_coverLastErr || new Error('Suno: request failed'));
         } catch (e) {
           let refunded = false;
           // v2.2.46: a vocal retry deducted nothing, so there is nothing
@@ -9971,7 +10020,7 @@ async function apiRoute(req, res, urlPath) {
         }
         await coverPendingAdd({ jobId: out.jobId, email, uploadUrl: hasUpload ? uploadUrl : ('task:' + taskId + ':' + audioId), at: Date.now(), refunded: false, paid: !_vocalRetryOk, vocalRetryOf: _vocalRetryOk ? _origJobId : '' });
         if (_vocalRetryOk) return sendJSON(res, 200, { ok: true, jobId: out.jobId, vocalRetry: true });
-        return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits });
+        return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: model, modelUsed: out.modelUsed || model, modelFallback: !!(out.modelUsed && out.modelUsed !== model) });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ហៅ API មិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
