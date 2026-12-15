@@ -8441,7 +8441,7 @@ async function apiRoute(req, res, urlPath) {
     try {
       for (const x of pending) {
         try {
-          const stored = await cloudinaryStoreSong(x.audioUrl, x.title || '');
+          const stored = await cloudinaryStoreSong(x.audioUrl, x.title || '', Number(x.duration) || 0);
           if (stored && stored.mp3Url) { x.permanentMp3Url = stored.mp3Url; x.status = 'ready'; x.saveFailed = false; x.saveError = ''; }
           // Song-recovery (2026-12-06, loss point L1): a failed
           // permanent save used to be silently marked 'ready' with no
@@ -15992,7 +15992,28 @@ async function apiRoute(req, res, urlPath) {
   // {publicId, mp3Url, accountId, accountLabel}, or the marker 'gone'
   // when Cloudinary could not fetch the source (expired provider URL),
   // or null when every account failed (caller falls back to local).
-  async function cloudinaryStoreSong(u, title) {
+  async function cloudinaryStoreSong(u, title, expectedDuration) {
+    // Validate a stored asset before it becomes the permanent copy:
+    // a truncated fetch (plays only the beginning, owner 2026-12-15)
+    // must never be marked permanent. Returns true when acceptable.
+    function assetOk(res) {
+      if (!res || !res.public_id) return false;
+      var bytes = Number(res.bytes) || 0;
+      var dur = Number(res.duration) || 0;
+      if (bytes > 0 && bytes < 200000) return false; // <200KB cannot be a full song
+      if (expectedDuration > 20 && dur > 0 && dur < expectedDuration * 0.5) return false;
+      return true;
+    }
+    // Warm the derived ac_mp3,br_192k MP3 so the first iPhone play does
+    // not wait on / stall during on-the-fly transcoding.
+    async function warmDerived(mp3Url) {
+      try {
+        var clean = String(mp3Url || '').replace(/,fl_attachment(?::[^,\/]*)?/g, '');
+        var r = await fetch(clean, { signal: AbortSignal.timeout(60000) });
+        if (r && r.ok) { var buf = await r.arrayBuffer(); memLog('cloudinary-warm ok ' + buf.byteLength + ' bytes'); }
+        else memLog('cloudinary-warm http ' + (r && r.status));
+      } catch (e) { memLog('cloudinary-warm failed ' + String((e && e.message) || e).slice(0, 80)); }
+    }
     const candidates = await cloudinaryCandidates();
     if (!candidates.length) return null;
     // Round-robin: start from the account AFTER the one that stored the
@@ -16022,8 +16043,18 @@ async function apiRoute(req, res, urlPath) {
             const res = await Promise.race([c.uploader.upload(u, { resource_type: 'video', public_id: detId, overwrite: false }), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 120000); })]);
             const publicId = res && res.public_id;
             if (!publicId) continue;
+            memLog('cloudinary-upload result ' + publicId + ' bytes=' + (Number(res.bytes) || 0) + ' duration=' + (Number(res.duration) || 0) + ' expected=' + (Number(expectedDuration) || 0));
+            if (!assetOk(res)) {
+              // Incomplete stored file: force one fresh overwrite fetch;
+              // if still incomplete, do not mark permanent (caller keeps
+              // provider URL + saveFailed, later save re-run retries).
+              memLog('cloudinary-upload incomplete ' + publicId + ' - overwrite re-store');
+              const res2 = await Promise.race([c.uploader.upload(u, { resource_type: 'video', public_id: detId, overwrite: true, invalidate: true }), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 120000); })]);
+              if (!assetOk(res2)) { memLog('cloudinary-upload still incomplete ' + publicId); continue; }
+            }
             const mp3Url = cloudinaryMp3UrlFor(a, publicId, title);
             memLog('cloudinary-upload ok ' + publicId + ' via ' + (a.label || a.cloudName));
+            await warmDerived(mp3Url);
             await cloudinaryClearAccountMarks(a);
             await saveCloudinaryRotation({ lastAccountId: a.id, updatedAt: new Date().toISOString() });
             return { publicId, mp3Url, accountId: a.id, accountLabel: a.label || a.cloudName };
@@ -16033,6 +16064,16 @@ async function apiRoute(req, res, urlPath) {
             console.error('[cloudinary] upload via ' + (a.label || a.cloudName) + ' attempt ' + attempt + ' failed (' + kind + '):', msg.slice(0, 200));
             if (kind === 'exists') {
               // Asset already stored under our deterministic public_id.
+              // Validate it first: an earlier truncated store must be
+              // re-stored (overwrite), never reused as permanent.
+              try {
+                const info = await c.api.resource(cloudinaryPublicIdForUrl(u), { resource_type: 'video' });
+                if (!assetOk(info)) {
+                  memLog('cloudinary-exists incomplete ' + cloudinaryPublicIdForUrl(u) + ' bytes=' + (Number(info && info.bytes) || 0) + ' duration=' + (Number(info && info.duration) || 0) + ' - overwrite re-store');
+                  const res3 = await Promise.race([c.uploader.upload(u, { resource_type: 'video', public_id: cloudinaryPublicIdForUrl(u), overwrite: true, invalidate: true }), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 120000); })]);
+                  if (!assetOk(res3)) continue;
+                }
+              } catch (e2) { /* info unavailable: fall through to reuse */ }
               const mp3Url = cloudinaryMp3UrlFor(a, cloudinaryPublicIdForUrl(u), title);
               if (mp3Url) { await cloudinaryClearAccountMarks(a); await saveCloudinaryRotation({ lastAccountId: a.id, updatedAt: new Date().toISOString() }); return { publicId: cloudinaryPublicIdForUrl(u), mp3Url, accountId: a.id, accountLabel: a.label || a.cloudName }; }
             }
@@ -17175,7 +17216,7 @@ async function apiRoute(req, res, urlPath) {
         // clear error instead of crashing the server. The website keeps
         // the provider URL in that case (temporary) and retries later.
         if (!await cloudinaryConfigured()) return sendJSON(res, 200, { ok: false, error: 'cloudinary not configured', url });
-        const cl = await cloudinaryStoreSong(url, title);
+        const cl = await cloudinaryStoreSong(url, title, Number(body && body.duration) || 0);
         if (cl === 'gone') return sendJSON(res, 200, { ok: false, error: 'gone', url });
         if (cl && cl.mp3Url) {
           memLog('song-store-end');
