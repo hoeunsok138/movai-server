@@ -6174,7 +6174,7 @@ function sunoMissingSongs(st, onlyDefinitive) {
     if (x.status === 'failed' && st.failReason) reason = 'provider reported this clip failed: ' + st.failReason;
     else if (!x.audioUrl && !x.streamAudioUrl && !x.permanentMp3Url) reason = 'provider gave no audio URL for this clip';
     else if (x.status === 'failed') reason = 'provider reported this clip failed; provider gave no reason';
-    else if (!x.audioUrl && !x.permanentMp3Url && x.streamAudioUrl) reason = 'provider never sent the final audio URL for this clip (only a preview); provider gave no reason';
+    else if (!x.audioUrl && !x.permanentMp3Url && x.streamAudioUrl && x.status !== 'ready') reason = 'provider never sent the final audio URL for this clip (only a preview); provider gave no reason';
     else if (x.saveFailed) reason = 'permanent save failed: ' + (x.saveError || 'unknown error');
     else if (x.status === 'saving' || x.status === 'streaming' || x.status === 'generating') reason = 'clip never finished — still ' + x.status + ' when the task ended; provider gave no reason';
     else reason = 'provider gave no reason';
@@ -8434,14 +8434,14 @@ async function apiRoute(req, res, urlPath) {
     // gate meant a clip whose final URL arrived AFTER the save ran was
     // never saved at all. Re-runs are now allowed whenever a clip is
     // still unsaved; concurrent runs are still blocked by saveRunning.
-    var pending = st.songs.filter(function(x) { return x.audioUrl && !x.permanentMp3Url && x.status !== 'failed'; });
+    var pending = st.songs.filter(function(x) { return (x.audioUrl || x.streamAudioUrl) && !x.permanentMp3Url && x.status !== 'failed'; });
     if (st.saveStarted && !pending.length) return;
     st.saveStarted = true;
     st.saveRunning = true;
     try {
       for (const x of pending) {
         try {
-          const stored = await cloudinaryStoreSong(x.audioUrl, x.title || '', Number(x.duration) || 0);
+          const stored = await cloudinaryStoreSong(x.audioUrl || x.streamAudioUrl, x.title || '', Number(x.duration) || 0);
           if (stored && stored.mp3Url) { x.permanentMp3Url = stored.mp3Url; x.status = 'ready'; x.saveFailed = false; x.saveError = ''; }
           // Song-recovery (2026-12-06, loss point L1): a failed
           // permanent save used to be silently marked 'ready' with no
@@ -8456,7 +8456,7 @@ async function apiRoute(req, res, urlPath) {
       // A clip with no final URL at all can never be saved — it must not
       // block the task from becoming 'ready' (the missing-song check
       // reports it instead of leaving the task stuck in 'saving').
-      var allReady = st.songs.length > 0 && st.songs.every(function(x) { return x.status === 'ready' || x.status === 'failed' || (!x.audioUrl && !x.permanentMp3Url); });
+      var allReady = st.songs.length > 0 && st.songs.every(function(x) { return x.status === 'ready' || x.status === 'failed' || (!x.audioUrl && !x.streamAudioUrl && !x.permanentMp3Url); });
       if (allReady) st.status = 'ready';
       st.updatedAt = Date.now();
       sunoStreamPersist(taskId);
@@ -8504,10 +8504,10 @@ async function apiRoute(req, res, urlPath) {
         var exists = false;
         for (var j = 0; j < arr.length; j++) {
           var it = arr[j] || {};
-          if ((s.audioId && it.id && it.id === s.audioId) || (it.src && it.src === url) || (it.url && it.url === url)) { exists = true; break; }
+          if ((s.audioId && it.id && it.id === s.audioId) || (s.audioId && it.audioId && String(it.audioId) === String(s.audioId)) || (it.src && it.src === url) || (it.url && it.url === url) || (it.streamUrl && s.streamAudioUrl && it.streamUrl === s.streamAudioUrl)) { exists = true; break; }
         }
         if (exists) continue;
-        arr.unshift({ id: s.audioId || ('task:' + (s.taskId || '')), title: s.title || '', src: url, url: url, audioId: s.audioId || '', taskId: s.taskId || '', ts: Date.now(), createdAt: new Date().toISOString() });
+        arr.unshift({ id: s.audioId || ('task:' + (s.taskId || '')), type: 'song', mode: 'song', origin: 'created', recoveredByRobot: true, title: s.title || '', src: url, url: url, streamUrl: s.streamAudioUrl || '', image: s.image || '', duration: Number(s.duration) || 0, audioId: s.audioId || '', taskId: s.taskId || '', ts: Date.now(), createdAt: new Date().toISOString() });
         changed = true;
       }
       if (!changed) return false;
@@ -13321,6 +13321,7 @@ async function apiRoute(req, res, urlPath) {
         if (!prev || numOr(clean.ts, 0) > numOr(prev.ts, 0)) byKey[k] = clean;
       }
       const merged = Object.values(byKey).sort((a, b) => numOr(b.ts, 0) - numOr(a.ts, 0)).slice(0, 300);
+      const savedIds = merged.map((it) => String((it && it.id) || '')).filter(Boolean);
       h[email] = merged;
       await saveHistory(h);
       // Critical write: confirm history.json is on GitHub BEFORE
@@ -13328,7 +13329,7 @@ async function apiRoute(req, res, urlPath) {
       // reported as saved.
       scheduleBackup('history.json');
       if (tombsChanged) { await saveDeletedItems(tombs); scheduleBackup('deleted-items.json'); }
-      return sendJSON(res, 200, { ok: true, email, items: merged });
+      return sendJSON(res, 200, { ok: true, email, items: merged, savedIds });
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
