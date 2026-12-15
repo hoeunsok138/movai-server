@@ -1389,7 +1389,7 @@ async function coverPendingRefund(jobId) {
     // refunding either would mint free credits. Legacy entries (no paid
     // flag): paid = a fresh cover, or a check job consumed at Generate.
     if (!(it.paid === true || (!it.vocalRetryOf && (!it.checked || it.used)))) return false;
-    const rf = await refundForGeneration(it.email, 0, 12, 'song:cover failed');
+    const rf = await refundForGeneration(it.email, 0, it.cost === MAX_MODE_SONG_COST ? MAX_MODE_SONG_COST : 12, 'song:cover failed');
     if (!(rf && rf.ok)) return false;
     it.refunded = true;
     await coverPendingSave(a);
@@ -9676,6 +9676,10 @@ async function apiRoute(req, res, urlPath) {
         if (!uploadUrl) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើសរើសបទចម្រៀងជាមុនសិន · Please choose a song first' });
         if (!/^https?:\/\//i.test(uploadUrl)) return sendJSON(res, 200, { ok: false, error: 'Link បទចម្រៀងមិនត្រឹមត្រូវទេ · Invalid audio URL' });
         const model = sunoApiModel(body.model || 'v6');
+        // Max Mode for covers (owner order 2026-12-15; provider docs
+        // confirm upload-cover supports maxMode on V6 models, 2x
+        // provider credits): 20 Song Credits, exact refunds.
+        let coverMaxMode = body.maxMode === true;
         const style = typeof body.style === 'string' ? body.style.slice(0, 1000) : '';
         const title = typeof body.title === 'string' ? body.title.slice(0, 80) : '';
         let lyrics = typeof body.lyrics === 'string' ? body.lyrics.slice(0, 5000) : '';
@@ -9852,6 +9856,9 @@ async function apiRoute(req, res, urlPath) {
           }
           _coverPersonaId = _mv.voiceId;
         }
+        if (coverMaxMode && (!maxModeSupportedModel(body.model || 'v6') || _coverPersonaId)) {
+          return sendJSON(res, 200, { ok: false, error: 'Max Mode ប្រើបានតែជាមួយម៉ូដែល V6 ប៉ុណ្ណោះ · Max Mode needs a V6 model (not V5.5 or My Voice)', maxModeUnsupported: true });
+        }
         const sunoKeys = (await adminProviderKeyList('suno')).filter((e) => e.endpoint);
         if (!sunoKeys.length) {
           if (!(await adminProviderKeyList('suno')).length) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Suno Key ទេ' });
@@ -9875,6 +9882,7 @@ async function apiRoute(req, res, urlPath) {
             return sendJSON(res, 200, { ok: false, error: 'Cover នេះសាកម្ដងទៀតមិនបានទេ — សូមបង្កើត Cover ថ្មី · This cover cannot be retried — please create a new cover' });
           }
           _vocalRetryOk = true;
+          if (_orig.maxMode === true && !_coverPersonaId) coverMaxMode = true;
         }
         // COVER_COST is local: SONG_COST is a `let` scoped to the
         // /api/gen/song callback and is NOT visible here.
@@ -9925,11 +9933,11 @@ async function apiRoute(req, res, urlPath) {
           const _cand = await coverPendingById(_reuseId, email);
           if (_cand && _cand.checked === true && !_cand.used && _cand.uploadUrl === (hasUpload ? uploadUrl : ('task:' + taskId + ':' + audioId))) {
             const _p = _cand.params || {};
-            const _same = (_p.title || '') === title && (_p.style || '') === style && (_p.lyrics || '') === lyrics && (_p.model || '') === model && (_p.vocalGender || '') === (vocalGender || '') && !!_p.instrumental === !!instrumental && !!_p.myVoice === (body.myVoice === true || body.voice === 'myvoice');
+            const _same = (_p.title || '') === title && (_p.style || '') === style && (_p.lyrics || '') === lyrics && (_p.model || '') === model && (_p.vocalGender || '') === (vocalGender || '') && !!_p.instrumental === !!instrumental && !!_p.myVoice === (body.myVoice === true || body.voice === 'myvoice') && !!_p.maxMode === coverMaxMode;
             if (_same) _reuseJob = _cand;
           }
         }
-        const COVER_COST = 12; // Suno cover = 12 Song Credits flat (same as a Suno song).
+        const COVER_COST = coverMaxMode ? MAX_MODE_SONG_COST : 12; // cover 12, Max Mode cover 20
         // v2.2.46: a vocal retry skips the deduction entirely (same attempt).
         const _ded = _vocalRetryOk ? { ok: true } : await deductForGeneration(email, 0, COVER_COST, 'song:cover');
         if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: 'song', balance: _ded.balance, cost: COVER_COST });
@@ -9966,6 +9974,7 @@ async function apiRoute(req, res, urlPath) {
             // cover came back music-only, no singing voice).
             const _aw = _vocalRetryOk ? 1 : ((typeof body.audioWeight === 'number' && body.audioWeight >= 0 && body.audioWeight <= 1) ? body.audioWeight : 0.95);
             const _sw = (typeof body.styleWeight === 'number' && body.styleWeight >= 0 && body.styleWeight <= 1) ? body.styleWeight : 0.5;
+            if (coverMaxMode) coverBody.maxMode = true;
             coverBody.audioWeight = _aw;
             coverBody.styleWeight = _sw;
             // v2.2.44: NO timeout on the upload-cover call — Suno's timing
@@ -10018,9 +10027,10 @@ async function apiRoute(req, res, urlPath) {
           }
           return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed', refunded });
         }
-        await coverPendingAdd({ jobId: out.jobId, email, uploadUrl: hasUpload ? uploadUrl : ('task:' + taskId + ':' + audioId), at: Date.now(), refunded: false, paid: !_vocalRetryOk, vocalRetryOf: _vocalRetryOk ? _origJobId : '' });
+        await coverPendingAdd({ jobId: out.jobId, email, uploadUrl: hasUpload ? uploadUrl : ('task:' + taskId + ':' + audioId), at: Date.now(), refunded: false, paid: !_vocalRetryOk, vocalRetryOf: _vocalRetryOk ? _origJobId : '', cost: COVER_COST, maxMode: coverMaxMode });
+        if (!_vocalRetryOk) await sunoJobCostSave(out.jobId, email, COVER_COST, coverMaxMode);
         if (_vocalRetryOk) return sendJSON(res, 200, { ok: true, jobId: out.jobId, vocalRetry: true });
-        return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: model, modelUsed: out.modelUsed || model, modelFallback: !!(out.modelUsed && out.modelUsed !== model) });
+        return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: model, modelUsed: out.modelUsed || model, modelFallback: !!(out.modelUsed && out.modelUsed !== model), cost: COVER_COST, maxMode: coverMaxMode });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ហៅ API មិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
