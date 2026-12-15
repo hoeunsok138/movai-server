@@ -14474,6 +14474,187 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
+
+  // ---- MovAi Player Vocal Remover (owner order 2026-12-16) ----
+  // Device-bound, NO Song Credits. Free: 5 fresh splits per device per
+  // rolling 7 days. Upgrade $4.99 = unlimited for 15 days (KHQR receipt
+  // -> purchase-request kind 'player-upgrade' -> Admin approves -> grant
+  // on the device record below). After expiry: back to Free 5/7 days.
+  // Split itself reuses Disband/Doseedo (splitSeparateWithProviders,
+  // keys from Admin, never exposed). Same file hash = cached provider
+  // job re-polled for fresh stem URLs, no quota consumed.
+  const PLAYER_VR_FREE_USES = 5, PLAYER_VR_WINDOW_MS = 7 * 86400000;
+  const PLAYER_VR_PRICE = 4.99, PLAYER_VR_UPGRADE_MS = 15 * 86400000;
+  function playerDeviceId(v) {
+    const id = String(v || '').trim().slice(0, 80);
+    return /^[A-Za-z0-9_-]{8,80}$/.test(id) ? id : '';
+  }
+  async function playerVrDevicesLoad() {
+    const j = await loadKvDoc('player-vr-devices', null);
+    return (j && typeof j === 'object' && j.devices && typeof j.devices === 'object') ? j : { devices: {} };
+  }
+  async function playerVrDevicesSave(doc) { await saveKvDoc('player-vr-devices', doc, 'player-vr-devices.json'); }
+  function playerVrQuota(rec) {
+    const now = Date.now();
+    const uses = (Array.isArray(rec && rec.uses) ? rec.uses : []).filter((t) => now - Number(t) < PLAYER_VR_WINDOW_MS);
+    const upgradeUntil = Number(rec && rec.upgradeUntil) || 0;
+    const upgraded = upgradeUntil > now;
+    return {
+      upgraded, upgradeUntil: upgraded ? upgradeUntil : 0,
+      freeUsed: uses.length, freeLimit: PLAYER_VR_FREE_USES,
+      freeLeft: upgraded ? null : Math.max(0, PLAYER_VR_FREE_USES - uses.length),
+      nextFreeAt: (!upgraded && uses.length >= PLAYER_VR_FREE_USES) ? (Math.min.apply(null, uses) + PLAYER_VR_WINDOW_MS) : 0,
+      price: PLAYER_VR_PRICE, upgradeDays: 15, _uses: uses,
+    };
+  }
+  function playerVrPublic(q) { const o = Object.assign({}, q); delete o._uses; return o; }
+  function playerVrStems(provider, stems) {
+    const rows = Array.isArray(stems) ? stems.filter((x) => x && x.url) : [];
+    const vocals = rows.find((x) => x.name === 'vocals');
+    const music = rows.filter((x) => x.name !== 'vocals');
+    // Disband VR: vocals + music. Doseedo: vocals + 5 music stems
+    // (client mixes them together as the music side).
+    const musicOnly = music.filter((x) => x.name === 'music');
+    return { vocalsUrl: vocals ? vocals.url : '', musicUrls: (musicOnly.length ? musicOnly : music).map((x) => x.url) };
+  }
+  async function playerVrCacheLoad() {
+    const j = await loadKvDoc('player-vr-cache', null);
+    return (j && typeof j === 'object' && j.entries && typeof j.entries === 'object') ? j : { entries: {} };
+  }
+  // POST /api/player/vr/status {deviceId} -> quota
+  if (req.method === 'POST' && urlPath === '/api/player/vr/status') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const deviceId = playerDeviceId(body && body.deviceId);
+      if (!deviceId) return sendJSON(res, 200, { ok: false, error: 'device required' });
+      const doc = await playerVrDevicesLoad();
+      if (!doc.devices[deviceId]) { doc.devices[deviceId] = { uses: [], upgradeUntil: 0, createdAt: Date.now() }; await playerVrDevicesSave(doc); }
+      return sendJSON(res, 200, { ok: true, quota: playerVrPublic(playerVrQuota(doc.devices[deviceId])) });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // POST /api/player/vr/split {deviceId, hash, filename, data(base64)}
+  if (req.method === 'POST' && urlPath === '/api/player/vr/split') {
+    readJSONBody(req, 48 * 1024 * 1024).then(async (body) => {
+      try {
+        const deviceId = playerDeviceId(body && body.deviceId);
+        if (!deviceId) return sendJSON(res, 200, { ok: false, error: 'device required' });
+        const hash = String((body && body.hash) || '').trim().slice(0, 128).replace(/[^A-Za-z0-9_-]/g, '');
+        const doc = await playerVrDevicesLoad();
+        if (!doc.devices[deviceId]) doc.devices[deviceId] = { uses: [], upgradeUntil: 0, createdAt: Date.now() };
+        const rec = doc.devices[deviceId];
+        let quota = playerVrQuota(rec);
+        // Cache first: same song split before -> fresh URLs, no quota.
+        if (hash) {
+          const cache = await playerVrCacheLoad();
+          const hit = cache.entries[hash];
+          if (hit && hit.provider && hit.jobId) {
+            try {
+              const keys = await adminProviderKeyList(hit.provider);
+              const ordered = hit.keyIndex >= 0 && keys[hit.keyIndex] ? [keys[hit.keyIndex]].concat(keys.filter((_, i) => i !== hit.keyIndex)) : keys;
+              for (const cand of ordered) {
+                try {
+                  const r = await splitPollJob(hit.provider, cand.key, hit.jobId, 0);
+                  if (r && r.done && r.stems && r.stems.length) {
+                    const st = playerVrStems(hit.provider, r.stems);
+                    if (st.vocalsUrl && st.musicUrls.length) return sendJSON(res, 200, { ok: true, cached: true, provider: hit.provider, jobId: hit.jobId, stems: st, quota: playerVrPublic(quota) });
+                  }
+                  return sendJSON(res, 200, { ok: false, error: 'split_timeout', code: 'split_timeout', provider: hit.provider, jobId: hit.jobId, hash, quota: playerVrPublic(quota) });
+                } catch (e) { if (e && (e.code === 'disband_not_found' || e.code === 'doseedo_not_found')) continue; throw e; }
+              }
+            } catch (e) { /* cached job gone: fresh split below */ }
+          }
+        }
+        if (!quota.upgraded && quota.freeLeft <= 0) {
+          await playerVrDevicesSave(doc);
+          return sendJSON(res, 200, { ok: false, error: 'player_vr_quota', code: 'player_vr_quota', needUpgrade: true, quota: playerVrPublic(quota) });
+        }
+        const b64 = typeof (body && body.data) === 'string' ? body.data.replace(/\s/g, '') : '';
+        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return sendJSON(res, 200, { ok: false, error: 'audio data required' });
+        const bytes = Buffer.from(b64, 'base64');
+        if (!bytes.length || bytes.length > 40 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'file too big (max 40 MB)', code: 'split_too_big' });
+        const filename = String((body && body.filename) || 'song.mp3').replace(/[^\w.\- ]+/g, '').slice(0, 100) || 'song.mp3';
+        // Consume the free use up front (upgraded = unlimited); refund
+        // it if both providers fail outright. Timeout keeps the use
+        // (job alive, client polls /job).
+        let consumed = false;
+        if (!quota.upgraded) { rec.uses = quota._uses.concat([Date.now()]); consumed = true; await playerVrDevicesSave(doc); }
+        let out;
+        try {
+          out = await splitSeparateWithProviders(bytes, filename, true, SPLIT_POST_WAIT_MS);
+        } catch (e) {
+          if (e && e.code === 'split_timeout') {
+            if (hash) { const cache = await playerVrCacheLoad(); cache.entries[hash] = { provider: e.provider || '', jobId: e.jobId || '', keyIndex: (typeof e.keyIndex === 'number' ? e.keyIndex : -1), at: Date.now() }; await saveKvDoc('player-vr-cache', cache, 'player-vr-cache.json'); }
+            return sendJSON(res, 200, { ok: false, error: 'split_timeout', code: 'split_timeout', provider: e.provider || '', jobId: e.jobId || '', hash, quota: playerVrPublic(playerVrQuota(rec)) });
+          }
+          if (consumed) { rec.uses = (rec.uses || []).slice(0, -1); await playerVrDevicesSave(doc); }
+          if (e && e.code === 'split_no_provider') return sendJSON(res, 200, { ok: false, error: 'split_no_provider', code: 'split_no_provider' });
+          if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'split_no_key', code: 'split_no_key' });
+          return sendJSON(res, 200, { ok: false, error: 'split_failed', code: 'split_failed', message: String((e && e.message) || 'split failed').slice(0, 200) });
+        }
+        if (hash) { const cache = await playerVrCacheLoad(); cache.entries[hash] = { provider: out.provider, jobId: out.jobId, keyIndex: out.keyIndex, at: Date.now() }; await saveKvDoc('player-vr-cache', cache, 'player-vr-cache.json'); }
+        const st = playerVrStems(out.provider, out.stems);
+        return sendJSON(res, 200, { ok: true, provider: out.provider, jobId: out.jobId, stems: st, quota: playerVrPublic(playerVrQuota(rec)) });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: 'player vr failed: ' + String((e && e.message) || 'unknown').slice(0, 200) }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // GET /api/player/vr/job?provider=&jobId=&hash= — poll a running split
+  if (req.method === 'GET' && urlPath === '/api/player/vr/job') {
+    (async () => {
+      const qp = new URL(req.url, 'http://localhost').searchParams;
+      const provider = String(qp.get('provider') || '').toLowerCase();
+      const jobId = String(qp.get('jobId') || '').slice(0, 200);
+      const hash = String(qp.get('hash') || '').slice(0, 128).replace(/[^A-Za-z0-9_-]/g, '');
+      if ((provider !== 'disband' && provider !== 'doseedo') || !jobId) return sendJSON(res, 200, { ok: false, error: 'bad job' });
+      const keys = await adminProviderKeyList(provider);
+      if (!keys.length) return sendJSON(res, 200, { ok: false, error: 'split_no_key', code: 'split_no_key' });
+      for (const cand of keys) {
+        let r;
+        try { r = await splitPollJob(provider, cand.key, jobId, 0); }
+        catch (e) {
+          if (e && (e.code === 'disband_not_found' || e.code === 'doseedo_not_found')) continue;
+          return sendJSON(res, 200, { ok: false, error: 'split_failed', code: 'split_failed' });
+        }
+        if (r && r.done && r.stems && r.stems.length) {
+          if (hash) { const cache = await playerVrCacheLoad(); cache.entries[hash] = { provider, jobId, keyIndex: keys.indexOf(cand), at: Date.now() }; await saveKvDoc('player-vr-cache', cache, 'player-vr-cache.json'); }
+          return sendJSON(res, 200, { ok: true, done: true, provider, jobId, stems: playerVrStems(provider, r.stems) });
+        }
+        return sendJSON(res, 200, { ok: true, done: false, status: 'processing', provider, jobId });
+      }
+      return sendJSON(res, 200, { ok: false, error: 'split_not_found', code: 'split_not_found' });
+    })().catch(() => sendJSON(res, 200, { ok: false, error: 'job check failed' }));
+    return;
+  }
+  // POST /api/player/upgrade/request {deviceId, email, method, receiptUrl}
+  // Reuses purchase-requests + Admin approve (kind 'player-upgrade').
+  if (req.method === 'POST' && urlPath === '/api/player/upgrade/request') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const deviceId = playerDeviceId(body && body.deviceId);
+      const email = normEmail(body && body.email);
+      if (!deviceId) return sendJSON(res, 200, { ok: false, error: 'device required' });
+      if (!email) return sendJSON(res, 200, { ok: false, error: 'Please enter your Gmail' });
+      const receiptUrl = typeof (body && body.receiptUrl) === 'string' ? body.receiptUrl.trim().slice(0, 500) : '';
+      if (!receiptUrl) return sendJSON(res, 200, { ok: false, error: 'Please upload your receipt first' });
+      const reqs = await loadPurchaseRequests();
+      const dup = reqs.some((x) => x && x.kind === 'player-upgrade' && x.deviceId === deviceId && x.status === 'pending');
+      if (dup) return sendJSON(res, 200, { ok: false, error: 'already_sent', alreadySent: true });
+      const now = new Date().toISOString();
+      const r = {
+        id: newPurchaseId(), email, packageId: 'player-upgrade', kind: 'player-upgrade',
+        method: (body && body.method) === 'usdt' ? 'usdt' : 'khqr',
+        plan: 'MovAi Player Vocal Remover · 15 days', amount: PLAYER_VR_PRICE,
+        credits: 0, songCredits: 0, days: 15, deviceId, receiptUrl,
+        status: 'pending', createdAt: now, updatedAt: now,
+      };
+      r.dupReceipt = reqs.some((x) => x.receiptUrl && x.receiptUrl === receiptUrl);
+      reqs.push(r);
+      await savePurchaseRequests(reqs);
+      scheduleBackup('purchase-requests.json');
+      await addNotification('purchase-request', email, '🎤 សំណើទិញ MovAi Player Vocal Remover · Player upgrade request', email + ' · Device ' + deviceId.slice(0, 12) + ' សុំ Upgrade Vocal Remover 15 ថ្ងៃ តម្លៃ $4.99 (KHQR — មានវិក្កយបត្រភ្ជាប់មក)', { extra: { pkg: 'player-upgrade', pkgName: 'MovAi Player Vocal Remover · 15 days', priceText: '$4.99', creditText: 'Unlimited vocal remover 15 days', playerUpgrade: true, deviceId } });
+      return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status } });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
   // POST /api/public/purchase-event — PUBLIC (no admin key). Records one
   // step of the credit-package buy funnel so the admin can see who viewed a
   // package, chose a method, saw the QR, uploaded a receipt, sent the
@@ -14739,6 +14920,27 @@ async function apiRoute(req, res, urlPath) {
         await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · Gmail slot approved', 'Gmail Slot 1 គណនី ($' + walletMoney(r.amount || 0).toFixed(2) + ') បានអនុម័ត — ឥឡូវ ' + r.email + ' អាចចូលប្រើបានហើយ · Your extra Gmail slot is approved — you can sign in now', { extra: { deviceSlot: true, fingerprint: dsFp2, decision: 'approved' } });
         await markPurchaseRequestDecided(r.email, r.packageId, 'approved', dsNow);
         return sendJSON(res, 200, { ok: true, request: r, slots: dsRec2.slots, deviceLimit: Math.min(dsDl2.limit + dsRec2.slots, dsDl2.maxAccounts) });
+      }
+      if (r.kind === 'player-upgrade') {
+        // Player Vocal Remover approve: grant 15 days unlimited on the
+        // DEVICE (no account/credits touched). Stacks from now or from
+        // the current expiry if still upgraded.
+        const puNow = Date.now();
+        const puDoc = await playerVrDevicesLoad();
+        const puId = playerDeviceId(r.deviceId);
+        if (!puId) return sendJSON(res, 200, { ok: false, error: 'device not found' });
+        if (!puDoc.devices[puId]) puDoc.devices[puId] = { uses: [], upgradeUntil: 0, createdAt: puNow };
+        const puRec = puDoc.devices[puId];
+        puRec.upgradeUntil = Math.max(puNow, Number(puRec.upgradeUntil) || 0) + PLAYER_VR_UPGRADE_MS;
+        await playerVrDevicesSave(puDoc);
+        r.status = 'approved';
+        r.decidedAt = new Date(puNow).toISOString();
+        r.updatedAt = r.decidedAt;
+        await savePurchaseRequests(reqs);
+        scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · Player Vocal Remover approved', 'MovAi Player Vocal Remover ($4.99) បានអនុម័ត — ប្រើគ្មានកំណត់ 15 ថ្ងៃលើឧបករណ៍នេះ · Unlimited vocal remover for 15 days on this device', { extra: { playerUpgrade: true, deviceId: puId, decision: 'approved' } });
+        await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
+        return sendJSON(res, 200, { ok: true, request: r, upgradeUntil: puRec.upgradeUntil });
       }
       if (r.kind === 'pin-delete') {
         // Delete-PIN approve: nothing to grant server-side (the PIN is
