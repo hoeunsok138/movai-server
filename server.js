@@ -1437,13 +1437,15 @@ async function coverPendingById(jobId, email) {
 }
 // Mark a check job as consumed (paid for at Generate) so a second
 // Generate can never reuse it for free.
-async function coverPendingMarkUsed(jobId) {
+async function coverPendingMarkUsed(jobId, cost, maxMode) {
   try {
     const a = await coverPendingLoad();
     const it = a.find((x) => x && x.jobId === jobId);
     if (!it) return false;
     it.used = true;
     it.paid = true;
+    if (cost) it.cost = cost === MAX_MODE_SONG_COST ? MAX_MODE_SONG_COST : 12;
+    it.maxMode = maxMode === true;
     await coverPendingSave(a);
     return true;
   } catch (e) { return false; }
@@ -9735,6 +9737,7 @@ async function apiRoute(req, res, urlPath) {
             if (lyrics) checkBody.lyrics = lyrics;
             if (vocalGender) checkBody.vocalGender = vocalGender;
             if (_checkPersonaId) { checkBody.personaId = _checkPersonaId; checkBody.personaModel = 'voice_persona'; }
+            if (coverMaxMode && !_checkPersonaId && maxModeSupportedModel(body.model || 'v6')) checkBody.maxMode = true;
             checkBody.audioWeight = 0.95;
             checkBody.styleWeight = 0.5;
             // NO timeout — Suno's timing is followed exactly (owner
@@ -9765,7 +9768,7 @@ async function apiRoute(req, res, urlPath) {
           }
           return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed' });
         }
-        const _params = { title, style, lyrics, model, vocalGender: vocalGender || '', instrumental: !!instrumental, myVoice: !!_myVoice };
+        const _params = { title, style, lyrics, model, vocalGender: vocalGender || '', instrumental: !!instrumental, myVoice: !!_myVoice, maxMode: !!(coverMaxMode && !_checkPersonaId && maxModeSupportedModel(body.model || 'v6')) };
         await coverPendingAdd({ jobId: out.jobId, email, uploadUrl, at: Date.now(), refunded: false, checked: true, used: false, paid: false, params: _params });
         return sendJSON(res, 200, { ok: true, jobId: out.jobId, lyrics });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ហៅ API មិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
@@ -9839,6 +9842,11 @@ async function apiRoute(req, res, urlPath) {
         // match, so a music-only request never carries lyrics anywhere.
         if (instrumental) lyrics = '';
         const vocalGender = (body.vocalGender === 'm' || body.vocalGender === 'f') ? body.vocalGender : undefined;
+        // Max Mode for covers (owner order 2026-12-15): declared HERE in
+        // the cover endpoint — it was mistakenly declared only in
+        // cover-check, so every cover Generate threw
+        // "coverMaxMode is not defined" before any charge.
+        let coverMaxMode = body.maxMode === true;
         // v2.2.42: My Voice for covers (Suno upload-cover supports
         // personaId + personaModel 'voice_persona'). Fail BEFORE any
         // credit is deducted if the voice is not ready — never silently
@@ -9942,8 +9950,9 @@ async function apiRoute(req, res, urlPath) {
         const _ded = _vocalRetryOk ? { ok: true } : await deductForGeneration(email, 0, COVER_COST, 'song:cover');
         if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: 'song', balance: _ded.balance, cost: COVER_COST });
         if (_reuseJob) {
-          await coverPendingMarkUsed(_reuseJob.jobId);
-          return sendJSON(res, 200, { ok: true, jobId: _reuseJob.jobId, reused: true, credits: _ded.credits, songCredits: _ded.songCredits });
+          await coverPendingMarkUsed(_reuseJob.jobId, COVER_COST, coverMaxMode);
+          await sunoJobCostSave(_reuseJob.jobId, email, COVER_COST, coverMaxMode);
+          return sendJSON(res, 200, { ok: true, jobId: _reuseJob.jobId, reused: true, credits: _ded.credits, songCredits: _ded.songCredits, cost: COVER_COST, maxMode: coverMaxMode });
         }
         // v2.2.48: the no-lyrics transcribe moved ABOVE the reuse match
         // (a transcribable song must break reuse of an empty-lyrics
