@@ -8493,14 +8493,20 @@ async function apiRoute(req, res, urlPath) {
   // rows — same load-then-save pattern as the other history writers.
   async function sunoRecoveryEnsureHistory(email, songs) {
     try {
-      if (!email || !Array.isArray(songs) || !songs.length) return false;
+      if (!email || !Array.isArray(songs) || !songs.length) return 0;
+      var tombs = null;
+      try { tombs = await loadDeletedItems(); } catch (e) {}
       var h = await loadHistory();
       var arr = Array.isArray(h[email]) ? h[email] : [];
       var changed = false;
+      var added = 0;
       for (var i = 0; i < songs.length; i++) {
         var s = songs[i] || {};
         var url = s.permanentMp3Url || s.audioUrl || s.url || '';
         if (!url) continue;
+        // A song the owner deleted stays deleted — recovery must never
+        // resurrect a tombstoned id/audioId/url.
+        if (tombs && tombs.history && ((s.audioId && tombs.history['id:' + s.audioId]) || tombs.history['url:' + url])) continue;
         var exists = false;
         for (var j = 0; j < arr.length; j++) {
           var it = arr[j] || {};
@@ -8509,12 +8515,13 @@ async function apiRoute(req, res, urlPath) {
         if (exists) continue;
         arr.unshift({ id: s.audioId || ('task:' + (s.taskId || '')), type: 'song', mode: 'song', origin: 'created', recoveredByRobot: true, title: s.title || '', src: url, url: url, streamUrl: s.streamAudioUrl || '', image: s.image || '', duration: Number(s.duration) || 0, audioId: s.audioId || '', taskId: s.taskId || '', ts: Date.now(), createdAt: new Date().toISOString() });
         changed = true;
+        added++;
       }
-      if (!changed) return false;
+      if (!changed) return 0;
       h[email] = arr;
       await saveHistory(h);
-      return true;
-    } catch (e) { return false; }
+      return added;
+    } catch (e) { return 0; }
   }
   // Song recovery (2026-12-06): detect a 1-of-2 terminal task, log the
   // TRUE reason, re-fetch the missing clip from the provider's
@@ -8530,7 +8537,16 @@ async function apiRoute(req, res, urlPath) {
     try {
       var st = null;
       try { st = await sunoStreamLoad(taskId); } catch (e) {}
-      if (!st) return { recovered: false, reason: 'task not found', songs: [], missing: [] };
+      if (!st) {
+        // Stream state lost (restart / callback never landed): the paid
+        // job record may still exist and the provider record is the
+        // truth. Synthesize an empty terminal state so the re-fetch
+        // below runs instead of giving up with "task not found" — a
+        // still-running provider task answers non-SUCCESS and is
+        // reported as working, never as missing.
+        st = { taskId: taskId, status: 'saving', lyrics: '', songs: [], updatedAt: Date.now(), saveStarted: false, saveRunning: false, lastCbStatus: 'SUCCESS', failReason: '', recoveryAttempted: false, recoveryLoggedMissing: false, recoveryLoggedRecovered: false, recoveryLoggedUnrecoverable: false };
+        sunoStreamState.set(taskId, st);
+      }
       var songs = [];
       try { songs = sunoStreamToSongs(st, true); } catch (e) {}
       var missingNow = [];
@@ -14583,6 +14599,86 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, resp);
       } catch (e) {
         return sendJSON(res, 400, { ok: false, error: 'bad_request', recovered: false, songs: [] });
+      }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
+  // POST /api/public/song-recovery-scan — PUBLIC (no admin key).
+  // {email} -> {ok, scanned, recoveredSongs, tasks:[{taskId,before,
+  // after,reason,missing}]}. Server-side hunt for created songs that
+  // never landed in history: the client retro-scan only sees tasks
+  // with exactly 1 history row, so a task with BOTH songs missing
+  // (0 rows) was invisible forever (owner 2026-12-16: 4 songs gone,
+  // 1 recovered, 3 still missing). Paid job records
+  // (kv 'suno-job-cost:<jobId>', written for song AND cover submits)
+  // plus cover-pending are the candidate list; any job from the last
+  // 30 days with fewer than 2 history rows gets the full recovery
+  // check (provider re-fetch + permanent save + history ensure).
+  // A terminal job with ZERO playable songs gets its exact refund
+  // checked once (sunoJobRefundOnce is once-only); a 1-of-2 job keeps
+  // its song and reports the missing clip's real reason — no partial
+  // refund rule exists, so none is invented here.
+  if (req.method === 'POST' && urlPath === '/api/public/song-recovery-scan') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      try {
+        const ip = getClientIp(req);
+        const rl = songRecoveryRateCheck(ip);
+        if (!rl.ok) return sendJSON(res, 429, { ok: false, error: 'too_many_requests', reason: 'Too many recovery checks — please wait ' + (rl.waitSec || 60) + 's', scanned: 0, recoveredSongs: 0, tasks: [] });
+        const email = normEmail(body && body.email);
+        if (!email) return sendJSON(res, 400, { ok: false, error: 'email is required', scanned: 0, recoveredSongs: 0, tasks: [] });
+        const now = Date.now();
+        const cutoff = now - 30 * 24 * 3600 * 1000;
+        const jobs = new Map(); // jobId -> at
+        try {
+          const rows = await sbSelect('kv_docs', 'select=name,data&name=like.' + encodeURIComponent('suno-job-cost:%') + '&limit=500');
+          (rows || []).forEach((r) => {
+            const d = r && r.data;
+            if (!d || normEmail(d.email) !== email) return;
+            const at = Number(d.at) || 0;
+            if (at && at < cutoff) return;
+            const jobId = String(r.name || '').slice('suno-job-cost:'.length);
+            if (jobId) jobs.set(jobId, at || now);
+          });
+        } catch (e) {}
+        try {
+          const pend = await coverPendingLoad();
+          (pend || []).forEach((x) => {
+            if (x && x.jobId && normEmail(x.email) === email && (x.paid === true || x.used) && now - (x.at || 0) < 30 * 24 * 3600 * 1000) {
+              if (!jobs.has(x.jobId)) jobs.set(x.jobId, Number(x.at) || now);
+            }
+          });
+        } catch (e) {}
+        const countFor = (arr, jobId) => (arr || []).filter((it) => it && (String(it.taskId || '') === jobId || String(it.id || '').indexOf('gen_' + jobId + '_') === 0)).length;
+        let hist = [];
+        try { const h = await loadHistory(); hist = Array.isArray(h[email]) ? h[email] : []; } catch (e) {}
+        const candidates = Array.from(jobs.entries())
+          .map(([jobId, at]) => ({ jobId, at, before: countFor(hist, jobId) }))
+          .filter((c) => c.before < SUNO_EXPECTED_SONGS)
+          .sort((a, b) => b.at - a.at)
+          .slice(0, 6);
+        const tasks = [];
+        let recoveredSongs = 0;
+        for (const c of candidates) {
+          let out = null;
+          try { out = await sunoSongRecoveryCheck(c.jobId, email, 20000); } catch (e) {}
+          let added = 0;
+          if (out && Array.isArray(out.songs) && out.songs.length) {
+            try { added = await sunoRecoveryEnsureHistory(email, out.songs); } catch (e) {}
+          }
+          try { const h2 = await loadHistory(); hist = Array.isArray(h2[email]) ? h2[email] : hist; } catch (e) {}
+          const after = countFor(hist, c.jobId);
+          if (after > c.before) recoveredSongs += (after - c.before);
+          let refunded = false;
+          const readySongs = out && Array.isArray(out.songs) ? out.songs.length : 0;
+          const missing = out && Array.isArray(out.missing) ? out.missing : [];
+          if (readySongs === 0 && missing.length && out && /failed|no audio|only \d+ of 2|no reason/.test(String(out.reason || ''))) {
+            try { const rf = await sunoJobRefundOnce(c.jobId, email, 'song:recovery found no audio'); refunded = !!(rf && rf.refunded); } catch (e) {}
+          }
+          tasks.push({ taskId: c.jobId, before: c.before, after, added: added || 0, recovered: !!(out && out.recovered), reason: (out && out.reason) || 'provider gave no reason', missing, refunded });
+        }
+        return sendJSON(res, 200, { ok: true, scanned: candidates.length, recoveredSongs, tasks });
+      } catch (e) {
+        return sendJSON(res, 400, { ok: false, error: 'bad_request', scanned: 0, recoveredSongs: 0, tasks: [] });
       }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
