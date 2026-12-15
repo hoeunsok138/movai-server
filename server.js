@@ -1400,6 +1400,34 @@ async function coverPendingRefund(jobId) {
     return true;
   } catch (e) { return false; }
 }
+// ---- Paid song-job cost record (Max Mode refund correctness) ----
+// A normal generation can cost 12 (normal) or 20 (Max Mode) Song
+// Credits. The amount actually charged is recorded per jobId at
+// submit time so a later failure/timeout refunds exactly what was
+// paid — never a hardcoded 12 — to the recorded owner, exactly once
+// (kv 'suno-refund:<jobId>' is the shared once-only guard, also set
+// by coverPendingRefund above so cover and song paths never double).
+async function sunoJobCostSave(jobId, email, cost, maxMode) {
+  try { await saveKvDoc('suno-job-cost:' + jobId, { email: normEmail(email), cost: cost === MAX_MODE_SONG_COST ? MAX_MODE_SONG_COST : 12, maxMode: maxMode === true, at: Date.now() }, 'suno-job-cost.json'); } catch (e) {}
+}
+async function sunoJobCostLoad(jobId) {
+  try { const j = await loadKvDoc('suno-job-cost:' + jobId, null); return (j && typeof j === 'object') ? j : null; } catch (e) { return null; }
+}
+async function sunoJobRefundOnce(jobId, fallbackEmail, reason) {
+  try { if (await loadKvDoc('suno-refund:' + jobId, null)) return { refunded: false, alreadyRefunded: true }; } catch (e) {}
+  const rec = await sunoJobCostLoad(jobId);
+  const email = (rec && normEmail(rec.email)) || normEmail(fallbackEmail || '');
+  if (!email) return { refunded: false, noRecord: true };
+  const cost = (rec && rec.cost === MAX_MODE_SONG_COST) ? MAX_MODE_SONG_COST : 12;
+  const rf = await refundForGeneration(email, 0, cost, reason || 'song:suno failed');
+  try { await saveKvDoc('suno-refund:' + jobId, { email, jobId, cost, at: Date.now(), refunded: !!(rf && rf.ok) }, 'suno-refund.json'); } catch (e) {}
+  try {
+    const a = await coverPendingLoad();
+    const it = a.find((x) => x && x.jobId === jobId && !x.refunded);
+    if (it) { it.refunded = true; await coverPendingSave(a); }
+  } catch (e) {}
+  return { refunded: !!(rf && rf.ok), cost, email };
+}
 // Find one pending cover job by jobId (for the reuse check below).
 async function coverPendingById(jobId, email) {
   try {
@@ -2602,6 +2630,19 @@ function apiPackageExpiresAt(pkg, fromMs) {
   return new Date(base + days * 86400000).toISOString();
 }
 const DEFAULT_API_SETTINGS = { songCost: 12, imageCost: 0, videoCost: 50, videoPackagePrice: 0, imageRequiresPackage: true, freeImages: 4, apiEnabled: true };
+// Max Mode (owner decision 2026-12-15): normal creation 12 credits,
+// Max Mode 20 credits (2 songs either way). Provider maxMode is
+// custom-mode only and V6-series only (incl. V6.1 / Wild); V5.5 and
+// My Voice (forced to V5.5) cannot use it. The +4 extra is applied on
+// top of the configured API song cost too, so Max is never cheaper
+// than normal if Admin changes the API song price.
+const MAX_MODE_EXTRA_COST = 8;
+const MAX_MODE_SONG_COST = 20;
+function maxModeSupportedModel(m) {
+  const v = String(m || '').trim().toLowerCase();
+  return v === 'v6_1' || v === 'v6.1' || v === 'v6_1-wild' || v === 'v6_1_wild' || v === 'v6.1-wild' ||
+    v === 'v6' || v === 'v6-wild' || v === 'v6_wild' || v === 'v6-mini' || v === 'v6_mini';
+}
 function apiSettingsClean(j) {
   const v = (j && typeof j === 'object' && !Array.isArray(j)) ? j : {};
   const cost = (x, d) => { const n = Math.floor(numOr(x, d)); return Number.isFinite(n) && n >= 0 ? n : d; };
@@ -2699,8 +2740,10 @@ function apiKeyDeduct(rec, cost) {
   return { ok: true, cost: c, balance: rec.credits };
 }
 // Song charge: the per-user free test first (0 credits, flag consumed),
-// otherwise the configured song cost (default 12).
-function apiSongCharge(rec, settings) {
+// otherwise the configured song cost (default 12). Max Mode is never
+// free: it charges songCost + MAX_MODE_EXTRA_COST (20 by default) and
+// leaves the free test untouched for a normal generation.
+function apiSongCharge(rec, settings, maxMode) {
   if (!rec || typeof rec !== 'object') return { ok: false, error: 'api_key_invalid' };
   if (rec.revoked) return { ok: false, error: 'api_key_revoked' };
   if (rec.blocked === true) return { ok: false, error: 'api_key_revoked' };
@@ -2708,11 +2751,11 @@ function apiSongCharge(rec, settings) {
   const s = apiSettingsClean(settings);
   if (s.apiEnabled === false) return { ok: false, error: 'api_disabled' };
   apiKeyExpirePackageIfNeeded(rec);
-  if (rec.freeSongTestUsed !== true) {
+  if (maxMode !== true && rec.freeSongTestUsed !== true) {
     rec.freeSongTestUsed = true;
     return { ok: true, free: true, cost: 0, balance: Math.max(0, Math.floor(numOr(rec.credits, 0))) };
   }
-  const d = apiKeyDeduct(rec, s.songCost);
+  const d = apiKeyDeduct(rec, maxMode === true ? s.songCost + MAX_MODE_EXTRA_COST : s.songCost);
   if (!d.ok) return d;
   return { ok: true, free: false, cost: d.cost, balance: d.balance };
 }
@@ -2845,11 +2888,11 @@ function apiSongJobModelGet(jobs, jobId) {
   if (!jobs || typeof jobs !== 'object' || typeof jobId !== 'string' || !jobId) return null;
   const e = jobs[jobId];
   if (!e || typeof e !== 'object' || typeof e.model !== 'string') return null;
-  return { model: e.model, sunoModel: sunoApiModel(e.model), createdAt: e.createdAt || '' };
+  return { model: e.model, sunoModel: sunoApiModel(e.model), maxMode: e.maxMode === true, createdAt: e.createdAt || '' };
 }
-function apiSongJobModelSet(jobs, jobId, model) {
+function apiSongJobModelSet(jobs, jobId, model, maxMode) {
   const out = (jobs && typeof jobs === 'object' && !Array.isArray(jobs)) ? jobs : {};
-  if (typeof jobId === 'string' && jobId && typeof model === 'string' && model) out[jobId] = { model, createdAt: new Date().toISOString() };
+  if (typeof jobId === 'string' && jobId && typeof model === 'string' && model) out[jobId] = { model, maxMode: maxMode === true, createdAt: new Date().toISOString() };
   return out;
 }
 // Per-user block list (kv_docs 'api-blocked-users': [email, ...]).
@@ -8711,6 +8754,15 @@ async function apiRoute(req, res, urlPath) {
         // check or deduct credit, so the generation would be FREE (guest
         // loophole). Block it instead of letting it through.
         if (!normEmail(body.email)) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
+        // Max Mode validation BEFORE any charge: reject (never silently
+        // downgrade or charge 16 for a normal song) when the model or
+        // voice cannot use it. My Voice forces the V5.5 model, so it
+        // is incompatible unless instrumental (voice unused then).
+        const maxModeReq = body.maxMode === true;
+        const _myVoiceReq = (body.myVoice === true || body.voice === 'myvoice') && !(body.instrumental === true || body.make_instrumental === true);
+        if (maxModeReq && (provider !== 'suno' || !maxModeSupportedModel(model) || _myVoiceReq)) {
+          return sendJSON(res, 200, { ok: false, error: 'Max Mode ប្រើបានតែជាមួយម៉ូដែល V6 ប៉ុណ្ណោះ · Max Mode needs a V6 model (not V5.5 or My Voice)', maxModeUnsupported: true });
+        }
         // Server-side credit check: a song costs 12 Song Credits. If the
         // user cannot pay, fail BEFORE calling the provider (so the admin's
         // provider account is never charged for a song the user cannot afford).
@@ -8724,7 +8776,9 @@ async function apiRoute(req, res, urlPath) {
         // - MusicAPI: 20 Song Credits per generation (flat, 2 songs).
         let SONG_COST = 12;
         let SONG_POOL = 'song';
-        if (provider === 'musicapi') {
+        if (provider === 'suno' && maxModeReq) {
+          SONG_COST = MAX_MODE_SONG_COST;
+        } else if (provider === 'musicapi') {
           SONG_COST = 20;
         } else if (provider === 'magichour') {
           const _d = numOr(body.duration, 0) || numOr(body.durationSeconds, 0) || numOr(body.duration_seconds, 0) || 0;
@@ -8819,6 +8873,10 @@ async function apiRoute(req, res, urlPath) {
           };
           if (voice === 'male') genBody.vocalGender = 'm';
           else if (voice === 'female') genBody.vocalGender = 'f';
+          // Max Mode: validated above (V6-series, custom mode is always
+          // true here). Only sent when ON, so normal requests are
+          // byte-identical to before.
+          if (maxModeReq) genBody.maxMode = true;
           // My Voice (owner order 2026-11-19): when the user picks their own
           // voice, look up the stored voiceId (server-side only, never sent
           // to the client) and check availability, then send personaId +
@@ -8839,7 +8897,7 @@ async function apiRoute(req, res, urlPath) {
             genBody.personaModel = 'voice_persona';
             genBody.model = sunoApiModel(MY_VOICE_MODEL);
           }
-          const _ded = await deductForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider);
+          const _ded = await deductForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : ''));
           if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: SONG_POOL, balance: _ded.balance, cost: SONG_COST });
           let out;
           try {
@@ -8853,10 +8911,13 @@ async function apiRoute(req, res, urlPath) {
               throw rotErr('Suno: ' + sunoErrText(j, 'HTTP ' + r.status), r.status);
             }, '', sunoKeys);
           } catch (e) {
-            await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + ' failed');
+            await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : '') + ' failed');
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed' });
           }
-          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: genBody.model });
+          // Record what was actually charged (12 or 20) so a later
+          // failure/timeout refunds the exact amount to this user.
+          await sunoJobCostSave(out.jobId, body.email, SONG_COST, maxModeReq);
+          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: genBody.model, cost: SONG_COST, maxMode: maxModeReq });
         }
         if (provider === 'magichour') {
           // Magic Hour music — POST /v1/ai-music-generator.
@@ -9042,6 +9103,10 @@ async function apiRoute(req, res, urlPath) {
               // check can report it truthfully.
               try { var _fm = sunoStreamMerge(jobId, d, st); if (_fm.changed) sunoStreamPersist(jobId); } catch (e2) {}
               try { await coverPendingRefund(jobId); } catch (e2) {}
+              // Normal/Max song job: refund the recorded charge (12 or
+              // 20) once. Cover jobs have no cost record and were just
+              // handled above; the shared guard prevents any double.
+              try { await sunoJobRefundOnce(jobId, '', 'song:suno failed'); } catch (e2) {}
               throw rotErr('Suno: ' + (d.errorMessage || ('បង្កើតមិនបានទេ · ' + st)), r.status);
             }, '', sunoKeys);
           } catch (e) {
@@ -9154,7 +9219,12 @@ async function apiRoute(req, res, urlPath) {
         const email = normEmail(body.email || '');
         const jobId = String(body.jobId || '');
         const provider = String(body.provider || 'suno');
-        if (!email || !jobId) return sendJSON(res, 200, { ok: false, error: 'missing email/jobId' });
+        if (!jobId) return sendJSON(res, 200, { ok: false, error: 'missing email/jobId' });
+        // The Songs page calls this without an email; the paid-job cost
+        // record (written at submit) identifies the owner + amount.
+        // Legacy/cover jobs without a record still need the email.
+        const _jobRec = await sunoJobCostLoad(jobId);
+        if (!email && !_jobRec) return sendJSON(res, 200, { ok: false, error: 'missing email/jobId' });
         if (provider !== 'suno') return sendJSON(res, 200, { ok: false, error: 'provider not supported' });
         const refundKey = 'suno-refund:' + jobId;
         try { if (await loadKvDoc(refundKey, null)) return sendJSON(res, 200, { ok: true, refunded: false, alreadyRefunded: true }); } catch (e) {}
@@ -9179,13 +9249,12 @@ async function apiRoute(req, res, urlPath) {
             if (done) return sendJSON(res, 200, { ok: true, refunded: false, status: 'done', songs: done });
           }
         } catch (e) {}
-        const rf = await refundForGeneration(email, 0, 12, 'song:suno timeout 5min');
-        try { await saveKvDoc(refundKey, { email, jobId, at: Date.now(), refunded: !!(rf && rf.ok) }, 'suno-refund.json'); } catch (e) {}
-        // v2.2.69: mark the pending cover entry refunded too, so the
-        // cover-failed / status paths never refund the same job again.
-        try { const _cpa2 = await coverPendingLoad(); const _cp2 = _cpa2.find((x) => x && x.jobId === jobId); if (_cp2 && !_cp2.refunded) { _cp2.refunded = true; await coverPendingSave(_cpa2); } } catch (e) {}
+        // Refund exactly what was charged (12 normal / 20 Max Mode)
+        // to the recorded owner, once. sunoJobRefundOnce also writes
+        // the once-only guard and marks any cover entry refunded.
+        const rf = await sunoJobRefundOnce(jobId, email, 'song:suno timeout 5min');
         try { const _st = sunoStreamState.get(jobId); if (_st && _st.status !== 'ready') { _st.status = 'failed'; sunoStreamPersist(jobId); } } catch (e) {}
-        return sendJSON(res, 200, { ok: true, refunded: !!(rf && rf.ok) });
+        return sendJSON(res, 200, { ok: true, refunded: !!(rf && rf.refunded), cost: (rf && rf.cost) || 12 });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'timeout refund failed: ' + (e && e.message ? e.message : 'unknown') }); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
@@ -13405,7 +13474,7 @@ async function apiRoute(req, res, urlPath) {
   // for the API docs / pricing page (shown next to the app packages).
   if (req.method === 'GET' && urlPath === '/api/public/api-packages') {
     const s = await loadApiSettings();
-    return sendJSON(res, 200, { ok: true, packages: apiPackagesPublic(), models: apiSongModelsPublic(), costs: { song: s.songCost, image: s.imageCost, video: s.videoCost }, videoAvailable: false, apiEnabled: s.apiEnabled !== false });
+    return sendJSON(res, 200, { ok: true, packages: apiPackagesPublic(), models: apiSongModelsPublic(), costs: { song: s.songCost, songMaxMode: s.songCost + MAX_MODE_EXTRA_COST, image: s.imageCost, video: s.videoCost }, videoAvailable: false, apiEnabled: s.apiEnabled !== false });
   }
   // POST /api/public/api-keys — {email, name?} — signed-in MovAi user.
   // Creates a key; the FULL key is returned ONLY here (field `key`).
@@ -13488,7 +13557,7 @@ async function apiRoute(req, res, urlPath) {
       const s = await loadApiSettings();
       const k = auth.key;
       const bu = await loadApiBlockedUsers().catch(() => []);
-      return sendJSON(res, 200, { ok: true, name: k.name || '', expiresAt: k.expiresAt || null, status: apiKeyStatus(k, { blockedUsers: bu, apiEnabled: s.apiEnabled }), credits: Math.max(0, Math.floor(numOr(k.credits, 0))), package: k.package || '', packageExpiresAt: k.packageExpiresAt || '', freeImagesLeft: Math.max(0, Math.floor(numOr(k.freeImagesLeft, 0))), freeSongTestUsed: k.freeSongTestUsed === true, costs: { song: s.songCost, image: s.imageCost, video: s.videoCost }, usage: (k.usage && typeof k.usage === 'object') ? k.usage : { songs: 0, images: 0, videos: 0, calls: 0 }, email: k.email });
+      return sendJSON(res, 200, { ok: true, name: k.name || '', expiresAt: k.expiresAt || null, status: apiKeyStatus(k, { blockedUsers: bu, apiEnabled: s.apiEnabled }), credits: Math.max(0, Math.floor(numOr(k.credits, 0))), package: k.package || '', packageExpiresAt: k.packageExpiresAt || '', freeImagesLeft: Math.max(0, Math.floor(numOr(k.freeImagesLeft, 0))), freeSongTestUsed: k.freeSongTestUsed === true, costs: { song: s.songCost, songMaxMode: s.songCost + MAX_MODE_EXTRA_COST, image: s.imageCost, video: s.videoCost }, usage: (k.usage && typeof k.usage === 'object') ? k.usage : { songs: 0, images: 0, videos: 0, calls: 0 }, email: k.email });
     })().catch(() => sendJSON(res, 500, { ok: false, error: 'balance failed' }));
     return;
   }
@@ -13507,7 +13576,8 @@ async function apiRoute(req, res, urlPath) {
   // POST /api/v1/songs — API-key auth. REUSES the app's Suno path
   // (POST /api/gen/song provider 'suno'): same sunoapi.org gateway
   // endpoint + key rotation, same request body, same 2-song output.
-  // Cost is 12 API credits per generation (or the one-time free test);
+  // Cost is 12 API credits per generation, 20 with maxMode:true on a
+  // V6 model (or the one-time free test, normal mode only);
   // the app's Song Credits are never touched. My Voice is not offered
   // over the API yet. Returns {ok, jobId, songs:2, ...}; poll
   // POST /api/v1/songs/status for the finished songs.
@@ -13532,6 +13602,10 @@ async function apiRoute(req, res, urlPath) {
         // as the app's own POST /api/gen/song (see genBody below).
         const model = apiSongModelNormalize(typeof b.model === 'string' ? b.model : undefined);
         if (model === null) return apiV1PostErr(res, 400, 'invalid_model');
+        // Max Mode: boolean true only, V6-series models only, rejected
+        // BEFORE any charge (never silently downgraded to normal).
+        const maxMode = b.maxMode === true;
+        if (maxMode && !maxModeSupportedModel(model)) return apiV1PostErr(res, 400, 'max_mode_not_supported', { message: 'Max Mode needs a V6 model (v6_1, v6_1-wild, v6, v6-wild or v6-mini); V5.5 cannot use Max Mode' });
         const instrumental = b.instrumental === true || b.make_instrumental === true;
         if (!title && !lyrics && !style && !prompt) return apiV1PostErr(res, 400, 'prompt, title, lyrics or style is required');
         const sunoKeys = (await adminProviderKeyList('suno')).filter((e) => e.endpoint);
@@ -13545,13 +13619,14 @@ async function apiRoute(req, res, urlPath) {
         // Per-user free test: if ANY of this user's keys already used
         // it, this key's test is used too (no second free generation).
         if (keyList.some((x) => x && String(x.email || '').toLowerCase() === String(keyRec.email || '').toLowerCase() && x.freeSongTestUsed === true)) keyRec.freeSongTestUsed = true;
-        const charge = apiSongCharge(keyRec, settings);
+        const charge = apiSongCharge(keyRec, settings, maxMode);
         if (!charge.ok) {
           if (charge.error === 'out_of_credits') return apiV1PostErr(res, 402, 'out_of_credits', { cost: charge.cost, balance: charge.balance, needBuy: true });
           return apiV1PostErr(res, apiV1ChargeStatus(charge.error), charge.error);
         }
         await saveApiKeys(keyList);
         const genBody = { customMode: true, instrumental, callBackUrl: SUNO_CALLBACK_URL, model: sunoApiModel(model), style: (style || 'pop').slice(0, 1000), lyrics: instrumental ? '' : (lyrics || prompt || '').slice(0, 5000), title: title.slice(0, 80) };
+        if (maxMode) genBody.maxMode = true;
         if (voice === 'male') genBody.vocalGender = 'm';
         else if (voice === 'female') genBody.vocalGender = 'f';
         let out;
@@ -13578,8 +13653,8 @@ async function apiRoute(req, res, urlPath) {
         try { await saveApiKeys(keyList); } catch (e2) {}
         // API v2: remember which model this job used so
         // POST /api/v1/songs/status can report it.
-        try { const _jobs = apiSongJobModelSet(await loadKvDoc('api-song-jobs', {}), out.jobId, model); await saveKvDoc('api-song-jobs', _jobs, 'api-song-jobs.json'); } catch (e2) {}
-        return apiV1PostSend(res, 200, { ok: true, jobId: out.jobId, songs: 2, expectedSongs: 2, cost: charge.cost, free: charge.free === true, credits: keyRec.credits, freeSongTestUsed: keyRec.freeSongTestUsed === true, model: model, sunoModel: genBody.model, status: 'generating', statusUrl: '/api/v1/songs/status' });
+        try { const _jobs = apiSongJobModelSet(await loadKvDoc('api-song-jobs', {}), out.jobId, model, maxMode); await saveKvDoc('api-song-jobs', _jobs, 'api-song-jobs.json'); } catch (e2) {}
+        return apiV1PostSend(res, 200, { ok: true, jobId: out.jobId, songs: 2, expectedSongs: 2, cost: charge.cost, free: charge.free === true, credits: keyRec.credits, freeSongTestUsed: keyRec.freeSongTestUsed === true, model: model, sunoModel: genBody.model, maxMode: maxMode, status: 'generating', statusUrl: '/api/v1/songs/status' });
       } catch (e) { return apiV1PostErr(res, 500, 'Suno: request failed — ' + (e && e.message ? e.message : 'unknown')); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request'), { noCors: true }));
     return;
@@ -13597,7 +13672,7 @@ async function apiRoute(req, res, urlPath) {
         // API v2: report the model this job was generated with.
         let jobModel = null;
         try { jobModel = apiSongJobModelGet(await loadKvDoc('api-song-jobs', {}), jobId); } catch (e) {}
-        const modelFields = jobModel ? { model: jobModel.model, sunoModel: jobModel.sunoModel } : {};
+        const modelFields = jobModel ? { model: jobModel.model, sunoModel: jobModel.sunoModel, maxMode: jobModel.maxMode === true } : {};
         const sunoKeys = (await adminProviderKeyList('suno')).filter((e) => e.endpoint);
         if (!sunoKeys.length) return apiV1Err(res, 503, 'Admin has not added a Suno key/endpoint yet');
         let ss = null;
