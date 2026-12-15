@@ -4871,8 +4871,12 @@ async function withProviderKeyRotation(provider, fn, reqKey, candidatesOverride)
       // value) failed and why, so a multi-key failure can be diagnosed
       // without reading server logs.
       attempts.push({ key: idx + 1, http: (e && e.httpStatus) || 0, err: String((e && e.message) || e).slice(0, 160) });
-      if (!_isRotatableError(e)) { lastErr.attempts = attempts; throw lastErr; }
-      await keyHealthSet(p, idx, (e && e.code === 'mvsep_queue_busy') ? 'busy' : 'exhausted', String((e && e.message) || e).slice(0, 120));
+      if (e && e.nonRotatable) { lastErr.attempts = attempts; throw lastErr; }
+      if (!(e && e.rotateOnly) && !_isRotatableError(e)) { lastErr.attempts = attempts; throw lastErr; }
+      // rotateOnly = try the next key but do NOT mark this key broken
+      // (e.g. record-info for a job owned by another key, a 5xx, or a
+      // network blip — none of those prove the key is exhausted).
+      if (!(e && e.rotateOnly)) await keyHealthSet(p, idx, (e && e.code === 'mvsep_queue_busy') ? 'busy' : 'exhausted', String((e && e.message) || e).slice(0, 120));
       if (oi < order.length - 1) console.log('[keys] ' + p + ' key ' + (idx + 1) + '/' + n + ' failed (' + String((e && e.message) || e).slice(0, 120) + '), trying next key');
     }
   }
@@ -5969,7 +5973,7 @@ async function genFairnessGate(email, provider) {
 // {endpoint}/api/v1/generate/record-info?taskId=...; credit GET
 // {endpoint}/api/v1/generate/credit. The gateway REQUIRES a callBackUrl
 // and calls it at stages text / first / complete.
-const SUNO_CALLBACK_URL = process.env.SUNO_CALLBACK_URL || 'https://movai-proxy-dphl.onrender.com/api/suno/callback';
+const SUNO_CALLBACK_URL = process.env.SUNO_CALLBACK_URL || 'https://movai-proxy-wasr.onrender.com/api/suno/callback'; // must be THIS service (the host the client polls); the old dphl default sent webhooks to a different instance, so status never saw them
 // Latest callback result per taskId: {status, songs, preview, updatedAt}.
 // In-memory only (a restart loses it — the status handler then falls
 // back to polling record-info, so nothing breaks).
@@ -6199,6 +6203,17 @@ function sunoApiModel(m) {
 function sunoErrText(j, fb) {
   if (j && typeof j.msg === 'string' && j.msg) return j.msg;
   return genErrText(j, fb);
+}
+// A provider CONTENT rejection (copyright / sensitive words / artist
+// name / existing recording): every key rejects the same input, so
+// rotating only wastes calls and can mask the real reason behind the
+// last key's error. Such errors are nonRotatable and must reach the
+// user word-for-word. Key/credit/auth errors still rotate.
+function sunoContentRejection(j, msg) {
+  const code = j && typeof j.code === 'number' ? j.code : 0;
+  if (code === 413) return true;
+  const hay = String(msg || '') + ' ' + String((j && j.msg) || '') + ' ' + String((j && j.data && (j.data.errorMessage || j.data.msg)) || '');
+  return /copyright|sensitive|artist name|existing recording|matches an existing|inappropriate|producer tag|content (policy|filter)/i.test(hay);
 }
 // Cover rejection (2026-11-19, Cover + credit safety): Suno's
 // copyright/dedup guard rejects a Suno-generated source with
@@ -8699,7 +8714,7 @@ async function apiRoute(req, res, urlPath) {
           // URLs and no sunoData. Ignore them here (the split status
           // endpoint polls record-info); merging one would corrupt the
           // generation stream state for the same taskId.
-          var _isGenCb = (_cbSongs.length > 0) || st === 'TEXT_SUCCESS' || st === 'FIRST_SUCCESS';
+          var _isGenCb = (_cbSongs.length > 0) || st === 'TEXT_SUCCESS' || st === 'FIRST_SUCCESS' || (st && sunoStatusIsFailed(st)); // failure callbacks carry no songs — they must still merge (failReason) or the user never learns why
           if (!_isGenCb) { /* not a generation callback: ack only */ }
           else {
             sunoCallbacks.set(taskId, { status: st, songs: _cbSongs, preview: _cbPrev, firstSongs: _firstSongs, firstPreview: _firstPrev, updatedAt: Date.now() });
@@ -8716,7 +8731,10 @@ async function apiRoute(req, res, urlPath) {
           // v2.2.48: Suno reports a failed job here — refund it on the
           // SERVER at once (no phone report needed). coverPendingRefund
           // is once-only and paid-only, so a stray callback is harmless.
-          if (st && sunoStatusIsFailed(st)) { try { coverPendingRefund(taskId).catch(function() {}); } catch (e) {} }
+          if (st && sunoStatusIsFailed(st)) {
+            try { coverPendingRefund(taskId).catch(function() {}); } catch (e) {}
+            try { sunoJobRefundOnce(taskId, '', 'song:suno failed (callback)').catch(function() {}); } catch (e) {}
+          }
           if (sunoCallbacks.size > 200) { const k = sunoCallbacks.keys().next().value; sunoCallbacks.delete(k); }
         }
       } catch (e) {}
@@ -8903,12 +8921,22 @@ async function apiRoute(req, res, urlPath) {
           try {
             out = await withProviderKeyRotation('suno', async (k, endpoint) => {
               const ep = endpoint.replace(/\/+$/, '');
-              const r = await fetch(ep + '/api/v1/generate', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify(genBody), signal: AbortSignal.timeout(60000) });
+              let r;
+              try {
+                r = await fetch(ep + '/api/v1/generate', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify(genBody), signal: AbortSignal.timeout(60000) });
+              } catch (fe) {
+                const ne = rotErr('Suno: ' + String((fe && fe.message) || fe || 'network error'), 0);
+                ne.rotateOnly = true; throw ne;
+              }
               const j = await r.json().catch(() => null);
               const data = (j && j.data) || {};
               const taskId = typeof data.taskId === 'string' ? data.taskId : '';
               if (j && j.code === 200 && taskId) return { jobId: taskId };
-              throw rotErr('Suno: ' + sunoErrText(j, 'HTTP ' + r.status), r.status);
+              const _msg = sunoErrText(j, 'HTTP ' + r.status);
+              const _e = rotErr('Suno: ' + _msg, (j && typeof j.code === 'number' && j.code) ? j.code : r.status);
+              if (sunoContentRejection(j, _msg)) _e.nonRotatable = true;
+              else if (r.status >= 500) _e.rotateOnly = true;
+              throw _e;
             }, '', sunoKeys);
           } catch (e) {
             await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : '') + ' failed');
@@ -9037,7 +9065,11 @@ async function apiRoute(req, res, urlPath) {
           // forever. Fall through to the record-info fallback below
           // (12s-throttled) so the real Suno stage is always re-checked.
           if (_ss && _ss.status === 'failed') {
-            return sendJSON(res, 200, { ok: false, error: 'Suno: បង្កើតមិនបានទេ' });
+            try { await coverPendingRefund(jobId); } catch (e) {}
+            var _rf = null;
+            try { _rf = await sunoJobRefundOnce(jobId, '', 'song:suno failed'); } catch (e) {}
+            var _reason = (_ss.failReason || '').trim();
+            return sendJSON(res, 200, { ok: false, status: 'failed', providerStatus: _ss.lastCbStatus || 'failed', failReason: _reason, refunded: !!(_rf && (_rf.refunded || _rf.alreadyRefunded)), error: 'Suno: ' + (_reason || 'បង្កើតមិនបានទេ · Creation failed — provider gave no reason') });
           }
           if (cb && cb.status === 'SUCCESS' && cb.songs && cb.songs.length) {
             var _cbOut = { ok: true, status: 'done', songs: sunoSongsKeepEarlyUrl(cb.songs, cb.firstSongs) };
@@ -9067,7 +9099,15 @@ async function apiRoute(req, res, urlPath) {
               const j = await r.json().catch(() => null);
               if (r.status === 401 || r.status === 403 || r.status === 429) throw rotErr('Suno: ' + sunoErrText(j, 'HTTP ' + r.status), r.status);
               const d = (j && j.data) || null;
-              if (!d || typeof d.status !== 'string') { _jobFailed = true; throw rotErr('Suno: មិនរកឃើញការងារនេះទេ · Suno could not find this job', r.status); }
+              if (!d || typeof d.status !== 'string') {
+                // The job belongs to the key that submitted it; another
+                // key legitimately cannot see it. Try the next key
+                // (without marking this one broken); only when EVERY
+                // key cannot find it does rotation throw this error.
+                _jobFailed = true;
+                const _nf = rotErr('Suno: មិនរកឃើញការងារនេះទេ · provider could not find this job', r.status);
+                _nf.rotateOnly = true; throw _nf;
+              }
               const st = d.status.toUpperCase();
               if (st === 'SUCCESS') {
                 const songs = sunoSongsKeepEarlyUrl(sunoSongsFromData(d), cb && cb.firstSongs);
@@ -9107,7 +9147,11 @@ async function apiRoute(req, res, urlPath) {
               // 20) once. Cover jobs have no cost record and were just
               // handled above; the shared guard prevents any double.
               try { await sunoJobRefundOnce(jobId, '', 'song:suno failed'); } catch (e2) {}
-              throw rotErr('Suno: ' + (d.errorMessage || ('បង្កើតមិនបានទេ · ' + st)), r.status);
+              const _fe = rotErr('Suno: ' + (d.errorMessage || ('បង្កើតមិនបានទេ · Creation failed (' + st + ') — provider gave no reason')), r.status);
+              _fe.nonRotatable = true; // definitive job failure: never let another key mask this reason
+              _fe.providerStatus = st;
+              _fe.failReason = d.errorMessage || '';
+              throw _fe;
             }, '', sunoKeys);
           } catch (e) {
             // v2.2.63 (S1): a transient record-info failure while Suno is
@@ -9118,7 +9162,7 @@ async function apiRoute(req, res, urlPath) {
             // would spin forever on a dead job. Only transient failures
             // (network/5xx) keep the 'working' mask below.
             if (_jobFailed) {
-              return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed' });
+              return sendJSON(res, 200, { ok: false, status: 'failed', providerStatus: (e && e.providerStatus) || 'failed', failReason: (e && e.failReason) || '', refunded: true, error: (e && e.message) || 'Suno: request failed' });
             }
             if (_ss && _ss.status === 'generating') {
               return sendJSON(res, 200, { ok: true, status: 'working', providerStatus: 'text', lyrics: _ss.lyrics || '' });
