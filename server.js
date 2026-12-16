@@ -14887,23 +14887,83 @@ async function apiRoute(req, res, urlPath) {
     const j = await loadKvDoc('esign-files', null);
     return (j && j.files && typeof j.files === 'object') ? j : { files: {} };
   }
+  // Many shared/enterprise .p12 files use legacy PKCS#12 encryption
+  // (RC2/3DES, SHA1 MAC) that zsign's OpenSSL 3 build cannot parse
+  // ("asn1 ... PKCS8_PRIV_KEY_INFO ... unsupported"). Normalize first:
+  // extract cert+key with openssl (trying the legacy provider when the
+  // host has it), then re-export a modern AES .p12, same password.
+  // Any failure keeps the original file — signing proceeds as before.
+  function esignOpenssl(args, timeoutMs) {
+    return new Promise((resolve) => {
+      require('child_process').execFile('openssl', args, { timeout: timeoutMs || 30000, maxBuffer: 1024 * 1024 }, (e, stdout, stderr) => {
+        resolve({ ok: !e, out: String(stdout || '') + String(stderr || '') });
+      });
+    });
+  }
+  async function esignNormalizeP12(p12Path, password, jobDir) {
+    const pass = String(password || '');
+    const pemPath = path.join(jobDir, 'cert-bundle.pem');
+    const modernPath = path.join(jobDir, 'cert-modern.p12');
+    const extractTries = [
+      ['pkcs12', '-in', p12Path, '-passin', 'pass:' + pass, '-nodes', '-out', pemPath],
+      ['pkcs12', '-legacy', '-in', p12Path, '-passin', 'pass:' + pass, '-nodes', '-out', pemPath],
+      ['pkcs12', '-provider', 'legacy', '-provider', 'default', '-in', p12Path, '-passin', 'pass:' + pass, '-nodes', '-out', pemPath],
+      ['pkcs12', '-in', p12Path, '-passin', 'pass:' + pass, '-nodes', '-nomacver', '-out', pemPath],
+      ['pkcs12', '-legacy', '-in', p12Path, '-passin', 'pass:' + pass, '-nodes', '-nomacver', '-out', pemPath],
+    ];
+    let extracted = false;
+    for (const args of extractTries) {
+      try { fs.unlinkSync(pemPath); } catch (e) {}
+      const r = await esignOpenssl(args);
+      if (r.ok && fs.existsSync(pemPath)) {
+        const pem = fs.readFileSync(pemPath, 'utf8');
+        if (pem.indexOf('PRIVATE KEY') >= 0 && pem.indexOf('CERTIFICATE') >= 0) { extracted = true; break; }
+      }
+    }
+    if (!extracted) { console.error('[esign] p12 normalize: extract failed, using original'); return p12Path; }
+    const exp = await esignOpenssl(['pkcs12', '-export', '-in', pemPath, '-out', modernPath, '-passout', 'pass:' + pass]);
+    try { fs.unlinkSync(pemPath); } catch (e) {}
+    if (exp.ok && fs.existsSync(modernPath) && fs.statSync(modernPath).size > 0) {
+      console.log('[esign] p12 normalized to modern encryption');
+      return modernPath;
+    }
+    console.error('[esign] p12 normalize: re-export failed, using original');
+    return p12Path;
+  }
+  function esignFriendlySignError(out) {
+    const s = String(out || '');
+    if (/asn1|PKCS8|unsupported|legacy/i.test(s)) return 'Signing failed: this certificate uses old encryption our signer could not read. Try a newer certificate, or delete the saved certificate and add a different one.';
+    if (/password|mac verify|invalid password|bad decrypt/i.test(s)) return 'Signing failed: wrong P12 password. Check the password and try again.';
+    if (/revoked|expired/i.test(s)) return 'Signing failed: this certificate is expired or revoked. Delete it and add a new certificate.';
+    if (/provision|entitlement|bundle/i.test(s)) return 'Signing failed: the certificate and provisioning profile do not match this app/device. Check the .p12 + .mobileprovision pair.';
+    return 'Signing failed. Check the certificate files and password, then try again.';
+  }
   async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName) {
     const bin = await esignEnsureZsign();
     fs.mkdirSync(ESIGN_TMP, { recursive: true });
     const jobDir = fs.mkdtempSync(path.join(ESIGN_TMP, 'job-'));
     try {
-      const p12Path = path.join(jobDir, 'cert.p12');
+      const origP12Path = path.join(jobDir, 'cert.p12');
       const provPath = path.join(jobDir, 'cert.mobileprovision');
       const outPath = path.join(jobDir, 'signed.ipa');
-      fs.writeFileSync(p12Path, p12Buf, { mode: 0o600 });
+      fs.writeFileSync(origP12Path, p12Buf, { mode: 0o600 });
       fs.writeFileSync(provPath, provBuf, { mode: 0o600 });
+      const p12Path = await esignNormalizeP12(origP12Path, password, jobDir);
       const args = ['-k', p12Path, '-m', provPath, '-o', outPath, '-z', '6'];
       if (password) args.splice(4, 0, '-p', String(password));
       args.push(ipaPath);
-      const r = await esignRun(bin, args);
+      let r = await esignRun(bin, args);
+      if ((!r.ok || !fs.existsSync(outPath)) && p12Path !== origP12Path) {
+        // Normalized file rejected for some other reason: one retry original.
+        console.error('[esign] zsign failed with normalized p12, retrying original:', r.out.slice(-500));
+        const args2 = ['-k', origP12Path, '-m', provPath, '-o', outPath, '-z', '6'];
+        if (password) args2.splice(4, 0, '-p', String(password));
+        args2.push(ipaPath);
+        r = await esignRun(bin, args2);
+      }
       if (!r.ok || !fs.existsSync(outPath)) {
-        const tail = r.out.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').slice(-4).join(' · ').slice(0, 400);
-        throw new Error('Signing failed: ' + (tail || 'zsign error'));
+        console.error('[esign] zsign failed:', r.out.slice(-2000));
+        throw new Error(esignFriendlySignError(r.out));
       }
       const info = esignIpaInfo(ipaPath);
       const id = esignId('ipa_');
