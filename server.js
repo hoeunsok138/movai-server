@@ -15235,6 +15235,68 @@ async function apiRoute(req, res, urlPath) {
     if (/provision|entitlement|bundle/i.test(s)) return 'Signing failed: the certificate and provisioning profile do not match this app/device. Check the .p12 + .mobileprovision pair.';
     return 'Signing failed. Check the certificate files and password, then try again.';
   }
+
+  // Provisioning profile -> required bundle id. ROOT CAUSE of iOS
+  // "integrity could not be verified" (owner GTA, 2026-12-16): the
+  // supplied enterprise profile is NOT wildcard — its
+  // application-identifier is TEAMID.com.nonghyup.nheconomy.mdm, but
+  // zsign kept the IPA's original bundle id, so the signed app's
+  // bundle id did not match its embedded profile/entitlements and
+  // iOS refused the install. The itms-services manifest also carried
+  // the original bundle id. Fix: read application-identifier from
+  // the profile; exact profile -> sign with -b <exact bundle id>;
+  // wildcard profile -> keep the original bundle id when it matches
+  // the pattern, else derive one inside the wildcard prefix.
+  function esignProfileAppId(provBuf) {
+    try {
+      const text = Buffer.from(provBuf).toString('latin1');
+      const start = text.indexOf('<?xml');
+      const end = text.indexOf('</plist>');
+      if (start < 0 || end < 0) return '';
+      const dict = esignXmlPlistParse(Buffer.from(text.slice(start, end + 8), 'latin1'));
+      const appId = dict && dict['application-identifier'];
+      return typeof appId === 'string' ? appId.trim() : '';
+    } catch (e) { return ''; }
+  }
+  function esignRequiredBundleId(provBuf, origBundleId) {
+    const appId = esignProfileAppId(provBuf);
+    if (!appId) return '';
+    // Strip the team-id prefix (first component, 10 chars).
+    const dot = appId.indexOf('.');
+    const pattern = dot > 0 ? appId.slice(dot + 1) : appId;
+    if (!pattern) return '';
+    if (pattern.indexOf('*') < 0) return pattern; // exact profile
+    const orig = String(origBundleId || '').trim();
+    const prefix = pattern.slice(0, pattern.indexOf('*')); // e.g. "com.foo." or ""
+    if (orig && (!prefix || orig.indexOf(prefix) === 0)) return ''; // already matches: keep
+    if (!prefix) return ''; // TEAMID.* wildcard: keep original
+    const tail = orig ? orig.replace(/[^A-Za-z0-9.-]/g, '') : 'app';
+    return (prefix + tail).replace(/\.+$/, '');
+  }
+  // Verify a signed IPA before reporting success: embedded profile,
+  // _CodeSignature/CodeResources, and Info.plist bundle id matching
+  // the profile requirement. Returns signed bundle id or ''.
+  function esignVerifySigned(file, expectedBundleId) {
+    let fd = null;
+    try {
+      fd = fs.openSync(file, 'r');
+      const size = fs.fstatSync(fd).size;
+      const entries = esignZipEntries(fd, size);
+      if (!entries || !entries.length) return '';
+      const names = entries.map((e) => e.name);
+      const appPrefix = (names.find((n) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(n)) || '').replace(/Info\.plist$/, '');
+      if (!appPrefix) return '';
+      if (!names.includes(appPrefix + 'embedded.mobileprovision')) return '';
+      if (!names.includes(appPrefix + '_CodeSignature/CodeResources')) return '';
+      if (names.some((n) => n.indexOf(appPrefix + 'PlugIns/') === 0 || n.indexOf(appPrefix + 'Watch/') === 0)) return '';
+      const info = esignIpaInfo(file);
+      const bid = (info && info.bundleId) || '';
+      if (!bid) return '';
+      if (expectedBundleId && bid !== expectedBundleId) return '';
+      return bid;
+    } catch (e) { return ''; }
+    finally { if (fd !== null) { try { fs.closeSync(fd); } catch (e) {} } }
+  }
   async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName) {
     const t0 = esignNow(); const timings = {};
     const bin = await esignEnsureZsign(); timings.zsignReadyMs = esignNow() - t0;
@@ -15251,15 +15313,19 @@ async function apiRoute(req, res, urlPath) {
       timings.normalizeMs = esignNow() - t;
       let ipaSize = 0; try { ipaSize = fs.statSync(ipaPath).size; } catch (e) {}
       const signTimeoutMs = Math.min(3600000, 240000 + Math.round(ipaSize / 1048576) * 1000);
-      // -z 1: fast compression. -z 6 re-compressed the whole IPA and
-      // was the slowest stage on the small host CPU.
-      const mkArgs = (k) => { const a = ['-k', k, '-m', provPath, '-o', outPath, '-z', '1']; if (password) a.splice(4, 0, '-p', String(password)); a.push(ipaPath); return a; };
-      t = esignNow();
-      const runP = esignRun(bin, mkArgs(p12Path), signTimeoutMs);
-      // Parse name/icon and load the files doc WHILE zsign runs
-      // (child process), instead of after it.
+      // Parse name/icon/bundle BEFORE signing: the profile may force
+      // a bundle-id change (exact application-identifier).
       let info = { name: '', bundleId: '', version: '', icon: null };
       try { info = esignIpaInfo(ipaPath); } catch (e) {}
+      const requiredBundleId = esignRequiredBundleId(provBuf, info.bundleId);
+      console.log('[esign] profile application-identifier:', esignProfileAppId(provBuf) || '(unreadable)', 'orig bundle:', info.bundleId || '(unknown)', 'sign bundle:', requiredBundleId || info.bundleId || '(keep)');
+      // -z 1: fast compression. -E/-W: remove app extensions + Watch
+      // app — they need their own profiles/entitlements and are a
+      // classic "integrity could not be verified" cause when signed
+      // with a single enterprise profile. -b: match the profile.
+      const mkArgs = (k) => { const a = ['-k', k, '-m', provPath, '-o', outPath, '-z', '1', '-E', '-W']; if (requiredBundleId) a.push('-b', requiredBundleId); if (password) a.splice(4, 0, '-p', String(password)); a.push(ipaPath); return a; };
+      t = esignNow();
+      const runP = esignRun(bin, mkArgs(p12Path), signTimeoutMs);
       timings.infoMs = esignNow() - t;
       const docP = esignFilesLoad().catch(() => ({ files: {} }));
       let r = await runP;
@@ -15272,6 +15338,16 @@ async function apiRoute(req, res, urlPath) {
         console.error('[esign] zsign failed:', r.out.slice(-2000));
         throw new Error(esignFriendlySignError(r.out));
       }
+      // Never report success for an IPA iOS will refuse: embedded
+      // profile + CodeSignature present, extensions/Watch removed,
+      // signed bundle id matches the profile. Manifest bundle id
+      // below is the SIGNED one, not the original.
+      const signedBundleId = esignVerifySigned(outPath, requiredBundleId);
+      if (!signedBundleId) {
+        console.error('[esign] signed IPA failed verification, expected bundle:', requiredBundleId || '(keep original)');
+        throw new Error('Signing failed: the signed app did not pass verification (bundle id / provisioning profile mismatch). Check the .p12 + .mobileprovision pair, then try again.');
+      }
+      info.bundleId = signedBundleId;
       t = esignNow();
       const id = esignId('ipa_');
       const token = esignToken();
