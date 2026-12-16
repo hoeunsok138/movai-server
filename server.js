@@ -14655,6 +14655,581 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
   }
+  // ---- MovAi Sign — IPA signing + certificate shop (owner order 2026-12-16) ----
+  // Own-use signing (upload IPA + own .p12/.mobileprovision) AND sell-like-
+  // IrraSign: customer enters UDID, picks a package, pays KHQR + receipt,
+  // Admin approves -> a certificate from the inventory pool is assigned to
+  // that UDID -> success card (UDID, expiry countdown, P12 password,
+  // Download Certificate .zip, Install buttons, link valid 72h).
+  // Certificates are supplied by the owner (his Apple Developer cert or
+  // supplier certs he buys) via Admin endpoints; none are fabricated.
+  // Cert files are stored AES-256-GCM encrypted in kv_docs 'esign-certs'
+  // (key derived from the Admin Key) and only ever leave the server via a
+  // signed-token download link or into a local zsign temp folder.
+  // Signing uses zsign v1.1.1 (zhlynn/zsign, MIT): the Linux x86_64
+  // release tarball is downloaded once at runtime, SHA-256 verified, and
+  // cached in /tmp. Needs libcrypto.so.3 (present in Render's Node image).
+  const ESIGN_LINK_MS = 72 * 3600000;
+  const ESIGN_MAX_IPA = 300 * 1024 * 1024;
+  const ESIGN_ZSIGN_URL = 'https://github.com/zhlynn/zsign/releases/download/v1.1.1/zsign-linux-x86_64.tar.gz';
+  const ESIGN_ZSIGN_SHA = '65873b256b8902715cc81c8c467e9dddb315a2b484c6d0f5fb2031bad819d8ba';
+  const ESIGN_TMP = '/tmp/movai-esign';
+  function esignId(p) { return p + Date.now().toString(36) + crypto.randomBytes(6).toString('hex'); }
+  function esignToken() { return crypto.randomBytes(24).toString('base64url'); }
+  function esignCleanUdid(v) {
+    const s = String(v || '').trim().toUpperCase();
+    return /^[0-9A-F]{8}-[0-9A-F]{16}$/.test(s) || /^[0-9A-F]{40}$/.test(s) ? s : '';
+  }
+  function esignCountdown(expiresAt, now) {
+    const ms = Math.max(0, (Number(expiresAt) || 0) - (now || Date.now()));
+    return { ms, days: Math.floor(ms / 86400000), hours: Math.floor((ms % 86400000) / 3600000) };
+  }
+  async function esignEncKey() {
+    const k = await currentAdminKey();
+    return crypto.createHash('sha256').update('movai-esign:' + (k || 'unset')).digest();
+  }
+  async function esignEncrypt(buf) {
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv('aes-256-gcm', await esignEncKey(), iv);
+    const enc = Buffer.concat([c.update(buf), c.final()]);
+    return { iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: enc.toString('base64') };
+  }
+  async function esignDecrypt(o) {
+    const d = crypto.createDecipheriv('aes-256-gcm', await esignEncKey(), Buffer.from(o.iv, 'base64'));
+    d.setAuthTag(Buffer.from(o.tag, 'base64'));
+    return Buffer.concat([d.update(Buffer.from(o.data, 'base64')), d.final()]);
+  }
+  function esignDefaultConfig() {
+    return {
+      packages: [
+        { id: 'cert-30', name: 'Certificate · 30 days', price: 6.99, days: 30 },
+        { id: 'cert-60', name: 'Certificate · 60 days', price: 9.99, days: 60 },
+        { id: 'cert-365', name: 'Certificate · 1 year', price: 24.99, days: 365 },
+      ],
+      apps: [
+        { id: 'esign', name: 'ESign', ipaUrl: '', bundleId: '', version: '' },
+        { id: 'movai-sign', name: 'MovAi Sign', ipaUrl: '', bundleId: '', version: '' },
+      ],
+      khqrLink: 'https://pay.canadiabank.com.kh/K6EkJR30W0BM3VVK',
+    };
+  }
+  async function esignConfigLoad() {
+    const j = await loadKvDoc('esign-config', null);
+    const d = esignDefaultConfig();
+    if (!j || typeof j !== 'object') return d;
+    return {
+      packages: Array.isArray(j.packages) && j.packages.length ? j.packages : d.packages,
+      apps: Array.isArray(j.apps) ? j.apps : d.apps,
+      khqrLink: typeof j.khqrLink === 'string' && j.khqrLink ? j.khqrLink : d.khqrLink,
+    };
+  }
+  async function esignCertsLoad() {
+    const j = await loadKvDoc('esign-certs', null);
+    return (j && Array.isArray(j.certs)) ? j : { certs: [] };
+  }
+  async function esignCertsSave(doc) { await saveKvDoc('esign-certs', doc, 'esign-certs.json'); }
+  function esignCertPublic(c) {
+    const cd = esignCountdown(c.expiresAt);
+    return { id: c.id, name: c.name, status: c.status, udid: c.udid || '', orderId: c.orderId || '', expiresAt: c.expiresAt || 0, daysLeft: cd.days, hoursLeft: cd.hours, createdAt: c.createdAt || 0, assignedAt: c.assignedAt || 0 };
+  }
+  // Minimal stored-ZIP writer (cert download .zip: p12 + provision + txt).
+  const ESIGN_CRC_TABLE = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c >>> 0; } return t; })();
+  function esignCrc32(buf) { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = ESIGN_CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function esignZip(files) {
+    const parts = [], central = []; let offset = 0;
+    for (const f of files) {
+      const name = Buffer.from(f.name, 'utf8'), data = f.data, crc = esignCrc32(data);
+      const h = Buffer.alloc(30);
+      h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x0800, 6);
+      h.writeUInt16LE(0, 8); h.writeUInt32LE(crc, 14); h.writeUInt32LE(data.length, 18); h.writeUInt32LE(data.length, 22);
+      h.writeUInt16LE(name.length, 26);
+      parts.push(h, name, data);
+      const c = Buffer.alloc(46);
+      c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x0800, 8);
+      c.writeUInt32LE(crc, 16); c.writeUInt32LE(data.length, 20); c.writeUInt32LE(data.length, 24);
+      c.writeUInt16LE(name.length, 28); c.writeUInt32LE(offset, 42);
+      central.push(c, name);
+      offset += 30 + name.length + data.length;
+    }
+    const cdSize = central.reduce((s, b) => s + b.length, 0);
+    const end = Buffer.alloc(22);
+    end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10);
+    end.writeUInt32LE(cdSize, 12); end.writeUInt32LE(offset, 16);
+    return Buffer.concat(parts.concat(central, [end]));
+  }
+  function esignHost(req) {
+    const proto = req.headers && req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https';
+    return proto + '://' + ((req.headers && req.headers.host) || 'movai-proxy-wasr.onrender.com');
+  }
+  function esignXmlEsc(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  // zsign binary: download once, verify SHA-256, cache in /tmp.
+  let esignZsignPromise = null;
+  function esignEnsureZsign() {
+    if (esignZsignPromise) return esignZsignPromise;
+    esignZsignPromise = (async () => {
+      const bin = path.join(ESIGN_TMP, 'zsign');
+      try { fs.accessSync(bin, fs.constants.X_OK); return bin; } catch (e) {}
+      fs.mkdirSync(ESIGN_TMP, { recursive: true });
+      const r = await fetch(ESIGN_ZSIGN_URL);
+      if (!r.ok) throw new Error('zsign download failed (' + r.status + ')');
+      const tgz = Buffer.from(await r.arrayBuffer());
+      const sha = crypto.createHash('sha256').update(tgz).digest('hex');
+      if (sha !== ESIGN_ZSIGN_SHA) throw new Error('zsign checksum mismatch');
+      fs.writeFileSync(path.join(ESIGN_TMP, 'zsign.tgz'), tgz);
+      await new Promise((resolve, reject) => {
+        require('child_process').execFile('tar', ['xzf', path.join(ESIGN_TMP, 'zsign.tgz'), '-C', ESIGN_TMP], (e) => e ? reject(e) : resolve());
+      });
+      fs.chmodSync(bin, 0o755);
+      return bin;
+    })().catch((e) => { esignZsignPromise = null; throw e; });
+    return esignZsignPromise;
+  }
+  function esignRun(bin, args) {
+    return new Promise((resolve) => {
+      require('child_process').execFile(bin, args, { timeout: 240000, maxBuffer: 4 * 1024 * 1024 }, (e, stdout, stderr) => {
+        resolve({ ok: !e, out: String(stdout || '') + String(stderr || '') });
+      });
+    });
+  }
+  // Read Payload/<App>.app/Info.plist from an IPA (zip) for bundle id/name.
+  function esignIpaInfo(file) {
+    try {
+      const fd = fs.openSync(file, 'r');
+      const size = fs.fstatSync(fd).size;
+      const tailLen = Math.min(size, 66000);
+      const tail = Buffer.alloc(tailLen);
+      fs.readSync(fd, tail, 0, tailLen, size - tailLen);
+      let eocd = -1;
+      for (let i = tailLen - 22; i >= 0; i--) { if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } }
+      if (eocd < 0) { fs.closeSync(fd); return {}; }
+      const count = tail.readUInt16LE(eocd + 10);
+      let off = tail.readUInt32LE(eocd + 16);
+      let info = null;
+      for (let n = 0; n < count && n < 5000; n++) {
+        const h = Buffer.alloc(46);
+        fs.readSync(fd, h, 0, 46, off);
+        if (h.readUInt32LE(0) !== 0x02014b50) break;
+        const method = h.readUInt16LE(10), csize = h.readUInt32LE(20);
+        const nlen = h.readUInt16LE(28), elen = h.readUInt16LE(30), clen = h.readUInt16LE(32);
+        const lho = h.readUInt32LE(42);
+        const nameBuf = Buffer.alloc(nlen);
+        fs.readSync(fd, nameBuf, 0, nlen, off + 46);
+        const name = nameBuf.toString('utf8');
+        if (/^Payload\/[^/]+\.app\/Info\.plist$/.test(name)) {
+          const lh = Buffer.alloc(30);
+          fs.readSync(fd, lh, 0, 30, lho);
+          const dataOff = lho + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
+          const comp = Buffer.alloc(Math.min(csize, 2 * 1024 * 1024));
+          fs.readSync(fd, comp, 0, comp.length, dataOff);
+          let raw = comp;
+          if (method === 8) raw = require('zlib').inflateRawSync(comp);
+          info = raw.toString('utf8');
+          break;
+        }
+        off += 46 + nlen + elen + clen;
+      }
+      fs.closeSync(fd);
+      if (!info) return {};
+      const grab = (key) => {
+        const m = new RegExp('<key>' + key + '</key>\\s*<string>([^<]*)</string>').exec(info);
+        if (m) return m[1];
+        const i = info.indexOf(key);
+        if (i >= 0) { const m2 = /[A-Za-z][A-Za-z0-9._-]{2,}/.exec(info.slice(i + key.length, i + key.length + 200)); if (m2) return m2[0]; }
+        return '';
+      };
+      return { bundleId: grab('CFBundleIdentifier'), name: grab('CFBundleDisplayName') || grab('CFBundleName'), version: grab('CFBundleShortVersionString') };
+    } catch (e) { return {}; }
+  }
+  async function esignFilesLoad() {
+    const j = await loadKvDoc('esign-files', null);
+    return (j && j.files && typeof j.files === 'object') ? j : { files: {} };
+  }
+  async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName) {
+    const bin = await esignEnsureZsign();
+    fs.mkdirSync(ESIGN_TMP, { recursive: true });
+    const jobDir = fs.mkdtempSync(path.join(ESIGN_TMP, 'job-'));
+    try {
+      const p12Path = path.join(jobDir, 'cert.p12');
+      const provPath = path.join(jobDir, 'cert.mobileprovision');
+      const outPath = path.join(jobDir, 'signed.ipa');
+      fs.writeFileSync(p12Path, p12Buf, { mode: 0o600 });
+      fs.writeFileSync(provPath, provBuf, { mode: 0o600 });
+      const args = ['-k', p12Path, '-m', provPath, '-o', outPath, '-z', '6'];
+      if (password) args.splice(4, 0, '-p', String(password));
+      args.push(ipaPath);
+      const r = await esignRun(bin, args);
+      if (!r.ok || !fs.existsSync(outPath)) {
+        const tail = r.out.replace(/\x1b\[[0-9;]*m/g, '').trim().split('\n').slice(-4).join(' · ').slice(0, 400);
+        throw new Error('Signing failed: ' + (tail || 'zsign error'));
+      }
+      const info = esignIpaInfo(ipaPath);
+      const id = esignId('ipa_');
+      const token = esignToken();
+      const dest = path.join(ESIGN_TMP, id + '.ipa');
+      fs.copyFileSync(outPath, dest);
+      const doc = await esignFilesLoad();
+      const now = Date.now();
+      for (const k of Object.keys(doc.files)) { if (doc.files[k].expiresAt < now) { try { fs.unlinkSync(path.join(ESIGN_TMP, k + '.ipa')); } catch (e) {} delete doc.files[k]; } }
+      doc.files[id] = { token, name: outName || 'signed.ipa', bundleId: info.bundleId || 'com.movai.signed', title: info.name || 'MovAi Signed App', version: info.version || '1.0', size: fs.statSync(dest).size, createdAt: now, expiresAt: now + ESIGN_LINK_MS };
+      await saveKvDoc('esign-files', doc, 'esign-files.json');
+      return { id, token, meta: doc.files[id] };
+    } finally {
+      try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (e) {}
+    }
+  }
+  function esignOrderPublic(r, cert) {
+    const exp = r.certExpiresAt || (cert && cert.expiresAt) || 0;
+    const cd = esignCountdown(exp);
+    return {
+      id: r.id, status: r.status, udid: r.udid || '', packageId: r.packageId, plan: r.plan, amount: r.amount, days: r.days,
+      createdAt: r.createdAt, decidedAt: r.decidedAt || '',
+      certName: cert ? cert.name : '', p12Password: r.status === 'approved' && cert ? cert.password : '',
+      certExpiresAt: exp, daysLeft: cd.days, hoursLeft: cd.hours,
+      linkExpiresAt: r.linkExpiresAt || 0,
+    };
+  }
+  async function esignFindOrder(id, token) {
+    const reqs = await loadPurchaseRequests();
+    const r = reqs.find((x) => x && x.id === id && x.kind === 'esign-cert');
+    if (!r || !token || r.esignToken !== token) return { reqs, r: null };
+    return { reqs, r };
+  }
+  // GET /api/esign/config — public shop config (no certs, no keys).
+  if (req.method === 'GET' && urlPath === '/api/esign/config') {
+    (async () => {
+      const cfg = await esignConfigLoad();
+      const certs = await esignCertsLoad();
+      const now = Date.now();
+      const available = certs.certs.filter((c) => c.status === 'available' && (!c.expiresAt || c.expiresAt > now)).length;
+      return sendJSON(res, 200, { ok: true, packages: cfg.packages, apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, hasIpa: !!a.ipaUrl })), khqrLink: cfg.khqrLink, certsAvailable: available, maxIpaMb: 300 });
+    })().catch(() => sendJSON(res, 200, { ok: false, error: 'config failed' }));
+    return;
+  }
+  // GET /api/esign/udid.mobileconfig?session= — Profile Service profile;
+  // iOS posts the device UDID back to the callback below.
+  if (req.method === 'GET' && urlPath === '/api/esign/udid.mobileconfig') {
+    const session = String(new URL(req.url, 'http://localhost').searchParams.get('session') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+    const cb = esignHost(req) + '/api/esign/udid-callback?session=' + encodeURIComponent(session);
+    const plist = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
+      + '<key>PayloadContent</key><dict>'
+      + '<key>URL</key><string>' + esignXmlEsc(cb) + '</string>'
+      + '<key>DeviceAttributes</key><array><string>UDID</string><string>PRODUCT</string><string>VERSION</string><string>DEVICE_NAME</string></array>'
+      + '</dict>'
+      + '<key>PayloadOrganization</key><string>MovAi Sign</string>'
+      + '<key>PayloadDisplayName</key><string>MovAi Sign — Get UDID</string>'
+      + '<key>PayloadVersion</key><integer>1</integer>'
+      + '<key>PayloadUUID</key><string>' + crypto.randomUUID() + '</string>'
+      + '<key>PayloadIdentifier</key><string>com.movai.sign.udid</string>'
+      + '<key>PayloadDescription</key><string>Shows your device UDID for your MovAi Sign certificate. Nothing else is collected.</string>'
+      + '<key>PayloadType</key><string>Profile Service</string>'
+      + '</dict></plist>';
+    res.writeHead(200, { 'Content-Type': 'application/x-apple-aspen-config', 'Content-Disposition': 'attachment; filename="movai-sign-udid.mobileconfig"', 'Access-Control-Allow-Origin': '*' });
+    res.end(plist);
+    return;
+  }
+  // POST /api/esign/udid-callback?session= — iOS posts a plist with UDID.
+  if (req.method === 'POST' && urlPath === '/api/esign/udid-callback') {
+    const session = String(new URL(req.url, 'http://localhost').searchParams.get('session') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+    const chunks = []; let total = 0;
+    req.on('data', (c) => { total += c.length; if (total <= 256 * 1024) chunks.push(c); });
+    req.on('end', async () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8');
+        const m = /<key>UDID<\/key>\s*<string>([^<]+)<\/string>/.exec(text) || /\b([0-9A-Fa-f]{8}-[0-9A-Fa-f]{16})\b/.exec(text) || /\b([0-9A-Fa-f]{40})\b/.exec(text);
+        const udid = m ? esignCleanUdid(m[1]) : '';
+        if (session && udid) {
+          const doc = await loadKvDoc('esign-udids', null);
+          const o = (doc && doc.sessions) ? doc : { sessions: {} };
+          o.sessions[session] = { udid, at: Date.now() };
+          const keys = Object.keys(o.sessions);
+          if (keys.length > 500) keys.slice(0, keys.length - 500).forEach((k) => delete o.sessions[k]);
+          await saveKvDoc('esign-udids', o, 'esign-udids.json');
+        }
+        const back = 'https://movai-78r6.onrender.com/esign.html?udid=' + encodeURIComponent(udid);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:-apple-system,sans-serif;text-align:center;padding:40px 20px;background:#070b1f;color:#fff"><h2>MovAi Sign</h2><p>Your UDID:</p><p style="font-size:18px;font-weight:700;word-break:break-all">' + esignXmlEsc(udid || 'not found') + '</p><p><a style="color:#22d3ee;font-size:18px" href="' + back + '">Continue in MovAi Sign</a></p></body>');
+      } catch (e) { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok'); }
+    });
+    return;
+  }
+  // GET /api/esign/udid-session/:id — page polls for the posted UDID.
+  if (req.method === 'GET' && urlPath.startsWith('/api/esign/udid-session/')) {
+    (async () => {
+      const session = urlPath.slice('/api/esign/udid-session/'.length).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+      const doc = await loadKvDoc('esign-udids', null);
+      const hit = doc && doc.sessions && doc.sessions[session];
+      return sendJSON(res, 200, { ok: true, udid: hit ? hit.udid : '' });
+    })().catch(() => sendJSON(res, 200, { ok: false, error: 'failed' }));
+    return;
+  }
+  // POST /api/esign/order {udid,email,packageId,method,receiptUrl}
+  if (req.method === 'POST' && urlPath === '/api/esign/order') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const udid = esignCleanUdid(body && body.udid);
+      const email = normEmail(body && body.email);
+      if (!udid) return sendJSON(res, 200, { ok: false, error: 'Please enter a valid UDID' });
+      if (!email) return sendJSON(res, 200, { ok: false, error: 'Please enter your Gmail' });
+      const receiptUrl = typeof (body && body.receiptUrl) === 'string' ? body.receiptUrl.trim().slice(0, 500) : '';
+      if (!receiptUrl) return sendJSON(res, 200, { ok: false, error: 'Please upload your payment receipt first' });
+      const cfg = await esignConfigLoad();
+      const pkg = cfg.packages.find((p) => p.id === String((body && body.packageId) || ''));
+      if (!pkg) return sendJSON(res, 200, { ok: false, error: 'Unknown package' });
+      const reqs = await loadPurchaseRequests();
+      const dup = reqs.some((x) => x && x.kind === 'esign-cert' && x.udid === udid && x.status === 'pending');
+      if (dup) return sendJSON(res, 200, { ok: false, error: 'already_sent', alreadySent: true });
+      const now = new Date().toISOString();
+      const r = {
+        id: newPurchaseId(), email, packageId: pkg.id, kind: 'esign-cert',
+        method: (body && body.method) === 'usdt' ? 'usdt' : 'khqr',
+        plan: 'MovAi Sign Certificate · ' + pkg.days + ' days', amount: pkg.price,
+        credits: 0, songCredits: 0, days: pkg.days, udid, receiptUrl,
+        esignToken: esignToken(), certId: '', certExpiresAt: 0, linkExpiresAt: 0,
+        status: 'pending', createdAt: now, updatedAt: now,
+      };
+      r.dupReceipt = reqs.some((x) => x.receiptUrl && x.receiptUrl === receiptUrl);
+      reqs.push(r);
+      await savePurchaseRequests(reqs);
+      scheduleBackup('purchase-requests.json');
+      await addNotification('purchase-request', email, '🔐 សំណើទិញ Certificate · MovAi Sign certificate order', email + ' · UDID ' + udid + ' សុំ Certificate ' + pkg.days + ' ថ្ងៃ តម្លៃ $' + Number(pkg.price).toFixed(2) + ' (KHQR — មានវិក្កយបត្រភ្ជាប់មក)', { extra: { pkg: pkg.id, pkgName: r.plan, priceText: '$' + Number(pkg.price).toFixed(2), creditText: 'Certificate ' + pkg.days + ' days · UDID ' + udid, esignCert: true, udid } });
+      return sendJSON(res, 200, { ok: true, order: esignOrderPublic(r, null), token: r.esignToken });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // POST /api/esign/order-status {id, token}
+  if (req.method === 'POST' && urlPath === '/api/esign/order-status') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const { r } = await esignFindOrder(String((body && body.id) || ''), String((body && body.token) || ''));
+      if (!r) return sendJSON(res, 200, { ok: false, error: 'order not found' });
+      let cert = null;
+      if (r.certId) { const doc = await esignCertsLoad(); cert = doc.certs.find((c) => c.id === r.certId) || null; }
+      const cfg = await esignConfigLoad();
+      return sendJSON(res, 200, { ok: true, order: esignOrderPublic(r, cert), apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, hasIpa: !!a.ipaUrl })) });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // GET /api/esign/cert-download?id=&token= — Certificate .zip (72h link).
+  if (req.method === 'GET' && urlPath === '/api/esign/cert-download') {
+    (async () => {
+      const qp = new URL(req.url, 'http://localhost').searchParams;
+      const { r } = await esignFindOrder(String(qp.get('id') || ''), String(qp.get('token') || ''));
+      if (!r || r.status !== 'approved' || !r.certId) { res.writeHead(404); res.end('Not found'); return; }
+      if (r.linkExpiresAt && Date.now() > r.linkExpiresAt) { res.writeHead(410, { 'Content-Type': 'text/plain' }); res.end('Link expired (72h). Open MovAi Sign to get a new link.'); return; }
+      const doc = await esignCertsLoad();
+      const cert = doc.certs.find((c) => c.id === r.certId);
+      if (!cert) { res.writeHead(404); res.end('Not found'); return; }
+      const zip = esignZip([
+        { name: 'certificate.p12', data: await esignDecrypt(cert.p12) },
+        { name: 'certificate.mobileprovision', data: await esignDecrypt(cert.prov) },
+        { name: 'password.txt', data: Buffer.from('P12 password: ' + cert.password + '\nUDID: ' + r.udid + '\nExpires: ' + new Date(r.certExpiresAt || cert.expiresAt).toISOString() + '\n', 'utf8') },
+      ]);
+      res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="movai-sign-certificate.zip"', 'Content-Length': zip.length, 'Access-Control-Allow-Origin': '*' });
+      res.end(zip);
+    })().catch(() => { try { res.writeHead(500); res.end('failed'); } catch (e) {} });
+    return;
+  }
+  // POST /api/esign/refresh-link {id, token} — new 72h download/install link.
+  if (req.method === 'POST' && urlPath === '/api/esign/refresh-link') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const { reqs, r } = await esignFindOrder(String((body && body.id) || ''), String((body && body.token) || ''));
+      if (!r || r.status !== 'approved') return sendJSON(res, 200, { ok: false, error: 'order not approved' });
+      r.linkExpiresAt = Date.now() + ESIGN_LINK_MS;
+      r.updatedAt = new Date().toISOString();
+      await savePurchaseRequests(reqs);
+      return sendJSON(res, 200, { ok: true, linkExpiresAt: r.linkExpiresAt });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // POST /api/esign/upload-ipa — raw IPA body streamed to disk (<=300MB).
+  if (req.method === 'POST' && urlPath === '/api/esign/upload-ipa') {
+    fs.mkdirSync(ESIGN_TMP, { recursive: true });
+    const id = esignId('up_');
+    const dest = path.join(ESIGN_TMP, id + '.ipa');
+    const ws = fs.createWriteStream(dest);
+    let total = 0, failed = false;
+    req.on('data', (c) => { total += c.length; if (total > ESIGN_MAX_IPA) { failed = true; req.destroy(); } else ws.write(c); });
+    req.on('end', () => ws.end(async () => {
+      if (failed || !total) { try { fs.unlinkSync(dest); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'IPA too big (max 300 MB) or empty' }); }
+      const token = esignToken();
+      const doc = await esignFilesLoad();
+      doc.files[id] = { token, upload: true, size: total, createdAt: Date.now(), expiresAt: Date.now() + ESIGN_LINK_MS };
+      await saveKvDoc('esign-files', doc, 'esign-files.json');
+      return sendJSON(res, 200, { ok: true, uploadId: id, token, size: total });
+    }));
+    req.on('error', () => { try { ws.destroy(); fs.unlinkSync(dest); } catch (e) {} });
+    return;
+  }
+  // POST /api/esign/sign {uploadId, uploadToken, filename,
+  //   orderId+orderToken (assigned cert) OR p12B64+provB64+password (own)}
+  if (req.method === 'POST' && urlPath === '/api/esign/sign') {
+    readJSONBody(req, 16 * 1024 * 1024).then(async (body) => {
+      try {
+        const uploadId = String((body && body.uploadId) || '').replace(/[^A-Za-z0-9_-]/g, '');
+        const doc = await esignFilesLoad();
+        const up = doc.files[uploadId];
+        if (!up || !up.upload || up.token !== String((body && body.uploadToken) || '') || up.expiresAt < Date.now()) return sendJSON(res, 200, { ok: false, error: 'upload expired — upload the IPA again' });
+        const ipaPath = path.join(ESIGN_TMP, uploadId + '.ipa');
+        if (!fs.existsSync(ipaPath)) return sendJSON(res, 200, { ok: false, error: 'upload expired — upload the IPA again' });
+        let p12Buf, provBuf, password;
+        if (body && body.orderId) {
+          const { r } = await esignFindOrder(String(body.orderId), String(body.orderToken || ''));
+          if (!r || r.status !== 'approved' || !r.certId) return sendJSON(res, 200, { ok: false, error: 'certificate order not approved' });
+          const certs = await esignCertsLoad();
+          const cert = certs.certs.find((c) => c.id === r.certId);
+          if (!cert || cert.status === 'revoked') return sendJSON(res, 200, { ok: false, error: 'certificate revoked — contact Admin' });
+          p12Buf = await esignDecrypt(cert.p12); provBuf = await esignDecrypt(cert.prov); password = cert.password;
+        } else {
+          p12Buf = Buffer.from(String((body && body.p12B64) || ''), 'base64');
+          provBuf = Buffer.from(String((body && body.provB64) || ''), 'base64');
+          password = String((body && body.password) || '');
+          if (p12Buf.length < 100 || provBuf.length < 100) return sendJSON(res, 200, { ok: false, error: 'Please add your .p12 and .mobileprovision files' });
+        }
+        const name = String((body && body.filename) || 'signed.ipa').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80);
+        const out = await esignSignIpa(ipaPath, p12Buf, provBuf, password, name);
+        try { fs.unlinkSync(ipaPath); } catch (e) {}
+        return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, bundleId: out.meta.bundleId, expiresAt: out.meta.expiresAt });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // POST /api/esign/sign-app {orderId, orderToken, appId} — sign a library
+  // app (ESign / MovAi Sign IPA from Admin config) with the customer's cert.
+  if (req.method === 'POST' && urlPath === '/api/esign/sign-app') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      try {
+        const { r } = await esignFindOrder(String((body && body.orderId) || ''), String((body && body.orderToken) || ''));
+        if (!r || r.status !== 'approved' || !r.certId) return sendJSON(res, 200, { ok: false, error: 'certificate order not approved' });
+        const cfg = await esignConfigLoad();
+        const app = cfg.apps.find((a) => a.id === String((body && body.appId) || ''));
+        if (!app || !app.ipaUrl) return sendJSON(res, 200, { ok: false, error: 'app_not_configured', message: 'Admin has not added this app IPA yet' });
+        const certs = await esignCertsLoad();
+        const cert = certs.certs.find((c) => c.id === r.certId);
+        if (!cert || cert.status === 'revoked') return sendJSON(res, 200, { ok: false, error: 'certificate revoked — contact Admin' });
+        fs.mkdirSync(ESIGN_TMP, { recursive: true });
+        const tmpIpa = path.join(ESIGN_TMP, esignId('app_') + '.ipa');
+        const resp = await fetch(app.ipaUrl);
+        if (!resp.ok || !resp.body) return sendJSON(res, 200, { ok: false, error: 'app IPA download failed (' + resp.status + ')' });
+        const ws = fs.createWriteStream(tmpIpa);
+        let total = 0;
+        for await (const chunk of resp.body) { total += chunk.length; if (total > ESIGN_MAX_IPA) { ws.destroy(); try { fs.unlinkSync(tmpIpa); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'app IPA too big' }); } ws.write(chunk); }
+        await new Promise((resolve) => ws.end(resolve));
+        try {
+          const out = await esignSignIpa(tmpIpa, await esignDecrypt(cert.p12), await esignDecrypt(cert.prov), cert.password, app.name + '.ipa');
+          return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, expiresAt: out.meta.expiresAt });
+        } finally { try { fs.unlinkSync(tmpIpa); } catch (e) {} }
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  // GET /api/esign/manifest/:id/:token.plist — itms-services manifest.
+  if (req.method === 'GET' && urlPath.startsWith('/api/esign/manifest/')) {
+    (async () => {
+      const parts = urlPath.slice('/api/esign/manifest/'.length).split('/');
+      const id = String(parts[0] || '').replace(/[^A-Za-z0-9_-]/g, '');
+      const token = String(parts[1] || '').replace(/\.plist$/, '');
+      const doc = await esignFilesLoad();
+      const f = doc.files[id];
+      if (!f || f.upload || f.token !== token || f.expiresAt < Date.now()) { res.writeHead(410, { 'Content-Type': 'text/plain' }); res.end('Install link expired (72h)'); return; }
+      const ipaUrl = esignHost(req) + '/api/esign/file/' + id + '/' + token + '.ipa';
+      const plist = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict>'
+        + '<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>' + esignXmlEsc(ipaUrl) + '</string></dict></array>'
+        + '<key>metadata</key><dict><key>bundle-identifier</key><string>' + esignXmlEsc(f.bundleId) + '</string><key>bundle-version</key><string>' + esignXmlEsc(f.version) + '</string><key>kind</key><string>software</string><key>title</key><string>' + esignXmlEsc(f.title) + '</string></dict>'
+        + '</dict></array></dict></plist>';
+      res.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+      res.end(plist);
+    })().catch(() => { try { res.writeHead(500); res.end('failed'); } catch (e) {} });
+    return;
+  }
+  // GET /api/esign/file/:id/:token.ipa — signed IPA download (72h).
+  if (req.method === 'GET' && urlPath.startsWith('/api/esign/file/')) {
+    (async () => {
+      const parts = urlPath.slice('/api/esign/file/'.length).split('/');
+      const id = String(parts[0] || '').replace(/[^A-Za-z0-9_-]/g, '');
+      const token = String(parts[1] || '').replace(/\.ipa$/, '');
+      const doc = await esignFilesLoad();
+      const f = doc.files[id];
+      const file = path.join(ESIGN_TMP, id + '.ipa');
+      if (!f || f.upload || f.token !== token || f.expiresAt < Date.now() || !fs.existsSync(file)) { res.writeHead(410, { 'Content-Type': 'text/plain' }); res.end('Install link expired (72h). Sign again in MovAi Sign.'); return; }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment; filename="' + String(f.name || 'signed.ipa').replace(/"/g, '') + '"', 'Content-Length': fs.statSync(file).size, 'Access-Control-Allow-Origin': '*' });
+      fs.createReadStream(file).pipe(res);
+    })().catch(() => { try { res.writeHead(500); res.end('failed'); } catch (e) {} });
+    return;
+  }
+  // ---- MovAi Sign Admin (Admin Key required) ----
+  if (req.method === 'GET' && urlPath === '/api/admin/esign') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    const cfg = await esignConfigLoad();
+    const certs = await esignCertsLoad();
+    const reqs = await loadPurchaseRequests();
+    const orders = reqs.filter((x) => x && x.kind === 'esign-cert').slice().reverse().slice(0, 100)
+      .map((r) => ({ id: r.id, email: r.email, udid: r.udid, plan: r.plan, amount: r.amount, status: r.status, certId: r.certId || '', createdAt: r.createdAt, receiptUrl: r.receiptUrl || '' }));
+    return sendJSON(res, 200, { ok: true, config: cfg, certs: certs.certs.map(esignCertPublic), orders });
+  }
+  if (req.method === 'POST' && urlPath === '/api/admin/esign/config') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    readJSONBody(req, 256 * 1024).then(async (body) => {
+      const cur = await esignConfigLoad();
+      const packages = Array.isArray(body && body.packages) ? body.packages.slice(0, 10).map((p, i) => ({
+        id: String(p.id || ('cert-' + i)).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || ('cert-' + i),
+        name: String(p.name || 'Certificate').slice(0, 80),
+        price: Math.max(0, Number(p.price) || 0),
+        days: Math.max(1, Math.floor(Number(p.days) || 30)),
+      })).filter((p) => p.price > 0) : cur.packages;
+      const apps = Array.isArray(body && body.apps) ? body.apps.slice(0, 20).map((x, i) => ({
+        id: String(x.id || ('app-' + i)).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40) || ('app-' + i),
+        name: String(x.name || 'App').slice(0, 80),
+        ipaUrl: String(x.ipaUrl || '').trim().slice(0, 500),
+        bundleId: String(x.bundleId || '').slice(0, 120),
+        version: String(x.version || '').slice(0, 40),
+      })) : cur.apps;
+      const cfg = { packages: packages.length ? packages : cur.packages, apps, khqrLink: typeof (body && body.khqrLink) === 'string' && body.khqrLink.trim() ? body.khqrLink.trim().slice(0, 500) : cur.khqrLink };
+      await saveKvDoc('esign-config', cfg, 'esign-config.json');
+      return sendJSON(res, 200, { ok: true, config: cfg });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  if (req.method === 'POST' && urlPath === '/api/admin/esign/cert-add') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    readJSONBody(req, 8 * 1024 * 1024).then(async (body) => {
+      const p12Buf = Buffer.from(String((body && body.p12B64) || ''), 'base64');
+      const provBuf = Buffer.from(String((body && body.provB64) || ''), 'base64');
+      if (p12Buf.length < 100 || provBuf.length < 100) return sendJSON(res, 200, { ok: false, error: 'Please add .p12 and .mobileprovision files' });
+      if (p12Buf.length > 1024 * 1024 || provBuf.length > 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'cert files too big' });
+      const doc = await esignCertsLoad();
+      const cert = {
+        id: esignId('cert_'),
+        name: String((body && body.name) || 'Certificate').slice(0, 80),
+        password: String((body && body.password) || '').slice(0, 100),
+        p12: await esignEncrypt(p12Buf),
+        prov: await esignEncrypt(provBuf),
+        expiresAt: Number(body && body.expiresAt) || 0,
+        status: 'available', udid: '', orderId: '', createdAt: Date.now(), assignedAt: 0,
+      };
+      doc.certs.push(cert);
+      await esignCertsSave(doc);
+      return sendJSON(res, 200, { ok: true, cert: esignCertPublic(cert), total: doc.certs.length });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
+  if (req.method === 'POST' && urlPath === '/api/admin/esign/cert-status') {
+    const a = await adminKeyOk(req);
+    if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const doc = await esignCertsLoad();
+      const cert = doc.certs.find((c) => c.id === String((body && body.id) || ''));
+      if (!cert) return sendJSON(res, 200, { ok: false, error: 'cert not found' });
+      const action = String((body && body.action) || '');
+      if (action === 'delete') doc.certs = doc.certs.filter((c) => c.id !== cert.id);
+      else if (action === 'revoked') cert.status = 'revoked';
+      else if (action === 'available') { cert.status = 'available'; cert.udid = ''; cert.orderId = ''; cert.assignedAt = 0; }
+      else return sendJSON(res, 200, { ok: false, error: 'unknown action' });
+      await esignCertsSave(doc);
+      return sendJSON(res, 200, { ok: true, certs: doc.certs.map(esignCertPublic) });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
+    return;
+  }
   // POST /api/public/purchase-event — PUBLIC (no admin key). Records one
   // step of the credit-package buy funnel so the admin can see who viewed a
   // package, chose a method, saw the QR, uploaded a receipt, sent the
@@ -14941,6 +15516,32 @@ async function apiRoute(req, res, urlPath) {
         await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · Player Vocal Remover approved', 'MovAi Player Vocal Remover ($4.99) បានអនុម័ត — ប្រើគ្មានកំណត់ 15 ថ្ងៃលើឧបករណ៍នេះ · Unlimited vocal remover for 15 days on this device', { extra: { playerUpgrade: true, deviceId: puId, decision: 'approved' } });
         await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
         return sendJSON(res, 200, { ok: true, request: r, upgradeUntil: puRec.upgradeUntil });
+      }
+      if (r.kind === 'esign-cert') {
+        // MovAi Sign approve: assign one available certificate from the
+        // inventory pool to this UDID. No cert in stock -> request stays
+        // pending (waiting), Admin is told to add certificates first.
+        const esNow = Date.now();
+        const esDoc = await esignCertsLoad();
+        const esCert = esDoc.certs.filter((c) => c.status === 'available' && (!c.expiresAt || c.expiresAt > esNow))
+          .sort((x, y) => (x.expiresAt || Infinity) - (y.expiresAt || Infinity))[0];
+        if (!esCert) return sendJSON(res, 200, { ok: false, error: 'no_cert_available', message: 'No certificate in stock — add certificates in MovAi Sign Admin first, then approve again. The order stays waiting.' });
+        esCert.status = 'assigned';
+        esCert.udid = r.udid || '';
+        esCert.orderId = r.id;
+        esCert.assignedAt = esNow;
+        await esignCertsSave(esDoc);
+        r.certId = esCert.id;
+        r.certExpiresAt = esCert.expiresAt && esCert.expiresAt > esNow ? esCert.expiresAt : esNow + Math.max(1, r.days || 60) * 86400000;
+        r.linkExpiresAt = esNow + ESIGN_LINK_MS;
+        r.status = 'approved';
+        r.decidedAt = new Date(esNow).toISOString();
+        r.updatedAt = r.decidedAt;
+        await savePurchaseRequests(reqs);
+        scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · MovAi Sign certificate approved', 'Certificate សម្រាប់ UDID ' + (r.udid || '') + ' បានអនុម័ត — បើក MovAi Sign ដើម្បីទាញយក Certificate និងដំឡើង ESign · Your certificate is approved — open MovAi Sign to download it and install ESign', { extra: { esignCert: true, udid: r.udid || '', decision: 'approved' } });
+        await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
+        return sendJSON(res, 200, { ok: true, request: r, certExpiresAt: r.certExpiresAt });
       }
       if (r.kind === 'pin-delete') {
         // Delete-PIN approve: nothing to grant server-side (the PIN is
