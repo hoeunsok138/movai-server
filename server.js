@@ -14883,54 +14883,279 @@ async function apiRoute(req, res, urlPath) {
       });
     });
   }
-  // Read Payload/<App>.app/Info.plist from an IPA (zip) for bundle id/name.
-  function esignIpaInfo(file) {
-    try {
-      const fd = fs.openSync(file, 'r');
-      const size = fs.fstatSync(fd).size;
-      const tailLen = Math.min(size, 66000);
-      const tail = Buffer.alloc(tailLen);
-      fs.readSync(fd, tail, 0, tailLen, size - tailLen);
-      let eocd = -1;
-      for (let i = tailLen - 22; i >= 0; i--) { if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } }
-      if (eocd < 0) { fs.closeSync(fd); return {}; }
-      const count = tail.readUInt16LE(eocd + 10);
-      let off = tail.readUInt32LE(eocd + 16);
-      let info = null;
-      for (let n = 0; n < count && n < 5000; n++) {
-        const h = Buffer.alloc(46);
-        fs.readSync(fd, h, 0, 46, off);
-        if (h.readUInt32LE(0) !== 0x02014b50) break;
-        const method = h.readUInt16LE(10), csize = h.readUInt32LE(20);
-        const nlen = h.readUInt16LE(28), elen = h.readUInt16LE(30), clen = h.readUInt16LE(32);
-        const lho = h.readUInt32LE(42);
-        const nameBuf = Buffer.alloc(nlen);
-        fs.readSync(fd, nameBuf, 0, nlen, off + 46);
-        const name = nameBuf.toString('utf8');
-        if (/^Payload\/[^/]+\.app\/Info\.plist$/.test(name)) {
-          const lh = Buffer.alloc(30);
-          fs.readSync(fd, lh, 0, 30, lho);
-          const dataOff = lho + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
-          const comp = Buffer.alloc(Math.min(csize, 2 * 1024 * 1024));
-          fs.readSync(fd, comp, 0, comp.length, dataOff);
-          let raw = comp;
-          if (method === 8) raw = require('zlib').inflateRawSync(comp);
-          info = raw.toString('utf8');
-          break;
-        }
-        off += 46 + nlen + elen + clen;
+  // ---- IPA Info.plist parsing (binary + XML plist, proper parsers) ----
+  // Binary plist (bplist00): full object-table parser. The old code
+  // regex-grabbed the next printable token after a key in the raw
+  // binary, so e.g. CFBundleDisplayName yielded the NEXT key name
+  // ("CFBundleDocumentTypes_") as the app title.
+  function esignBplistParse(buf) {
+    if (!buf || buf.length < 40 || buf.toString('ascii', 0, 8) !== 'bplist00') return null;
+    const trailer = buf.length - 32;
+    const offSize = buf[trailer + 6], refSize = buf[trailer + 7];
+    const readBE = (off, len) => { let v = 0; for (let i = 0; i < len; i++) v = v * 256 + buf[off + i]; return v; };
+    const numObjects = readBE(trailer + 8, 8);
+    const topObject = readBE(trailer + 16, 8);
+    const offTableOff = readBE(trailer + 24, 8);
+    if (!offSize || !refSize || numObjects > 1000000 || offTableOff >= buf.length) return null;
+    const offsets = [];
+    for (let i = 0; i < numObjects; i++) offsets.push(readBE(offTableOff + i * offSize, offSize));
+    const parseObj = (idx, depth) => {
+      if (idx < 0 || idx >= numObjects || depth > 64) return null;
+      let p = offsets[idx];
+      if (p >= buf.length) return null;
+      const marker = buf[p++], type = marker >> 4, info = marker & 0x0F;
+      let len = info;
+      if (info === 0x0F && type !== 0) {
+        const m2 = buf[p++]; const intLen = 1 << (m2 & 0x0F);
+        len = readBE(p, intLen); p += intLen;
       }
-      fs.closeSync(fd);
-      if (!info) return {};
-      const grab = (key) => {
-        const m = new RegExp('<key>' + key + '</key>\\s*<string>([^<]*)</string>').exec(info);
-        if (m) return m[1];
-        const i = info.indexOf(key);
-        if (i >= 0) { const m2 = /[A-Za-z][A-Za-z0-9._-]{2,}/.exec(info.slice(i + key.length, i + key.length + 200)); if (m2) return m2[0]; }
-        return '';
+      if (len > 10000000) return null;
+      switch (type) {
+        case 0: return info === 9 ? true : info === 8 ? false : null;
+        case 1: return readBE(p, 1 << info);
+        case 2: return (1 << info) === 4 ? buf.readFloatBE(p) : buf.readDoubleBE(p);
+        case 3: return new Date(Date.UTC(2001, 0, 1) + buf.readDoubleBE(p) * 1000);
+        case 4: return buf.slice(p, p + len);
+        case 5: return buf.toString('ascii', p, p + len);
+        case 6: { // UTF-16BE
+          let s = '';
+          for (let i = 0; i < len; i++) s += String.fromCharCode(buf.readUInt16BE(p + i * 2));
+          return s;
+        }
+        case 8: return readBE(p, info + 1);
+        case 10: case 12: { // array / set of object refs
+          const arr = [];
+          for (let i = 0; i < len; i++) arr.push(parseObj(readBE(p + i * refSize, refSize), depth + 1));
+          return arr;
+        }
+        case 13: { // dict: key refs then value refs
+          const dict = {};
+          for (let i = 0; i < len; i++) {
+            const k = parseObj(readBE(p + i * refSize, refSize), depth + 1);
+            const v = parseObj(readBE(p + (len + i) * refSize, refSize), depth + 1);
+            if (typeof k === 'string') dict[k] = v;
+          }
+          return dict;
+        }
+        default: return null;
+      }
+    };
+    const top = parseObj(topObject, 0);
+    return (top && typeof top === 'object' && !Array.isArray(top)) ? top : null;
+  }
+  function esignXmlPlistParse(buf) {
+    const text = buf.toString('utf8');
+    if (text.indexOf('<plist') < 0) return null;
+    const unesc = (s) => String(s || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+    const dict = {};
+    const re = /<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g;
+    let m;
+    while ((m = re.exec(text)) !== null) { if (!(m[1] in dict)) dict[m[1]] = unesc(m[2]); }
+    const iconFiles = [];
+    const ire = /<key>CFBundleIconFiles<\/key>\s*<array>([\s\S]*?)<\/array>/g;
+    while ((m = ire.exec(text)) !== null) {
+      const sre = /<string>([^<]*)<\/string>/g; let sm;
+      while ((sm = sre.exec(m[1])) !== null) iconFiles.push(unesc(sm[1]));
+    }
+    if (iconFiles.length) dict.__iconFiles = iconFiles;
+    return Object.keys(dict).length ? dict : null;
+  }
+  // List zip central-directory entries of an IPA (zip64 aware).
+  function esignZipEntries(fd, size) {
+    const tailLen = Math.min(size, 66000);
+    const tail = Buffer.alloc(tailLen);
+    fs.readSync(fd, tail, 0, tailLen, size - tailLen);
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) { if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; } }
+    if (eocd < 0) return null;
+    let count = tail.readUInt16LE(eocd + 10);
+    let cdSize = tail.readUInt32LE(eocd + 12);
+    let cdOff = tail.readUInt32LE(eocd + 16);
+    if (count === 0xFFFF || cdSize === 0xFFFFFFFF || cdOff === 0xFFFFFFFF) {
+      // zip64: locator sits 20 bytes before the EOCD record.
+      const loc = eocd - 20;
+      if (loc < 0 || tail.readUInt32LE(loc) !== 0x07064b50) return null;
+      const z64Off = Number(tail.readBigUInt64LE(loc + 8));
+      const z = Buffer.alloc(56);
+      fs.readSync(fd, z, 0, 56, z64Off);
+      if (z.readUInt32LE(0) !== 0x06064b50) return null;
+      count = Number(z.readBigUInt64LE(32));
+      cdSize = Number(z.readBigUInt64LE(40));
+      cdOff = Number(z.readBigUInt64LE(48));
+    }
+    if (count > 200000 || cdSize > 128 * 1024 * 1024 || cdOff + cdSize > size) return null;
+    const cd = Buffer.alloc(cdSize);
+    fs.readSync(fd, cd, 0, cdSize, cdOff);
+    const entries = [];
+    let p = 0;
+    for (let n = 0; n < count && p + 46 <= cd.length; n++) {
+      if (cd.readUInt32LE(p) !== 0x02014b50) break;
+      const method = cd.readUInt16LE(p + 10);
+      let csize = cd.readUInt32LE(p + 20), usize = cd.readUInt32LE(p + 24);
+      const nlen = cd.readUInt16LE(p + 28), elen = cd.readUInt16LE(p + 30), clen = cd.readUInt16LE(p + 32);
+      let lho = cd.readUInt32LE(p + 42);
+      const name = cd.toString('utf8', p + 46, p + 46 + nlen);
+      // zip64 extra field (0x0001): usize, csize, lho in that order,
+      // each present only when the 32-bit field is 0xFFFFFFFF.
+      let ep = p + 46 + nlen; const eEnd = ep + elen;
+      while (ep + 4 <= eEnd) {
+        const tag = cd.readUInt16LE(ep), el = cd.readUInt16LE(ep + 2);
+        if (tag === 0x0001) {
+          let q = ep + 4;
+          if (usize === 0xFFFFFFFF) { usize = Number(cd.readBigUInt64LE(q)); q += 8; }
+          if (csize === 0xFFFFFFFF) { csize = Number(cd.readBigUInt64LE(q)); q += 8; }
+          if (lho === 0xFFFFFFFF) { lho = Number(cd.readBigUInt64LE(q)); q += 8; }
+        }
+        ep += 4 + el;
+      }
+      entries.push({ name, method, csize, usize, lho });
+      p += 46 + nlen + elen + clen;
+    }
+    return entries;
+  }
+  function esignZipExtract(fd, entry, capBytes) {
+    if (!entry || entry.usize > (capBytes || 8 * 1024 * 1024) || entry.csize > (capBytes || 8 * 1024 * 1024) * 2) return null;
+    const lh = Buffer.alloc(30);
+    fs.readSync(fd, lh, 0, 30, entry.lho);
+    if (lh.readUInt32LE(0) !== 0x04034b50) return null;
+    const dataOff = entry.lho + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
+    const comp = Buffer.alloc(entry.csize);
+    fs.readSync(fd, comp, 0, entry.csize, dataOff);
+    if (entry.method === 0) return comp;
+    if (entry.method === 8) return require('zlib').inflateRawSync(comp);
+    return null;
+  }
+  // Apple "crushed" PNG (CgBI chunk, raw-deflate IDAT, BGRA premultiplied)
+  // -> standard PNG browsers/iOS manifest can display. Standard PNGs and
+  // any failure return the original bytes unchanged.
+  function esignPngUncrush(buf) {
+    try {
+      if (!buf || buf.length < 8 || buf.readUInt32BE(0) !== 0x89504E47) return buf;
+      let p = 8, crushed = false, ihdr = null; const idats = [];
+      while (p + 8 <= buf.length) {
+        const len = buf.readUInt32BE(p), typ = buf.toString('ascii', p + 4, p + 8);
+        if (typ === 'CgBI') crushed = true;
+        else if (typ === 'IHDR') ihdr = buf.slice(p + 8, p + 8 + len);
+        else if (typ === 'IDAT') idats.push(buf.slice(p + 8, p + 8 + len));
+        if (typ === 'IEND') break;
+        p += 12 + len;
+      }
+      if (!crushed || !ihdr || !idats.length) return buf;
+      const w = ihdr.readUInt32BE(0), h = ihdr.readUInt32BE(4);
+      if (ihdr[8] !== 8 || ihdr[9] !== 6 || w > 4096 || h > 4096) return buf;
+      const raw = require('zlib').inflateRawSync(Buffer.concat(idats));
+      const stride = w * 4;
+      if (raw.length < h * (stride + 1)) return buf;
+      const out = Buffer.alloc(h * (stride + 1));
+      let prev = Buffer.alloc(stride);
+      for (let y = 0; y < h; y++) {
+        const filter = raw[y * (stride + 1)];
+        const row = Buffer.from(raw.slice(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
+        for (let x = 0; x < stride; x++) {
+          const a = x >= 4 ? row[x - 4] : 0, b = prev[x], c = x >= 4 ? prev[x - 4] : 0;
+          let v = row[x];
+          if (filter === 1) v = (v + a) & 0xFF;
+          else if (filter === 2) v = (v + b) & 0xFF;
+          else if (filter === 3) v = (v + ((a + b) >> 1)) & 0xFF;
+          else if (filter === 4) {
+            const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+            v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 0xFF;
+          }
+          row[x] = v;
+        }
+        // BGRA premultiplied -> RGBA straight alpha.
+        for (let x = 0; x < stride; x += 4) {
+          const bch = row[x], g = row[x + 1], r = row[x + 2], a = row[x + 3];
+          if (a > 0 && a < 255) {
+            row[x] = Math.min(255, Math.round(r * 255 / a));
+            row[x + 1] = Math.min(255, Math.round(g * 255 / a));
+            row[x + 2] = Math.min(255, Math.round(bch * 255 / a));
+          } else { row[x] = r; row[x + 2] = bch; }
+        }
+        out[y * (stride + 1)] = 0;
+        row.copy(out, y * (stride + 1) + 1);
+        prev = row;
+      }
+      const chunk = (typ, data) => {
+        const head = Buffer.alloc(8);
+        head.writeUInt32BE(data.length, 0); head.write(typ, 4, 'ascii');
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(esignCrc32(Buffer.concat([Buffer.from(typ, 'ascii'), data])), 0);
+        return Buffer.concat([head, data, crc]);
       };
-      return { bundleId: grab('CFBundleIdentifier'), name: grab('CFBundleDisplayName') || grab('CFBundleName'), version: grab('CFBundleShortVersionString') };
+      return Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+        chunk('IHDR', ihdr),
+        chunk('IDAT', require('zlib').deflateSync(out)),
+        chunk('IEND', Buffer.alloc(0)),
+      ]);
+    } catch (e) { return buf; }
+  }
+  // Read Payload/<App>.app/Info.plist from an IPA (zip) for bundle
+  // id/name/version, plus the app icon PNG for the install manifest.
+  function esignIpaInfo(file) {
+    let fd = null;
+    try {
+      fd = fs.openSync(file, 'r');
+      const size = fs.fstatSync(fd).size;
+      const entries = esignZipEntries(fd, size);
+      if (!entries) return {};
+      const infoEntry = entries.find((e) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(e.name));
+      if (!infoEntry) return {};
+      const appDir = infoEntry.name.slice(0, infoEntry.name.length - 'Info.plist'.length);
+      const appFolder = appDir.split('/')[1].replace(/\.app$/, '');
+      const raw = esignZipExtract(fd, infoEntry, 4 * 1024 * 1024);
+      if (!raw) return {};
+      const plist = esignBplistParse(raw) || esignXmlPlistParse(raw) || {};
+      const str = (v) => (typeof v === 'string' ? v.trim() : '');
+      let name = str(plist.CFBundleDisplayName) || str(plist.CFBundleName);
+      if (!name || /^CFBundle/.test(name)) name = appFolder;
+      const bundleIdRaw = str(plist.CFBundleIdentifier);
+      const bundleId = /^[A-Za-z0-9][A-Za-z0-9.-]*$/.test(bundleIdRaw) ? bundleIdRaw : '';
+      const version = str(plist.CFBundleShortVersionString) || str(plist.CFBundleVersion);
+      // Icon file base names declared in the plist (primary icon first).
+      const iconBases = [];
+      const collectIconFiles = (v) => {
+        if (Array.isArray(v)) v.forEach((x) => { if (typeof x === 'string') iconBases.push(x.replace(/\.png$/i, '')); });
+      };
+      const icons = plist.CFBundleIcons;
+      if (icons && typeof icons === 'object') {
+        const prim = icons.CFBundlePrimaryIcon;
+        if (prim && typeof prim === 'object') collectIconFiles(prim.CFBundleIconFiles);
+      }
+      const iconsIpad = plist['CFBundleIcons~ipad'];
+      if (iconsIpad && typeof iconsIpad === 'object') {
+        const prim = iconsIpad.CFBundlePrimaryIcon;
+        if (prim && typeof prim === 'object') collectIconFiles(prim.CFBundleIconFiles);
+      }
+      collectIconFiles(plist.CFBundleIconFiles);
+      collectIconFiles(plist.__iconFiles);
+      // Pick the best icon PNG sitting directly in the .app folder.
+      let best = null, bestScore = -1;
+      for (const e of entries) {
+        if (!e.name.startsWith(appDir) || e.name.slice(appDir.length).indexOf('/') >= 0) continue;
+        const base = e.name.slice(appDir.length);
+        if (!/\.png$/i.test(base) || e.usize > 4 * 1024 * 1024) continue;
+        const stem = base.replace(/\.png$/i, '').replace(/(@[23]x)?(~ipad|~iphone)?$/i, '');
+        let score = 0;
+        if (iconBases.indexOf(stem) >= 0) score += 100000;
+        else if (/^AppIcon/i.test(base)) score += 50000;
+        else if (/icon/i.test(base)) score += 10000;
+        else continue;
+        // Prefer larger pixel size (manifest display/full-size image).
+        const dim = /(\d+(?:\.\d+)?)x\d+(@[23]x)?/i.exec(base);
+        if (dim) score += parseFloat(dim[1]) * (dim[2] === '@3x' ? 3 : dim[2] === '@2x' ? 2 : 1);
+        else score += Math.min(e.usize / 1024, 512);
+        if (score > bestScore) { bestScore = score; best = e; }
+      }
+      let icon = null;
+      if (best) {
+        const png = esignZipExtract(fd, best, 4 * 1024 * 1024);
+        if (png && png.length > 100 && png.readUInt32BE(0) === 0x89504E47) icon = esignPngUncrush(png);
+      }
+      return { bundleId, name, version, icon };
     } catch (e) { return {}; }
+    finally { if (fd !== null) { try { fs.closeSync(fd); } catch (e) {} } }
   }
   async function esignFilesLoad() {
     const j = await loadKvDoc('esign-files', null);
@@ -14941,7 +15166,7 @@ async function apiRoute(req, res, urlPath) {
   function esignCleanupExpired(doc) {
     const now = Date.now();
     for (const k of Object.keys(doc.files)) {
-      if (doc.files[k].expiresAt < now) { try { fs.unlinkSync(path.join(ESIGN_TMP, k + '.ipa')); } catch (e) {} delete doc.files[k]; }
+      if (doc.files[k].expiresAt < now) { try { fs.unlinkSync(path.join(ESIGN_TMP, k + '.ipa')); } catch (e) {} try { fs.unlinkSync(path.join(ESIGN_TMP, k + '.png')); } catch (e) {} delete doc.files[k]; }
     }
   }
   // Many shared/enterprise .p12 files use legacy PKCS#12 encryption
@@ -15031,10 +15256,14 @@ async function apiRoute(req, res, urlPath) {
       const token = esignToken();
       const dest = path.join(ESIGN_TMP, id + '.ipa');
       fs.copyFileSync(outPath, dest);
+      let hasIcon = false;
+      if (info.icon) { try { fs.writeFileSync(path.join(ESIGN_TMP, id + '.png'), info.icon); hasIcon = true; } catch (e) {} }
+      const fallbackTitle = String(outName || '').replace(/\.ipa$/i, '').trim();
+      const title = (info.name && !/^CFBundle/.test(info.name)) ? info.name : (fallbackTitle || 'MovAi Signed App');
       const doc = await esignFilesLoad();
       const now = Date.now();
       esignCleanupExpired(doc);
-      doc.files[id] = { token, name: outName || 'signed.ipa', bundleId: info.bundleId || 'com.movai.signed', title: info.name || 'MovAi Signed App', version: info.version || '1.0', size: fs.statSync(dest).size, createdAt: now, expiresAt: now + ESIGN_LINK_MS };
+      doc.files[id] = { token, name: outName || 'signed.ipa', bundleId: info.bundleId || 'com.movai.signed', title, icon: hasIcon, version: info.version || '1.0', size: fs.statSync(dest).size, createdAt: now, expiresAt: now + ESIGN_LINK_MS };
       await saveKvDoc('esign-files', doc, 'esign-files.json');
       return { id, token, meta: doc.files[id] };
     } finally {
@@ -15458,12 +15687,32 @@ async function apiRoute(req, res, urlPath) {
       const f = doc.files[id];
       if (!f || f.upload || f.token !== token || f.expiresAt < Date.now()) { res.writeHead(410, { 'Content-Type': 'text/plain' }); res.end('Install link expired (72h)'); return; }
       const ipaUrl = esignHost(req) + '/api/esign/file/' + id + '/' + token + '.ipa';
+      const iconUrl = esignHost(req) + '/api/esign/icon/' + id + '/' + token + '.png';
+      const iconAssets = f.icon
+        ? '<dict><key>kind</key><string>display-image</string><key>needs-shine</key><false/><key>url</key><string>' + esignXmlEsc(iconUrl) + '</string></dict>'
+          + '<dict><key>kind</key><string>full-size-image</string><key>needs-shine</key><false/><key>url</key><string>' + esignXmlEsc(iconUrl) + '</string></dict>'
+        : '';
       const plist = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>items</key><array><dict>'
-        + '<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>' + esignXmlEsc(ipaUrl) + '</string></dict></array>'
+        + '<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>' + esignXmlEsc(ipaUrl) + '</string></dict>' + iconAssets + '</array>'
         + '<key>metadata</key><dict><key>bundle-identifier</key><string>' + esignXmlEsc(f.bundleId) + '</string><key>bundle-version</key><string>' + esignXmlEsc(f.version) + '</string><key>kind</key><string>software</string><key>title</key><string>' + esignXmlEsc(f.title) + '</string></dict>'
         + '</dict></array></dict></plist>';
       res.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
       res.end(plist);
+    })().catch(() => { try { res.writeHead(500); res.end('failed'); } catch (e) {} });
+    return;
+  }
+  // GET /api/esign/icon/:id/:token.png — app icon for install manifest.
+  if (req.method === 'GET' && urlPath.startsWith('/api/esign/icon/')) {
+    (async () => {
+      const parts = urlPath.slice('/api/esign/icon/'.length).split('/');
+      const id = String(parts[0] || '').replace(/[^A-Za-z0-9_-]/g, '');
+      const token = String(parts[1] || '').replace(/\.png$/, '');
+      const doc = await esignFilesLoad();
+      const f = doc.files[id];
+      const file = path.join(ESIGN_TMP, id + '.png');
+      if (!f || f.upload || f.token !== token || f.expiresAt < Date.now() || !fs.existsSync(file)) { res.writeHead(410, { 'Content-Type': 'text/plain' }); res.end('Icon expired'); return; }
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': fs.statSync(file).size, 'Access-Control-Allow-Origin': '*' });
+      fs.createReadStream(file).pipe(res);
     })().catch(() => { try { res.writeHead(500); res.end('failed'); } catch (e) {} });
     return;
   }
