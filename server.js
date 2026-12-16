@@ -14703,6 +14703,42 @@ async function apiRoute(req, res, urlPath) {
     d.setAuthTag(Buffer.from(o.tag, 'base64'));
     return Buffer.concat([d.update(Buffer.from(o.data, 'base64')), d.final()]);
   }
+  // Owner-supplied library IPA (2026-12-16): TrollInstallerX 1.0.3.
+  // Owner file is byte-identical to the official v1.0.3 release
+  // (sha256 7107251c...734e, verified 2026-12-16). On first config load
+  // the server copies it to Cloudinary (raw) and saves that durable URL
+  // into esign-config; the official release URL is the fallback.
+  const ESIGN_TROLL_SEED_URL = 'https://github.com/alfiecg24/TrollInstallerX/releases/download/1.0.3/TrollInstallerX.ipa';
+  let esignTrollSeedPromise = null;
+  function esignSeedTrollInstallerX(cfg) {
+    if (esignTrollSeedPromise) return esignTrollSeedPromise;
+    esignTrollSeedPromise = (async () => {
+      try {
+        const candidates = await cloudinaryCandidates();
+        for (const a of candidates) {
+          try {
+            const c = cloudinaryConfigFor(a);
+            if (!c) continue;
+            const res = await c.uploader.upload(ESIGN_TROLL_SEED_URL, { resource_type: 'raw', public_id: 'movai/esign/TrollInstallerX-1.0.3.ipa', overwrite: false });
+            if (res && res.secure_url) {
+              const cur = await loadKvDoc('esign-config', null);
+              const base = (cur && typeof cur === 'object') ? cur : cfg;
+              if (!Array.isArray(base.apps)) base.apps = cfg.apps;
+              let app = base.apps.find((x) => x && x.id === 'trollinstallerx');
+              if (!app) { app = { id: 'trollinstallerx', name: 'TrollInstallerX', bundleId: 'com.Alfie.TrollInstallerX', version: '1.0.3', category: 'Tools', iconUrl: '' }; base.apps.push(app); }
+              app.ipaUrl = res.secure_url;
+              await saveKvDoc('esign-config', base, 'esign-config.json');
+              console.log('[esign] TrollInstallerX stored on Cloudinary');
+              return res.secure_url;
+            }
+          } catch (e) { console.error('[esign] TrollInstallerX cloudinary seed failed:', String((e && e.message) || e).slice(0, 200)); }
+        }
+      } catch (e) { console.error('[esign] TrollInstallerX seed failed:', String((e && e.message) || e).slice(0, 200)); }
+      esignTrollSeedPromise = null; // retry on a later request
+      return '';
+    })();
+    return esignTrollSeedPromise;
+  }
   function esignDefaultConfig() {
     return {
       packages: [
@@ -14713,6 +14749,7 @@ async function apiRoute(req, res, urlPath) {
       apps: [
         { id: 'esign', name: 'ESign', ipaUrl: '', bundleId: '', version: '', category: 'Signing', iconUrl: '' },
         { id: 'movai-sign', name: 'MovAi Sign', ipaUrl: '', bundleId: '', version: '', category: 'Signing', iconUrl: '' },
+        { id: 'trollinstallerx', name: 'TrollInstallerX', ipaUrl: ESIGN_TROLL_SEED_URL, bundleId: 'com.Alfie.TrollInstallerX', version: '1.0.3', category: 'Tools', iconUrl: '' },
       ],
       categories: ['Signing', 'Music', 'Games', 'Tools', 'Social', 'Photo & Video'], 
       khqrLink: 'https://pay.canadiabank.com.kh/K6EkJR30W0BM3VVK',
@@ -14721,10 +14758,15 @@ async function apiRoute(req, res, urlPath) {
   async function esignConfigLoad() {
     const j = await loadKvDoc('esign-config', null);
     const d = esignDefaultConfig();
-    if (!j || typeof j !== 'object') return d;
+    if (!j || typeof j !== 'object') { esignSeedTrollInstallerX(d); return d; }
+    const apps = Array.isArray(j.apps) ? j.apps.slice() : d.apps.slice();
+    let troll = apps.find((a) => a && a.id === 'trollinstallerx');
+    if (!troll) { troll = d.apps.find((a) => a.id === 'trollinstallerx'); apps.push(troll); }
+    if (!troll.ipaUrl) troll.ipaUrl = ESIGN_TROLL_SEED_URL;
+    if (troll.ipaUrl === ESIGN_TROLL_SEED_URL) esignSeedTrollInstallerX({ packages: j.packages, apps, categories: j.categories, khqrLink: j.khqrLink });
     return {
       packages: Array.isArray(j.packages) && j.packages.length ? j.packages : d.packages,
-      apps: Array.isArray(j.apps) ? j.apps : d.apps,
+      apps,
       categories: Array.isArray(j.categories) && j.categories.length ? j.categories : d.categories,
       khqrLink: typeof j.khqrLink === 'string' && j.khqrLink ? j.khqrLink : d.khqrLink,
     };
