@@ -15283,12 +15283,15 @@ async function apiRoute(req, res, urlPath) {
       const size = fs.fstatSync(fd).size;
       const entries = esignZipEntries(fd, size);
       if (!entries || !entries.length) return '';
-      const names = entries.map((e) => e.name);
-      const appPrefix = (names.find((n) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(n)) || '').replace(/Info\.plist$/, '');
+      let appPrefix = '', hasProv = false, hasSig = false, hasExt = false;
+      for (const e of entries) { const m = /^(Payload\/[^/]+\.app\/)Info\.plist$/.exec(e.name); if (m) { appPrefix = m[1]; break; } }
       if (!appPrefix) return '';
-      if (!names.includes(appPrefix + 'embedded.mobileprovision')) return '';
-      if (!names.includes(appPrefix + '_CodeSignature/CodeResources')) return '';
-      if (names.some((n) => n.indexOf(appPrefix + 'PlugIns/') === 0 || n.indexOf(appPrefix + 'Watch/') === 0)) return '';
+      for (const e of entries) {
+        if (e.name === appPrefix + 'embedded.mobileprovision') hasProv = true;
+        else if (e.name === appPrefix + '_CodeSignature/CodeResources') hasSig = true;
+        else if (e.name.indexOf(appPrefix + 'PlugIns/') === 0 || e.name.indexOf(appPrefix + 'Watch/') === 0) hasExt = true;
+      }
+      if (!hasProv || !hasSig || hasExt) return '';
       const info = esignIpaInfo(file);
       const bid = (info && info.bundleId) || '';
       if (!bid) return '';
@@ -15297,7 +15300,21 @@ async function apiRoute(req, res, urlPath) {
     } catch (e) { return ''; }
     finally { if (fd !== null) { try { fs.closeSync(fd); } catch (e) {} } }
   }
-  async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName) {
+  let esignSignChain = Promise.resolve();
+  const esignJobs = {};
+  function esignStartJob(worker) {
+    const jobId = esignId('job_'), token = esignToken();
+    const job = { token, status: 'running', result: null, error: '', at: Date.now() };
+    esignJobs[jobId] = job;
+    const fakeRes = { writeHead() {}, end(body) { try { job.result = JSON.parse(String(body || '{}')); } catch (e) { job.result = { ok: false, error: 'signing failed' }; } job.status = 'done'; } };
+    Promise.resolve().then(() => worker(fakeRes)).catch((e) => { job.status = 'done'; job.result = { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }; });
+    for (const k of Object.keys(esignJobs)) if (Date.now() - esignJobs[k].at > 3600000) delete esignJobs[k];
+    return { ok: true, jobId, jobToken: token, async: true };
+  }
+  async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName, queued) {
+    // Serialize signing: one zsign at a time (512MB Render RAM; parallel
+    // large-IPAs OOM-kill the process -> Safari "Load failed").
+    if (!queued) { const run = esignSignChain.then(() => esignSignIpa(ipaPath, p12Buf, provBuf, password, outName, true)); esignSignChain = run.catch(() => {}); return run; }
     const t0 = esignNow(); const timings = {};
     const bin = await esignEnsureZsign(); timings.zsignReadyMs = esignNow() - t0;
     fs.mkdirSync(ESIGN_TMP, { recursive: true });
@@ -15323,7 +15340,7 @@ async function apiRoute(req, res, urlPath) {
       // app — they need their own profiles/entitlements and are a
       // classic "integrity could not be verified" cause when signed
       // with a single enterprise profile. -b: match the profile.
-      const mkArgs = (k) => { const a = ['-k', k, '-m', provPath, '-o', outPath, '-z', '1', '-E', '-W']; if (requiredBundleId) a.push('-b', requiredBundleId); if (password) a.splice(4, 0, '-p', String(password)); a.push(ipaPath); return a; };
+      const mkArgs = (k) => { const a = ['-k', k, '-m', provPath, '-o', outPath, '-z', (ipaSize > 80 * 1048576 ? '0' : '1'), '-E', '-W']; if (requiredBundleId) a.push('-b', requiredBundleId); if (password) a.splice(4, 0, '-p', String(password)); a.push(ipaPath); return a; };
       t = esignNow();
       const runP = esignRun(bin, mkArgs(p12Path), signTimeoutMs);
       timings.infoMs = esignNow() - t;
@@ -15659,6 +15676,15 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
   }
+  // GET /api/esign/sign-status/:jobId?token= — async signing job poll.
+  if (req.method === 'GET' && urlPath.startsWith('/api/esign/sign-status/')) {
+    const jobId = urlPath.slice('/api/esign/sign-status/'.length).replace(/[^A-Za-z0-9_-]/g, '');
+    const token = String(new URL(req.url, 'http://localhost').searchParams.get('token') || '');
+    const job = esignJobs[jobId];
+    if (!job || job.token !== token) return sendJSON(res, 200, { ok: false, error: 'signing job expired — sign again' });
+    if (job.status !== 'done') return sendJSON(res, 200, { ok: true, running: true });
+    return sendJSON(res, 200, job.result || { ok: false, error: 'signing failed' });
+  }
   // POST /api/esign/upload-ipa — raw IPA body streamed to disk (no size limit).
   if (req.method === 'POST' && urlPath === '/api/esign/upload-ipa') {
     fs.mkdirSync(ESIGN_TMP, { recursive: true });
@@ -15690,7 +15716,7 @@ async function apiRoute(req, res, urlPath) {
   //   orderId+orderToken (assigned cert) OR p12B64+provB64+password (own)}
   if (req.method === 'POST' && urlPath === '/api/esign/sign') {
     readJSONBody(req, 16 * 1024 * 1024).then(async (body) => {
-      try {
+      const worker = async (res) => { try {
         const uploadId = String((body && body.uploadId) || '').replace(/[^A-Za-z0-9_-]/g, '');
         const doc = await esignFilesLoad();
         const up = doc.files[uploadId];
@@ -15722,7 +15748,9 @@ async function apiRoute(req, res, urlPath) {
         const out = await esignSignIpa(ipaPath, p12Buf, provBuf, password, name);
         try { fs.unlinkSync(ipaPath); } catch (e) {}
         return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, bundleId: out.meta.bundleId, expiresAt: out.meta.expiresAt, timings: out.timings });
-      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); } };
+      if (body && body.async) return sendJSON(res, 200, esignStartJob(worker));
+      return worker(res);
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
   }
@@ -15730,7 +15758,7 @@ async function apiRoute(req, res, urlPath) {
   // app (ESign / MovAi Sign IPA from Admin config) with the customer's cert.
   if (req.method === 'POST' && urlPath === '/api/esign/sign-app') {
     readJSONBody(req, 16 * 1024 * 1024).then(async (body) => {
-      try {
+      const worker = async (res) => { try {
         let ownP12 = null, ownProv = null, ownPassword = '';
         if (body && (body.certZipB64 || body.p12B64)) {
           if (body.certZipB64) {
@@ -15786,7 +15814,9 @@ async function apiRoute(req, res, urlPath) {
         console.log('[esign] sign-app ipa', cached ? 'cache hit' : 'downloaded', 'ms', esignNow() - dlT0);
         const out = await esignSignIpa(tmpIpa, signP12, signProv, signPassword, app.name + '.ipa');
         return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, expiresAt: out.meta.expiresAt, timings: out.timings });
-      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); } };
+      if (body && body.async) return sendJSON(res, 200, esignStartJob(worker));
+      return worker(res);
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
   }
