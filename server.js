@@ -14678,6 +14678,10 @@ async function apiRoute(req, res, urlPath) {
   const ESIGN_ZSIGN_URL = 'https://github.com/zhlynn/zsign/releases/download/v1.1.1/zsign-linux-x86_64.tar.gz';
   const ESIGN_ZSIGN_SHA = '65873b256b8902715cc81c8c467e9dddb315a2b484c6d0f5fb2031bad819d8ba';
   const ESIGN_TMP = '/tmp/movai-esign';
+  const esignNow = () => Date.now();
+  // Warm the zsign binary cache at boot so the first sign after a
+  // restart does not wait for the download.
+  setTimeout(() => { try { esignEnsureZsign().catch(() => {}); } catch (e) {} }, 3000);
   function esignId(p) { return p + Date.now().toString(36) + crypto.randomBytes(6).toString('hex'); }
   function esignToken() { return crypto.randomBytes(24).toString('base64url'); }
   function esignCleanUdid(v) {
@@ -15184,6 +15188,16 @@ async function apiRoute(req, res, urlPath) {
   }
   async function esignNormalizeP12(p12Path, password, jobDir) {
     const pass = String(password || '');
+    // Cache normalized .p12 per certificate+password hash in /tmp:
+    // openssl extract+re-export (up to 5 tries) ran on EVERY sign.
+    let cachePath = null;
+    try {
+      const h = crypto.createHash('sha256').update(fs.readFileSync(p12Path)).update('\0' + pass).digest('hex');
+      const cacheDir = path.join(ESIGN_TMP, 'cert-cache');
+      fs.mkdirSync(cacheDir, { recursive: true });
+      cachePath = path.join(cacheDir, h + '.p12');
+      if (fs.existsSync(cachePath) && fs.statSync(cachePath).size > 0) return cachePath;
+    } catch (e) { cachePath = null; }
     const pemPath = path.join(jobDir, 'cert-bundle.pem');
     const modernPath = path.join(jobDir, 'cert-modern.p12');
     const extractTries = [
@@ -15207,6 +15221,7 @@ async function apiRoute(req, res, urlPath) {
     try { fs.unlinkSync(pemPath); } catch (e) {}
     if (exp.ok && fs.existsSync(modernPath) && fs.statSync(modernPath).size > 0) {
       console.log('[esign] p12 normalized to modern encryption');
+      if (cachePath) { try { fs.copyFileSync(modernPath, cachePath); fs.chmodSync(cachePath, 0o600); return cachePath; } catch (e) {} }
       return modernPath;
     }
     console.error('[esign] p12 normalize: re-export failed, using original');
@@ -15221,7 +15236,8 @@ async function apiRoute(req, res, urlPath) {
     return 'Signing failed. Check the certificate files and password, then try again.';
   }
   async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName) {
-    const bin = await esignEnsureZsign();
+    const t0 = esignNow(); const timings = {};
+    const bin = await esignEnsureZsign(); timings.zsignReadyMs = esignNow() - t0;
     fs.mkdirSync(ESIGN_TMP, { recursive: true });
     const jobDir = fs.mkdtempSync(path.join(ESIGN_TMP, 'job-'));
     try {
@@ -15230,42 +15246,51 @@ async function apiRoute(req, res, urlPath) {
       const outPath = path.join(jobDir, 'signed.ipa');
       fs.writeFileSync(origP12Path, p12Buf, { mode: 0o600 });
       fs.writeFileSync(provPath, provBuf, { mode: 0o600 });
+      let t = esignNow();
       const p12Path = await esignNormalizeP12(origP12Path, password, jobDir);
-      // Signing time scales with IPA size: 4 min base + ~1 s per MB,
-      // capped at 1 hour (no size limit, so no fixed short timeout).
+      timings.normalizeMs = esignNow() - t;
       let ipaSize = 0; try { ipaSize = fs.statSync(ipaPath).size; } catch (e) {}
       const signTimeoutMs = Math.min(3600000, 240000 + Math.round(ipaSize / 1048576) * 1000);
-      const args = ['-k', p12Path, '-m', provPath, '-o', outPath, '-z', '6'];
-      if (password) args.splice(4, 0, '-p', String(password));
-      args.push(ipaPath);
-      let r = await esignRun(bin, args, signTimeoutMs);
+      // -z 1: fast compression. -z 6 re-compressed the whole IPA and
+      // was the slowest stage on the small host CPU.
+      const mkArgs = (k) => { const a = ['-k', k, '-m', provPath, '-o', outPath, '-z', '1']; if (password) a.splice(4, 0, '-p', String(password)); a.push(ipaPath); return a; };
+      t = esignNow();
+      const runP = esignRun(bin, mkArgs(p12Path), signTimeoutMs);
+      // Parse name/icon and load the files doc WHILE zsign runs
+      // (child process), instead of after it.
+      let info = { name: '', bundleId: '', version: '', icon: null };
+      try { info = esignIpaInfo(ipaPath); } catch (e) {}
+      timings.infoMs = esignNow() - t;
+      const docP = esignFilesLoad().catch(() => ({ files: {} }));
+      let r = await runP;
       if ((!r.ok || !fs.existsSync(outPath)) && p12Path !== origP12Path) {
-        // Normalized file rejected for some other reason: one retry original.
         console.error('[esign] zsign failed with normalized p12, retrying original:', r.out.slice(-500));
-        const args2 = ['-k', origP12Path, '-m', provPath, '-o', outPath, '-z', '6'];
-        if (password) args2.splice(4, 0, '-p', String(password));
-        args2.push(ipaPath);
-        r = await esignRun(bin, args2, signTimeoutMs);
+        r = await esignRun(bin, mkArgs(origP12Path), signTimeoutMs);
       }
+      timings.zsignMs = esignNow() - t;
       if (!r.ok || !fs.existsSync(outPath)) {
         console.error('[esign] zsign failed:', r.out.slice(-2000));
         throw new Error(esignFriendlySignError(r.out));
       }
-      const info = esignIpaInfo(ipaPath);
+      t = esignNow();
       const id = esignId('ipa_');
       const token = esignToken();
       const dest = path.join(ESIGN_TMP, id + '.ipa');
-      fs.copyFileSync(outPath, dest);
+      // Rename, not copy: signed file served directly, no duplicate.
+      try { fs.renameSync(outPath, dest); } catch (e) { fs.copyFileSync(outPath, dest); }
       let hasIcon = false;
       if (info.icon) { try { fs.writeFileSync(path.join(ESIGN_TMP, id + '.png'), info.icon); hasIcon = true; } catch (e) {} }
       const fallbackTitle = String(outName || '').replace(/\.ipa$/i, '').trim();
       const title = (info.name && !/^CFBundle/.test(info.name)) ? info.name : (fallbackTitle || 'MovAi Signed App');
-      const doc = await esignFilesLoad();
+      const doc = await docP;
       const now = Date.now();
       esignCleanupExpired(doc);
       doc.files[id] = { token, name: outName || 'signed.ipa', bundleId: info.bundleId || 'com.movai.signed', title, icon: hasIcon, version: info.version || '1.0', size: fs.statSync(dest).size, createdAt: now, expiresAt: now + ESIGN_LINK_MS };
       await saveKvDoc('esign-files', doc, 'esign-files.json');
-      return { id, token, meta: doc.files[id] };
+      timings.storeMs = esignNow() - t;
+      timings.totalMs = esignNow() - t0;
+      console.log('[esign] sign timings ms', JSON.stringify(timings), 'ipaMB', Math.round(ipaSize / 104857.6) / 10);
+      return { id, token, meta: doc.files[id], timings };
     } finally {
       try { fs.rmSync(jobDir, { recursive: true, force: true }); } catch (e) {}
     }
@@ -15564,6 +15589,7 @@ async function apiRoute(req, res, urlPath) {
     const id = esignId('up_');
     const dest = path.join(ESIGN_TMP, id + '.ipa');
     const ws = fs.createWriteStream(dest);
+    const upT0 = esignNow();
     let total = 0, failed = false;
     ws.on('error', () => { failed = true; try { req.destroy(); } catch (e) {} });
     req.on('data', (c) => {
@@ -15578,6 +15604,7 @@ async function apiRoute(req, res, urlPath) {
       esignCleanupExpired(doc);
       doc.files[id] = { token, upload: true, size: total, createdAt: Date.now(), expiresAt: Date.now() + ESIGN_LINK_MS };
       await saveKvDoc('esign-files', doc, 'esign-files.json');
+      console.log('[esign] upload ms', esignNow() - upT0, 'ipaMB', Math.round(total / 104857.6) / 10);
       return sendJSON(res, 200, { ok: true, uploadId: id, token, size: total });
     }));
     req.on('error', () => { try { ws.destroy(); fs.unlinkSync(dest); } catch (e) {} });
@@ -15618,7 +15645,7 @@ async function apiRoute(req, res, urlPath) {
         const name = String((body && body.filename) || 'signed.ipa').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80);
         const out = await esignSignIpa(ipaPath, p12Buf, provBuf, password, name);
         try { fs.unlinkSync(ipaPath); } catch (e) {}
-        return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, bundleId: out.meta.bundleId, expiresAt: out.meta.expiresAt });
+        return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, bundleId: out.meta.bundleId, expiresAt: out.meta.expiresAt, timings: out.timings });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
@@ -15662,17 +15689,27 @@ async function apiRoute(req, res, urlPath) {
           signP12 = await esignDecrypt(cert.p12); signProv = await esignDecrypt(cert.prov); signPassword = cert.password;
         }
         fs.mkdirSync(ESIGN_TMP, { recursive: true });
-        const tmpIpa = path.join(ESIGN_TMP, esignId('app_') + '.ipa');
-        const resp = await esignFetchPublicStream(app.ipaUrl);
-        if (!resp.ok || !resp.body) return sendJSON(res, 200, { ok: false, error: 'app IPA download failed (' + resp.status + ')' });
-        const ws = fs.createWriteStream(tmpIpa);
-        let total = 0;
-        for await (const chunk of resp.body) { total += chunk.length; if (total > ESIGN_MAX_IPA) { ws.destroy(); try { fs.unlinkSync(tmpIpa); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'app IPA too big for server storage' }); } if (!ws.write(chunk)) await new Promise((resolve) => ws.once('drain', resolve)); }
-        await new Promise((resolve) => ws.end(resolve));
-        try {
-          const out = await esignSignIpa(tmpIpa, signP12, signProv, signPassword, app.name + '.ipa');
-          return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, expiresAt: out.meta.expiresAt });
-        } finally { try { fs.unlinkSync(tmpIpa); } catch (e) {} }
+        // Cache library/source IPAs by URL in /tmp (24h): re-downloading
+        // Feather/TrollInstallerX on every Install was pure waiting.
+        const cacheDir = path.join(ESIGN_TMP, 'app-cache');
+        fs.mkdirSync(cacheDir, { recursive: true });
+        const tmpIpa = path.join(cacheDir, crypto.createHash('sha256').update(String(app.ipaUrl)).digest('hex') + '.ipa');
+        let cached = false;
+        try { const st = fs.statSync(tmpIpa); cached = st.size > 0 && (Date.now() - st.mtimeMs) < 24 * 3600000; } catch (e) {}
+        const dlT0 = esignNow();
+        if (!cached) {
+          const part = tmpIpa + '.part-' + esignId('');
+          const resp = await esignFetchPublicStream(app.ipaUrl);
+          if (!resp.ok || !resp.body) return sendJSON(res, 200, { ok: false, error: 'app IPA download failed (' + resp.status + ')' });
+          const ws = fs.createWriteStream(part);
+          let total = 0;
+          for await (const chunk of resp.body) { total += chunk.length; if (total > ESIGN_MAX_IPA) { ws.destroy(); try { fs.unlinkSync(part); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'app IPA too big for server storage' }); } if (!ws.write(chunk)) await new Promise((resolve) => ws.once('drain', resolve)); }
+          await new Promise((resolve) => ws.end(resolve));
+          try { fs.renameSync(part, tmpIpa); } catch (e) { try { fs.copyFileSync(part, tmpIpa); fs.unlinkSync(part); } catch (e2) {} }
+        }
+        console.log('[esign] sign-app ipa', cached ? 'cache hit' : 'downloaded', 'ms', esignNow() - dlT0);
+        const out = await esignSignIpa(tmpIpa, signP12, signProv, signPassword, app.name + '.ipa');
+        return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, expiresAt: out.meta.expiresAt, timings: out.timings });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
