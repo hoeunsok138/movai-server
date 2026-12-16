@@ -15016,15 +15016,28 @@ async function apiRoute(req, res, urlPath) {
 
   // ---- App Sources proxy (AltStore / ESign JSON sources), SSRF-guarded ----
   function esignIsPrivateIp(ip) {
-    const v = String(ip || '').toLowerCase();
-    if (v === '::1' || v.startsWith('fe80:') || v.startsWith('fc') || v.startsWith('fd')) return true;
-    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(v.replace(/^::ffff:/, ''));
-    if (!m) return v.includes(':'); // unknown IPv6 form: block
+    const v = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+    if (v.includes(':')) {
+      // IPv6: only global unicast (2000::/3) is public. Loopback, link-local,
+      // unique-local, multicast, documentation and unspecified are blocked.
+      // (Previously every IPv6 was treated as private, which blocked all
+      // sources on hosts whose DNS returns AAAA records, e.g. Render.)
+      const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(v);
+      if (mapped) return esignIsPrivateIp(mapped[1]);
+      const head = v.split('::')[0];
+      const first = head ? parseInt(head.split(':')[0], 16) : 0;
+      if (!head || isNaN(first)) return true; // :: / ::1 / malformed
+      return (first & 0xe000) !== 0x2000 || (first === 0x2001 && /^2001:0?db8:/.test(v));
+    }
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(v);
+    if (!m) return true; // not an IP at all: block
     const a = +m[1], b = +m[2];
     return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+      (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) ||
       (a === 100 && b >= 64 && b <= 127) || a >= 224;
   }
+
   async function esignAssertPublicHttps(urlStr) {
     let u;
     try { u = new URL(String(urlStr || '')); } catch (e) { throw new Error('bad source link'); }
