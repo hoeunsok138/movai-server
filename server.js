@@ -14670,7 +14670,11 @@ async function apiRoute(req, res, urlPath) {
   // release tarball is downloaded once at runtime, SHA-256 verified, and
   // cached in /tmp. Needs libcrypto.so.3 (present in Render's Node image).
   const ESIGN_LINK_MS = 72 * 3600000;
-  const ESIGN_MAX_IPA = 300 * 1024 * 1024;
+  // No user-facing IPA size limit (owner order 2026-12-16: "No Max,
+  // Unlimited"). Uploads stream to disk, never into RAM. This 8 GB
+  // ceiling is only a disk-fill safety stop, not a product limit;
+  // the real ceiling is the host's free /tmp disk (Render free tier).
+  const ESIGN_MAX_IPA = 8 * 1024 * 1024 * 1024;
   const ESIGN_ZSIGN_URL = 'https://github.com/zhlynn/zsign/releases/download/v1.1.1/zsign-linux-x86_64.tar.gz';
   const ESIGN_ZSIGN_SHA = '65873b256b8902715cc81c8c467e9dddb315a2b484c6d0f5fb2031bad819d8ba';
   const ESIGN_TMP = '/tmp/movai-esign';
@@ -14827,9 +14831,9 @@ async function apiRoute(req, res, urlPath) {
     })().catch((e) => { esignZsignPromise = null; throw e; });
     return esignZsignPromise;
   }
-  function esignRun(bin, args) {
+  function esignRun(bin, args, timeoutMs) {
     return new Promise((resolve) => {
-      require('child_process').execFile(bin, args, { timeout: 240000, maxBuffer: 4 * 1024 * 1024 }, (e, stdout, stderr) => {
+      require('child_process').execFile(bin, args, { timeout: timeoutMs || 240000, maxBuffer: 4 * 1024 * 1024 }, (e, stdout, stderr) => {
         resolve({ ok: !e, out: String(stdout || '') + String(stderr || '') });
       });
     });
@@ -14886,6 +14890,14 @@ async function apiRoute(req, res, urlPath) {
   async function esignFilesLoad() {
     const j = await loadKvDoc('esign-files', null);
     return (j && j.files && typeof j.files === 'object') ? j : { files: {} };
+  }
+  // Drop expired upload/signed IPA records and their files so big
+  // files never pile up on the small host disk.
+  function esignCleanupExpired(doc) {
+    const now = Date.now();
+    for (const k of Object.keys(doc.files)) {
+      if (doc.files[k].expiresAt < now) { try { fs.unlinkSync(path.join(ESIGN_TMP, k + '.ipa')); } catch (e) {} delete doc.files[k]; }
+    }
   }
   // Many shared/enterprise .p12 files use legacy PKCS#12 encryption
   // (RC2/3DES, SHA1 MAC) that zsign's OpenSSL 3 build cannot parse
@@ -14949,17 +14961,21 @@ async function apiRoute(req, res, urlPath) {
       fs.writeFileSync(origP12Path, p12Buf, { mode: 0o600 });
       fs.writeFileSync(provPath, provBuf, { mode: 0o600 });
       const p12Path = await esignNormalizeP12(origP12Path, password, jobDir);
+      // Signing time scales with IPA size: 4 min base + ~1 s per MB,
+      // capped at 1 hour (no size limit, so no fixed short timeout).
+      let ipaSize = 0; try { ipaSize = fs.statSync(ipaPath).size; } catch (e) {}
+      const signTimeoutMs = Math.min(3600000, 240000 + Math.round(ipaSize / 1048576) * 1000);
       const args = ['-k', p12Path, '-m', provPath, '-o', outPath, '-z', '6'];
       if (password) args.splice(4, 0, '-p', String(password));
       args.push(ipaPath);
-      let r = await esignRun(bin, args);
+      let r = await esignRun(bin, args, signTimeoutMs);
       if ((!r.ok || !fs.existsSync(outPath)) && p12Path !== origP12Path) {
         // Normalized file rejected for some other reason: one retry original.
         console.error('[esign] zsign failed with normalized p12, retrying original:', r.out.slice(-500));
         const args2 = ['-k', origP12Path, '-m', provPath, '-o', outPath, '-z', '6'];
         if (password) args2.splice(4, 0, '-p', String(password));
         args2.push(ipaPath);
-        r = await esignRun(bin, args2);
+        r = await esignRun(bin, args2, signTimeoutMs);
       }
       if (!r.ok || !fs.existsSync(outPath)) {
         console.error('[esign] zsign failed:', r.out.slice(-2000));
@@ -14972,7 +14988,7 @@ async function apiRoute(req, res, urlPath) {
       fs.copyFileSync(outPath, dest);
       const doc = await esignFilesLoad();
       const now = Date.now();
-      for (const k of Object.keys(doc.files)) { if (doc.files[k].expiresAt < now) { try { fs.unlinkSync(path.join(ESIGN_TMP, k + '.ipa')); } catch (e) {} delete doc.files[k]; } }
+      esignCleanupExpired(doc);
       doc.files[id] = { token, name: outName || 'signed.ipa', bundleId: info.bundleId || 'com.movai.signed', title: info.name || 'MovAi Signed App', version: info.version || '1.0', size: fs.statSync(dest).size, createdAt: now, expiresAt: now + ESIGN_LINK_MS };
       await saveKvDoc('esign-files', doc, 'esign-files.json');
       return { id, token, meta: doc.files[id] };
@@ -15144,18 +15160,24 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
   }
-  // POST /api/esign/upload-ipa — raw IPA body streamed to disk (<=300MB).
+  // POST /api/esign/upload-ipa — raw IPA body streamed to disk (no size limit).
   if (req.method === 'POST' && urlPath === '/api/esign/upload-ipa') {
     fs.mkdirSync(ESIGN_TMP, { recursive: true });
     const id = esignId('up_');
     const dest = path.join(ESIGN_TMP, id + '.ipa');
     const ws = fs.createWriteStream(dest);
     let total = 0, failed = false;
-    req.on('data', (c) => { total += c.length; if (total > ESIGN_MAX_IPA) { failed = true; req.destroy(); } else ws.write(c); });
+    ws.on('error', () => { failed = true; try { req.destroy(); } catch (e) {} });
+    req.on('data', (c) => {
+      total += c.length;
+      if (total > ESIGN_MAX_IPA) { failed = true; req.destroy(); return; }
+      if (!ws.write(c)) { req.pause(); ws.once('drain', () => req.resume()); }
+    });
     req.on('end', () => ws.end(async () => {
-      if (failed || !total) { try { fs.unlinkSync(dest); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'IPA too big (max 300 MB) or empty' }); }
+      if (failed || !total) { try { fs.unlinkSync(dest); } catch (e) {} return sendJSON(res, 200, { ok: false, error: total > ESIGN_MAX_IPA ? 'IPA too big for server storage — try a smaller file' : 'IPA upload failed or empty — try again' }); }
       const token = esignToken();
       const doc = await esignFilesLoad();
+      esignCleanupExpired(doc);
       doc.files[id] = { token, upload: true, size: total, createdAt: Date.now(), expiresAt: Date.now() + ESIGN_LINK_MS };
       await saveKvDoc('esign-files', doc, 'esign-files.json');
       return sendJSON(res, 200, { ok: true, uploadId: id, token, size: total });
@@ -15244,7 +15266,7 @@ async function apiRoute(req, res, urlPath) {
         if (!resp.ok || !resp.body) return sendJSON(res, 200, { ok: false, error: 'app IPA download failed (' + resp.status + ')' });
         const ws = fs.createWriteStream(tmpIpa);
         let total = 0;
-        for await (const chunk of resp.body) { total += chunk.length; if (total > ESIGN_MAX_IPA) { ws.destroy(); try { fs.unlinkSync(tmpIpa); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'app IPA too big' }); } ws.write(chunk); }
+        for await (const chunk of resp.body) { total += chunk.length; if (total > ESIGN_MAX_IPA) { ws.destroy(); try { fs.unlinkSync(tmpIpa); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'app IPA too big for server storage' }); } if (!ws.write(chunk)) await new Promise((resolve) => ws.once('drain', resolve)); }
         await new Promise((resolve) => ws.end(resolve));
         try {
           const out = await esignSignIpa(tmpIpa, signP12, signProv, signPassword, app.name + '.ipa');
@@ -20190,6 +20212,10 @@ if (require.main === module) {
   // Supabase is the single source of truth — no GitHub restore. The
   // first request heals dead song URLs (see apiRoute top); backup
   // snapshots run on their own timer (scheduleBackup / runBackupSnapshot).
+  // No request time cap: MovAi Sign IPA upload/signing has no size
+  // limit, and Node's default 5-minute requestTimeout would cut off
+  // large files mid-upload. (Headers timeout stays at its default.)
+  server.requestTimeout = 0;
   server.listen(PORT, () => {
     console.log('MovAi Gen live on port ' + PORT);
     // Auto Update Version New: hourly sweep (auto-apply due updates +
