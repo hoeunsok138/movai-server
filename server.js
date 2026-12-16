@@ -15013,6 +15013,113 @@ async function apiRoute(req, res, urlPath) {
     if (!r || !token || r.esignToken !== token) return { reqs, r: null };
     return { reqs, r };
   }
+
+  // ---- App Sources proxy (AltStore / ESign JSON sources), SSRF-guarded ----
+  function esignIsPrivateIp(ip) {
+    const v = String(ip || '').toLowerCase();
+    if (v === '::1' || v.startsWith('fe80:') || v.startsWith('fc') || v.startsWith('fd')) return true;
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(v.replace(/^::ffff:/, ''));
+    if (!m) return v.includes(':'); // unknown IPv6 form: block
+    const a = +m[1], b = +m[2];
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) || a >= 224;
+  }
+  async function esignAssertPublicHttps(urlStr) {
+    let u;
+    try { u = new URL(String(urlStr || '')); } catch (e) { throw new Error('bad source link'); }
+    if (u.protocol !== 'https:') throw new Error('source link must start with https://');
+    const host = u.hostname.toLowerCase();
+    if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('source link not allowed');
+    if (/^[\d.]+$/.test(host) || host.includes(':')) {
+      if (esignIsPrivateIp(host)) throw new Error('source link not allowed');
+      return u;
+    }
+    const dns = require('dns').promises;
+    const addrs = await dns.lookup(host, { all: true });
+    if (!addrs.length || addrs.some((x) => esignIsPrivateIp(x.address))) throw new Error('source link not allowed');
+    return u;
+  }
+  async function esignFetchPublic(urlStr, capBytes, timeoutMs) {
+    let url = String(urlStr || '');
+    for (let hop = 0; hop <= 3; hop++) {
+      await esignAssertPublicHttps(url);
+      const ctl = new AbortController();
+      const tm = setTimeout(() => ctl.abort(), timeoutMs || 15000);
+      let resp;
+      try { resp = await fetch(url, { redirect: 'manual', signal: ctl.signal, headers: { 'User-Agent': 'MovAiSign/1.0' } }); }
+      finally { clearTimeout(tm); }
+      if ([301, 302, 303, 307, 308].includes(resp.status)) {
+        const loc = resp.headers.get('location');
+        if (!loc || hop === 3) throw new Error('source redirect failed');
+        url = new URL(loc, url).toString();
+        continue;
+      }
+      if (!resp.ok) throw new Error('source download failed (' + resp.status + ')');
+      const chunks = []; let total = 0;
+      for await (const chunk of resp.body) {
+        total += chunk.length;
+        if (total > capBytes) throw new Error('source file too big');
+        chunks.push(chunk);
+      }
+      return Buffer.concat(chunks);
+    }
+    throw new Error('source redirect failed');
+  }
+  async function esignFetchPublicStream(urlStr) {
+    let url = String(urlStr || '');
+    for (let hop = 0; hop <= 3; hop++) {
+      await esignAssertPublicHttps(url);
+      const resp = await fetch(url, { redirect: 'manual', headers: { 'User-Agent': 'MovAiSign/1.0' } });
+      if ([301, 302, 303, 307, 308].includes(resp.status)) {
+        const loc = resp.headers.get('location');
+        if (!loc || hop === 3) throw new Error('app IPA redirect failed');
+        url = new URL(loc, url).toString();
+        continue;
+      }
+      return resp;
+    }
+    throw new Error('app IPA redirect failed');
+  }
+  function esignParseSource(json) {
+    const apps = [];
+    const list = (json && Array.isArray(json.apps)) ? json.apps : [];
+    for (const a of list.slice(0, 200)) {
+      if (!a || typeof a !== 'object') continue;
+      let version = a.version || '', ipaUrl = a.downloadURL || a.downloadUrl || a.ipaUrl || a.url || '', size = a.size || 0;
+      if (Array.isArray(a.versions) && a.versions.length) {
+        const v = a.versions[0] || {};
+        version = v.version || version;
+        ipaUrl = v.downloadURL || v.downloadUrl || ipaUrl;
+        size = v.size || size;
+      }
+      if (!a.name || !/^https:\/\//i.test(String(ipaUrl))) continue;
+      apps.push({
+        name: String(a.name).slice(0, 80),
+        bundleId: String(a.bundleIdentifier || a.bundleID || a.bundleId || '').slice(0, 120),
+        version: String(version || '').slice(0, 30),
+        iconUrl: /^https:\/\//i.test(String(a.iconURL || a.iconUrl || '')) ? String(a.iconURL || a.iconUrl).slice(0, 500) : '',
+        ipaUrl: String(ipaUrl).slice(0, 1000),
+        size: Number(size) || 0,
+        subtitle: String(a.subtitle || a.developerName || '').slice(0, 120),
+      });
+    }
+    return { name: String((json && json.name) || '').slice(0, 80), apps };
+  }
+  // GET /api/esign/source?url= — fetch + parse an AltStore/ESign app source.
+  if (req.method === 'GET' && urlPath === '/api/esign/source') {
+    (async () => {
+      try {
+        const q = new URL(req.url, 'http://x').searchParams;
+        const buf = await esignFetchPublic(q.get('url') || '', 5 * 1024 * 1024, 15000);
+        let json;
+        try { json = JSON.parse(buf.toString('utf8')); } catch (e) { return sendJSON(res, 200, { ok: false, error: 'source is not a valid app source (JSON)' }); }
+        const parsed = esignParseSource(json);
+        return sendJSON(res, 200, { ok: true, name: parsed.name, apps: parsed.apps });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'source failed').slice(0, 200) }); }
+    })();
+    return;
+  }
   // GET /api/esign/config — public shop config (no certs, no keys).
   if (req.method === 'GET' && urlPath === '/api/esign/config') {
     (async () => {
@@ -15251,7 +15358,10 @@ async function apiRoute(req, res, urlPath) {
           if (!r || r.status !== 'approved' || !r.certId) return sendJSON(res, 200, { ok: false, error: 'certificate order not approved' });
         }
         const cfg = await esignConfigLoad();
-        const app = cfg.apps.find((a) => a.id === String((body && body.appId) || ''));
+        let app = cfg.apps.find((a) => a.id === String((body && body.appId) || ''));
+        if ((!app || !app.ipaUrl) && body && body.ipaUrl) {
+          app = { name: String(body.appName || 'App').replace(/[^A-Za-z0-9 ._-]+/g, '').slice(0, 60) || 'App', ipaUrl: String(body.ipaUrl) };
+        }
         if (!app || !app.ipaUrl) return sendJSON(res, 200, { ok: false, error: 'app_not_configured', message: 'Admin has not added this app IPA yet' });
         let signP12 = ownP12, signProv = ownProv, signPassword = ownPassword;
         if (!ownP12) {
@@ -15262,7 +15372,7 @@ async function apiRoute(req, res, urlPath) {
         }
         fs.mkdirSync(ESIGN_TMP, { recursive: true });
         const tmpIpa = path.join(ESIGN_TMP, esignId('app_') + '.ipa');
-        const resp = await fetch(app.ipaUrl);
+        const resp = await esignFetchPublicStream(app.ipaUrl);
         if (!resp.ok || !resp.body) return sendJSON(res, 200, { ok: false, error: 'app IPA download failed (' + resp.status + ')' });
         const ws = fs.createWriteStream(tmpIpa);
         let total = 0;
