@@ -14759,6 +14759,47 @@ async function apiRoute(req, res, urlPath) {
     end.writeUInt32LE(cdSize, 12); end.writeUInt32LE(offset, 16);
     return Buffer.concat(parts.concat(central, [end]));
   }
+  // Extract .p12 + .mobileprovision + password from an uploaded cert .zip
+  // (stored + deflate entries; nested folders ok; __MACOSX ignored).
+  function esignUnzipCert(buf) {
+    const out = { p12: null, prov: null, password: '' };
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= 0 && i >= buf.length - 22 - 65536; i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error('not a .zip file');
+    const count = buf.readUInt16LE(eocd + 10);
+    let p = buf.readUInt32LE(eocd + 16);
+    for (let n = 0; n < count && p + 46 <= buf.length; n++) {
+      if (buf.readUInt32LE(p) !== 0x02014b50) break;
+      const method = buf.readUInt16LE(p + 10);
+      const compSize = buf.readUInt32LE(p + 20);
+      const nameLen = buf.readUInt16LE(p + 28);
+      const extraLen = buf.readUInt16LE(p + 30);
+      const commentLen = buf.readUInt16LE(p + 32);
+      const localOff = buf.readUInt32LE(p + 42);
+      const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+      p += 46 + nameLen + extraLen + commentLen;
+      const base = name.split('/').pop().toLowerCase();
+      if (!base || name.indexOf('__MACOSX') >= 0 || base.indexOf('._') === 0) continue;
+      const isP12 = base.endsWith('.p12'), isProv = base.endsWith('.mobileprovision');
+      const isPass = base === 'password.txt' || base.endsWith('password.txt');
+      if (!isP12 && !isProv && !isPass) continue;
+      if (compSize > 8 * 1024 * 1024) continue;
+      const lhNameLen = buf.readUInt16LE(localOff + 26);
+      const lhExtraLen = buf.readUInt16LE(localOff + 28);
+      const dataStart = localOff + 30 + lhNameLen + lhExtraLen;
+      const comp = buf.slice(dataStart, dataStart + compSize);
+      let data;
+      if (method === 0) data = Buffer.from(comp);
+      else if (method === 8) data = require('zlib').inflateRawSync(comp);
+      else continue;
+      if (isP12 && !out.p12) out.p12 = data;
+      else if (isProv && !out.prov) out.prov = data;
+      else if (isPass && !out.password) out.password = data.toString('utf8').trim().split(/\r?\n/)[0].trim();
+    }
+    return out;
+  }
   function esignHost(req) {
     const proto = req.headers && req.headers['x-forwarded-proto'] === 'http' ? 'http' : 'https';
     return proto + '://' + ((req.headers && req.headers.host) || 'movai-proxy-wasr.onrender.com');
@@ -14915,12 +14956,14 @@ async function apiRoute(req, res, urlPath) {
     const plist = '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
       + '<key>PayloadContent</key><dict>'
       + '<key>URL</key><string>' + esignXmlEsc(cb) + '</string>'
-      + '<key>DeviceAttributes</key><array><string>UDID</string><string>PRODUCT</string><string>VERSION</string><string>DEVICE_NAME</string></array>'
+      + '<key>DeviceAttributes</key><array><string>UDID</string><string>PRODUCT</string><string>VERSION</string><string>DEVICE_NAME</string><string>SERIAL</string></array>'
+      + '<key>Challenge</key><string>' + esignXmlEsc(session || 'movai-sign') + '</string>'
       + '</dict>'
       + '<key>PayloadOrganization</key><string>MovAi Sign</string>'
       + '<key>PayloadDisplayName</key><string>MovAi Sign — Get UDID</string>'
       + '<key>PayloadVersion</key><integer>1</integer>'
-      + '<key>PayloadUUID</key><string>' + crypto.randomUUID() + '</string>'
+      + '<key>PayloadUUID</key><string>' + crypto.randomUUID().toUpperCase() + '</string>'
+      + '<key>PayloadRemovalDisallowed</key><false/>'
       + '<key>PayloadIdentifier</key><string>com.movai.sign.udid</string>'
       + '<key>PayloadDescription</key><string>Shows your device UDID for your MovAi Sign certificate. Nothing else is collected.</string>'
       + '<key>PayloadType</key><string>Profile Service</string>'
@@ -14948,9 +14991,9 @@ async function apiRoute(req, res, urlPath) {
           await saveKvDoc('esign-udids', o, 'esign-udids.json');
         }
         const back = 'https://movai-78r6.onrender.com/esign.html?udid=' + encodeURIComponent(udid);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><body style="font-family:-apple-system,sans-serif;text-align:center;padding:40px 20px;background:#070b1f;color:#fff"><h2>MovAi Sign</h2><p>Your UDID:</p><p style="font-size:18px;font-weight:700;word-break:break-all">' + esignXmlEsc(udid || 'not found') + '</p><p><a style="color:#22d3ee;font-size:18px" href="' + back + '">Continue in MovAi Sign</a></p></body>');
-      } catch (e) { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok'); }
+        res.writeHead(302, { Location: back });
+        res.end();
+      } catch (e) { res.writeHead(302, { Location: 'https://movai-78r6.onrender.com/esign.html' }); res.end(); }
     });
     return;
   }
@@ -15079,6 +15122,13 @@ async function apiRoute(req, res, urlPath) {
           const cert = certs.certs.find((c) => c.id === r.certId);
           if (!cert || cert.status === 'revoked') return sendJSON(res, 200, { ok: false, error: 'certificate revoked — contact Admin' });
           p12Buf = await esignDecrypt(cert.p12); provBuf = await esignDecrypt(cert.prov); password = cert.password;
+        } else if (body && body.certZipB64) {
+          const zipBuf = Buffer.from(String(body.certZipB64), 'base64');
+          if (zipBuf.length > 12 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'Certificate .zip too big' });
+          const cert = esignUnzipCert(zipBuf);
+          p12Buf = cert.p12; provBuf = cert.prov;
+          password = String((body && body.password) || '') || cert.password || '';
+          if (!p12Buf || !provBuf || p12Buf.length < 100 || provBuf.length < 100) return sendJSON(res, 200, { ok: false, error: 'No .p12 + .mobileprovision found inside the .zip' });
         } else {
           p12Buf = Buffer.from(String((body && body.p12B64) || ''), 'base64');
           provBuf = Buffer.from(String((body && body.provB64) || ''), 'base64');
