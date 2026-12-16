@@ -14747,8 +14747,7 @@ async function apiRoute(req, res, urlPath) {
         { id: 'cert-365', name: 'Certificate · 1 year', price: 24.99, days: 365 },
       ],
       apps: [
-        { id: 'esign', name: 'ESign', ipaUrl: '', bundleId: '', version: '', category: 'Signing', iconUrl: '' },
-        { id: 'movai-sign', name: 'MovAi Sign', ipaUrl: '', bundleId: '', version: '', category: 'Signing', iconUrl: '' },
+        { id: 'feather', name: 'Feather', ipaUrl: 'https://github.com/khcrysalis/Feather/releases/download/v2.10.1/Feather.ipa', bundleId: 'thewonderofyou.Feather', version: '2.10.1', category: 'Signing', iconUrl: 'https://github.com/khcrysalis/Feather/blob/v1.x/iOS/Resources/Icons/Main/Mac@3x.png?raw=true' },
         { id: 'trollinstallerx', name: 'TrollInstallerX', ipaUrl: ESIGN_TROLL_SEED_URL, bundleId: 'com.Alfie.TrollInstallerX', version: '1.0.3', category: 'Tools', iconUrl: '' },
       ],
       categories: ['Signing', 'Music', 'Games', 'Tools', 'Social', 'Photo & Video'], 
@@ -14759,7 +14758,11 @@ async function apiRoute(req, res, urlPath) {
     const j = await loadKvDoc('esign-config', null);
     const d = esignDefaultConfig();
     if (!j || typeof j !== 'object') { esignSeedTrollInstallerX(d); return d; }
-    const apps = Array.isArray(j.apps) ? j.apps.slice() : d.apps.slice();
+    // Real apps only: never show a library app without an IPA
+    // (removes old ESign / MovAi Sign placeholders from saved config).
+    const apps = (Array.isArray(j.apps) ? j.apps.slice() : d.apps.slice()).filter((a) => a && a.ipaUrl);
+    let feather = apps.find((a) => a && a.id === 'feather');
+    if (!feather) { feather = d.apps.find((a) => a.id === 'feather'); apps.unshift(feather); }
     let troll = apps.find((a) => a && a.id === 'trollinstallerx');
     if (!troll) { troll = d.apps.find((a) => a.id === 'trollinstallerx'); apps.push(troll); }
     if (!troll.ipaUrl) troll.ipaUrl = ESIGN_TROLL_SEED_URL;
@@ -15159,7 +15162,11 @@ async function apiRoute(req, res, urlPath) {
         subtitle: String(a.subtitle || a.developerName || '').slice(0, 120),
       });
     }
-    return { name: String((json && json.name) || '').slice(0, 80), apps };
+    // One card per app, latest version only (sources list beta+stable dupes).
+    const byKey = new Map();
+    const verCmp = (x, y) => { const a = String(x||'').replace(/^v/i,'').split(/[^0-9]+/).filter(Boolean).map(Number), b = String(y||'').replace(/^v/i,'').split(/[^0-9]+/).filter(Boolean).map(Number); for (let i=0;i<Math.max(a.length,b.length);i++){ if((a[i]||0)!==(b[i]||0)) return (a[i]||0)-(b[i]||0); } return String(x||'').localeCompare(String(y||'')); };
+    for (const a of apps) { const k = (a.bundleId || a.name).toLowerCase(); const cur = byKey.get(k); if (!cur || verCmp(a.version, cur.version) > 0) byKey.set(k, a); }
+    return { name: String((json && json.name) || '').slice(0, 80), apps: Array.from(byKey.values()) };
   }
   // GET /api/esign/source?url= — fetch + parse an AltStore/ESign app source.
   if (req.method === 'GET' && urlPath === '/api/esign/source') {
