@@ -15539,11 +15539,11 @@ async function apiRoute(req, res, urlPath) {
       + '<key>PayloadVersion</key><integer>1</integer>'
       + '<key>PayloadUUID</key><string>' + crypto.randomUUID().toUpperCase() + '</string>'
       + '<key>PayloadRemovalDisallowed</key><false/>'
-      + '<key>PayloadIdentifier</key><string>com.movai.sign.udid</string>'
+      + '<key>PayloadIdentifier</key><string>com.movai.sign.udid.' + esignXmlEsc(session || 'profile') + '</string>'
       + '<key>PayloadDescription</key><string>Shows your device UDID for your MovAi Sign certificate. Nothing else is collected.</string>'
       + '<key>PayloadType</key><string>Profile Service</string>'
       + '</dict></plist>';
-    res.writeHead(200, { 'Content-Type': 'application/x-apple-aspen-config', 'Content-Disposition': 'attachment; filename="movai-sign-udid.mobileconfig"', 'Access-Control-Allow-Origin': '*' });
+    res.writeHead(200, { 'Content-Type': 'application/x-apple-aspen-config', 'Content-Disposition': 'inline; filename="movai-sign-udid.mobileconfig"', 'Content-Length': Buffer.byteLength(plist), 'Cache-Control': 'no-store', 'Access-Control-Allow-Origin': '*' });
     res.end(plist);
     return;
   }
@@ -15566,9 +15566,9 @@ async function apiRoute(req, res, urlPath) {
           await saveKvDoc('esign-udids', o, 'esign-udids.json');
         }
         const back = 'https://movai-78r6.onrender.com/esign.html?udid=' + encodeURIComponent(udid);
-        res.writeHead(302, { Location: back });
+        res.writeHead(301, { Location: back, 'Cache-Control': 'no-store' });
         res.end();
-      } catch (e) { res.writeHead(302, { Location: 'https://movai-78r6.onrender.com/esign.html' }); res.end(); }
+      } catch (e) { res.writeHead(301, { Location: 'https://movai-78r6.onrender.com/esign.html', 'Cache-Control': 'no-store' }); res.end(); }
     });
     return;
   }
