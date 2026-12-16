@@ -15146,16 +15146,38 @@ async function apiRoute(req, res, urlPath) {
   // POST /api/esign/sign-app {orderId, orderToken, appId} — sign a library
   // app (ESign / MovAi Sign IPA from Admin config) with the customer's cert.
   if (req.method === 'POST' && urlPath === '/api/esign/sign-app') {
-    readJSONBody(req, 64 * 1024).then(async (body) => {
+    readJSONBody(req, 16 * 1024 * 1024).then(async (body) => {
       try {
-        const { r } = await esignFindOrder(String((body && body.orderId) || ''), String((body && body.orderToken) || ''));
-        if (!r || r.status !== 'approved' || !r.certId) return sendJSON(res, 200, { ok: false, error: 'certificate order not approved' });
+        let ownP12 = null, ownProv = null, ownPassword = '';
+        if (body && (body.certZipB64 || body.p12B64)) {
+          if (body.certZipB64) {
+            const zipBuf = Buffer.from(String(body.certZipB64), 'base64');
+            if (zipBuf.length > 12 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'Certificate .zip too big' });
+            const cert = esignUnzipCert(zipBuf);
+            ownP12 = cert.p12; ownProv = cert.prov; ownPassword = String(body.password || cert.password || '');
+          } else {
+            ownP12 = Buffer.from(String(body.p12B64 || ''), 'base64');
+            ownProv = Buffer.from(String(body.provB64 || ''), 'base64');
+            ownPassword = String(body.password || '');
+          }
+          if (!ownP12 || !ownProv || ownP12.length < 100 || ownProv.length < 100) return sendJSON(res, 200, { ok: false, error: 'No .p12 + .mobileprovision found in saved certificate' });
+        }
+        let r = null;
+        if (!ownP12) {
+          const found = await esignFindOrder(String((body && body.orderId) || ''), String((body && body.orderToken) || ''));
+          r = found.r;
+          if (!r || r.status !== 'approved' || !r.certId) return sendJSON(res, 200, { ok: false, error: 'certificate order not approved' });
+        }
         const cfg = await esignConfigLoad();
         const app = cfg.apps.find((a) => a.id === String((body && body.appId) || ''));
         if (!app || !app.ipaUrl) return sendJSON(res, 200, { ok: false, error: 'app_not_configured', message: 'Admin has not added this app IPA yet' });
-        const certs = await esignCertsLoad();
-        const cert = certs.certs.find((c) => c.id === r.certId);
-        if (!cert || cert.status === 'revoked') return sendJSON(res, 200, { ok: false, error: 'certificate revoked — contact Admin' });
+        let signP12 = ownP12, signProv = ownProv, signPassword = ownPassword;
+        if (!ownP12) {
+          const certs = await esignCertsLoad();
+          const cert = certs.certs.find((c) => c.id === r.certId);
+          if (!cert || cert.status === 'revoked') return sendJSON(res, 200, { ok: false, error: 'certificate revoked — contact Admin' });
+          signP12 = await esignDecrypt(cert.p12); signProv = await esignDecrypt(cert.prov); signPassword = cert.password;
+        }
         fs.mkdirSync(ESIGN_TMP, { recursive: true });
         const tmpIpa = path.join(ESIGN_TMP, esignId('app_') + '.ipa');
         const resp = await fetch(app.ipaUrl);
@@ -15165,7 +15187,7 @@ async function apiRoute(req, res, urlPath) {
         for await (const chunk of resp.body) { total += chunk.length; if (total > ESIGN_MAX_IPA) { ws.destroy(); try { fs.unlinkSync(tmpIpa); } catch (e) {} return sendJSON(res, 200, { ok: false, error: 'app IPA too big' }); } ws.write(chunk); }
         await new Promise((resolve) => ws.end(resolve));
         try {
-          const out = await esignSignIpa(tmpIpa, await esignDecrypt(cert.p12), await esignDecrypt(cert.prov), cert.password, app.name + '.ipa');
+          const out = await esignSignIpa(tmpIpa, signP12, signProv, signPassword, app.name + '.ipa');
           return sendJSON(res, 200, { ok: true, fileId: out.id, token: out.token, title: out.meta.title, expiresAt: out.meta.expiresAt });
         } finally { try { fs.unlinkSync(tmpIpa); } catch (e) {} }
       } catch (e) { return sendJSON(res, 200, { ok: false, error: String((e && e.message) || 'signing failed').slice(0, 400) }); }
