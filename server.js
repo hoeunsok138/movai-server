@@ -14707,9 +14707,10 @@ async function apiRoute(req, res, urlPath) {
         { id: 'cert-365', name: 'Certificate · 1 year', price: 24.99, days: 365 },
       ],
       apps: [
-        { id: 'esign', name: 'ESign', ipaUrl: '', bundleId: '', version: '' },
-        { id: 'movai-sign', name: 'MovAi Sign', ipaUrl: '', bundleId: '', version: '' },
+        { id: 'esign', name: 'ESign', ipaUrl: '', bundleId: '', version: '', category: 'Signing', iconUrl: '' },
+        { id: 'movai-sign', name: 'MovAi Sign', ipaUrl: '', bundleId: '', version: '', category: 'Signing', iconUrl: '' },
       ],
+      categories: ['Signing', 'Music', 'Games', 'Tools', 'Social', 'Photo & Video'], 
       khqrLink: 'https://pay.canadiabank.com.kh/K6EkJR30W0BM3VVK',
     };
   }
@@ -14720,6 +14721,7 @@ async function apiRoute(req, res, urlPath) {
     return {
       packages: Array.isArray(j.packages) && j.packages.length ? j.packages : d.packages,
       apps: Array.isArray(j.apps) ? j.apps : d.apps,
+      categories: Array.isArray(j.categories) && j.categories.length ? j.categories : d.categories,
       khqrLink: typeof j.khqrLink === 'string' && j.khqrLink ? j.khqrLink : d.khqrLink,
     };
   }
@@ -14901,7 +14903,7 @@ async function apiRoute(req, res, urlPath) {
       const certs = await esignCertsLoad();
       const now = Date.now();
       const available = certs.certs.filter((c) => c.status === 'available' && (!c.expiresAt || c.expiresAt > now)).length;
-      return sendJSON(res, 200, { ok: true, packages: cfg.packages, apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, hasIpa: !!a.ipaUrl })), khqrLink: cfg.khqrLink, certsAvailable: available, maxIpaMb: 300 });
+      return sendJSON(res, 200, { ok: true, packages: cfg.packages, apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, hasIpa: !!a.ipaUrl, category: a.category || 'Tools', iconUrl: a.iconUrl || '', version: a.version || '' })), categories: cfg.categories, khqrLink: cfg.khqrLink, certsAvailable: available, maxIpaMb: 300 });
     })().catch(() => sendJSON(res, 200, { ok: false, error: 'config failed' }));
     return;
   }
@@ -15003,7 +15005,7 @@ async function apiRoute(req, res, urlPath) {
       let cert = null;
       if (r.certId) { const doc = await esignCertsLoad(); cert = doc.certs.find((c) => c.id === r.certId) || null; }
       const cfg = await esignConfigLoad();
-      return sendJSON(res, 200, { ok: true, order: esignOrderPublic(r, cert), apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, hasIpa: !!a.ipaUrl })) });
+      return sendJSON(res, 200, { ok: true, order: esignOrderPublic(r, cert), apps: cfg.apps.map((a) => ({ id: a.id, name: a.name, hasIpa: !!a.ipaUrl, category: a.category || 'Tools', iconUrl: a.iconUrl || '', version: a.version || '' })) });
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
     return;
   }
@@ -15182,8 +15184,10 @@ async function apiRoute(req, res, urlPath) {
         ipaUrl: String(x.ipaUrl || '').trim().slice(0, 500),
         bundleId: String(x.bundleId || '').slice(0, 120),
         version: String(x.version || '').slice(0, 40),
+        category: String(x.category || 'Tools').slice(0, 40),
+        iconUrl: String(x.iconUrl || '').trim().slice(0, 500),
       })) : cur.apps;
-      const cfg = { packages: packages.length ? packages : cur.packages, apps, khqrLink: typeof (body && body.khqrLink) === 'string' && body.khqrLink.trim() ? body.khqrLink.trim().slice(0, 500) : cur.khqrLink };
+      const cfg = { packages: packages.length ? packages : cur.packages, apps, categories: Array.isArray(body && body.categories) && body.categories.length ? body.categories.slice(0, 20).map((c) => String(c).slice(0, 40)) : cur.categories, khqrLink: typeof (body && body.khqrLink) === 'string' && body.khqrLink.trim() ? body.khqrLink.trim().slice(0, 500) : cur.khqrLink };
       await saveKvDoc('esign-config', cfg, 'esign-config.json');
       return sendJSON(res, 200, { ok: true, config: cfg });
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
