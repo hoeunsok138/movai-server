@@ -15300,8 +15300,11 @@ async function apiRoute(req, res, urlPath) {
     } catch (e) { return ''; }
     finally { if (fd !== null) { try { fs.closeSync(fd); } catch (e) {} } }
   }
-  let esignSignChain = Promise.resolve();
-  const esignJobs = {};
+  // Jobs/chain must survive across requests: this handler runs per request,
+  // so plain locals made every async sign poll report "job expired".
+  if (!globalThis.__esignJobs) globalThis.__esignJobs = {};
+  if (!globalThis.__esignSignChain) globalThis.__esignSignChain = Promise.resolve();
+  const esignJobs = globalThis.__esignJobs;
   function esignStartJob(worker) {
     const jobId = esignId('job_'), token = esignToken();
     const job = { token, status: 'running', result: null, error: '', at: Date.now() };
@@ -15314,7 +15317,7 @@ async function apiRoute(req, res, urlPath) {
   async function esignSignIpa(ipaPath, p12Buf, provBuf, password, outName, queued) {
     // Serialize signing: one zsign at a time (512MB Render RAM; parallel
     // large-IPAs OOM-kill the process -> Safari "Load failed").
-    if (!queued) { const run = esignSignChain.then(() => esignSignIpa(ipaPath, p12Buf, provBuf, password, outName, true)); esignSignChain = run.catch(() => {}); return run; }
+    if (!queued) { const run = globalThis.__esignSignChain.then(() => esignSignIpa(ipaPath, p12Buf, provBuf, password, outName, true)); globalThis.__esignSignChain = run.catch(() => {}); return run; }
     const t0 = esignNow(); const timings = {};
     const bin = await esignEnsureZsign(); timings.zsignReadyMs = esignNow() - t0;
     fs.mkdirSync(ESIGN_TMP, { recursive: true });
