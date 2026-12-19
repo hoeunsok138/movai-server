@@ -10745,7 +10745,14 @@ async function apiRoute(req, res, urlPath) {
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
     const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle' } : null;
-    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && !u.banned && token && u.tokenHash === mcHash(token)){u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
+    /* Multi-session tokens (Oun 2026-12-20: kept logging out): signing in
+       on Safari / the Home-Screen app / another phone used to REPLACE the
+       single tokenHash and log every other place out. Keep up to 12
+       session token hashes per account; legacy tokenHash still works. */
+    const mcTokenHashes = (u) => { const arr = Array.isArray(u && u.tokenHashes) ? u.tokenHashes.filter((x) => typeof x === 'string' && x) : []; if (u && u.tokenHash && !arr.includes(u.tokenHash)) arr.push(u.tokenHash); return arr; };
+    const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h; };
+    const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
+    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && !u.banned && token && mcTokenHashes(u).includes(mcHash(token))){u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
@@ -10834,7 +10841,7 @@ async function apiRoute(req, res, urlPath) {
         while (Object.values(data.users).some((u) => u.code === code));
         const token = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
-        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
+        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
         Object.assign(data.users[id], { lastIp: mcIp(), loginCount: 1 }, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'register', userId: id, name });
@@ -10859,7 +10866,7 @@ async function apiRoute(req, res, urlPath) {
           mcPwSet(me, password); setNow = true;
         }
         const token = crypto.randomBytes(32).toString('hex');
-        me.tokenHash = mcHash(token); me.lastSeen = Date.now();
+        mcAddToken(me, token); me.lastSeen = Date.now();
         me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'login', userId: me.id, name: me.name });
         await mcSave();
@@ -10868,7 +10875,7 @@ async function apiRoute(req, res, urlPath) {
       if (req.method === 'GET' && urlPath === '/api/movchat/state') {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
-        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!me) { const rawU = data.users[String(q.get('id') || '')]; return sendJSON(res, 200, { ok: false, authInvalid: true, banned: !!(rawU && rawU.banned), error: rawU && rawU.banned ? 'គណនីនេះត្រូវបានប្លុកដោយ Admin' : 'សូម Sign In ម្តងទៀត' }); }
         me.lastSeen = Date.now();
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
@@ -11171,7 +11178,7 @@ async function apiRoute(req, res, urlPath) {
       if (req.method === 'GET' && urlPath === '/api/movchat/premium/status') {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
-        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!me) { const rawU = data.users[String(q.get('id') || '')]; return sendJSON(res, 200, { ok: false, authInvalid: true, banned: !!(rawU && rawU.banned), error: rawU && rawU.banned ? 'គណនីនេះត្រូវបានប្លុកដោយ Admin' : 'សូម Sign In ម្តងទៀត' }); }
         const reqs = await loadPurchaseRequests();
         const pend = reqs.find((x) => x && x.kind === 'movchat-premium' && x.movchatUserId === me.id && x.status === 'pending');
         return sendJSON(res, 200, { ok: true, premium: mcPremium(me), premiumUntil: mcPremium(me) ? Number(me.premiumUntil) : 0, pending: !!pend, price: 2.99, days: 30 });
@@ -11209,7 +11216,7 @@ async function apiRoute(req, res, urlPath) {
       if (req.method === 'GET' && urlPath === '/api/movchat/storage/status') {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
-        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!me) { const rawU = data.users[String(q.get('id') || '')]; return sendJSON(res, 200, { ok: false, authInvalid: true, banned: !!(rawU && rawU.banned), error: rawU && rawU.banned ? 'គណនីនេះត្រូវបានប្លុកដោយ Admin' : 'សូម Sign In ម្តងទៀត' }); }
         const reqs = await loadPurchaseRequests();
         const pend = reqs.find((x) => x && x.kind === 'movchat-storage' && x.movchatUserId === me.id && x.status === 'pending');
         const files = (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === me.id).sort((a,b)=>b.at-a.at);
@@ -11410,7 +11417,7 @@ async function apiRoute(req, res, urlPath) {
         if (!target) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើ MovChat មិនឃើញទេ · MovChat user not found' });
         if (act === 'ban') {
           target.banned = true; target.bannedAt = Date.now(); mcAudit(data, 'ban', target.name + ' (' + target.code + ')');
-          target.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); // log the device out now
+          mcRevokeTokens(target); // log every device out now
           await mcSave();
           return sendJSON(res, 200, { ok: true, action: act, userId: target.id, banned: true });
         }
@@ -11472,7 +11479,7 @@ async function apiRoute(req, res, urlPath) {
         const act = String((body && body.action) || '');
         if (act === 'dismiss') rep2.status = 'dismissed';
         else if (act === 'resolve') rep2.status = 'resolved';
-        else if (act === 'ban') { const t = data.users[rep2.targetId]; if (t) { t.banned = true; t.bannedAt = Date.now(); t.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); } rep2.status = 'resolved'; }
+        else if (act === 'ban') { const t = data.users[rep2.targetId]; if (t) { t.banned = true; t.bannedAt = Date.now(); mcRevokeTokens(t); } rep2.status = 'resolved'; }
         else if (act === 'delete-message') { if (rep2.messageId) data.messages = data.messages.filter((m) => m && m.id !== rep2.messageId); rep2.status = 'resolved'; }
         else return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
         rep2.decidedAt = Date.now();
@@ -11499,7 +11506,7 @@ async function apiRoute(req, res, urlPath) {
         const snap = id ? await loadKvDoc('movchat-backup-' + id, null) : JSON.parse(JSON.stringify(data));
         if (!snap) return sendJSON(res, 200, { ok: false, error: 'រក Backup មិនឃើញទេ' });
         const clean = JSON.parse(JSON.stringify(snap));
-        for (const u of Object.values(clean.users || {})) { delete u.tokenHash; delete u.pwHash; delete u.pwSalt; }
+        for (const u of Object.values(clean.users || {})) { delete u.tokenHash; delete u.tokenHashes; delete u.pwHash; delete u.pwSalt; }
         mcAudit(data, 'backup-download', id || 'current'); mcSave();
         return sendJSON(res, 200, { ok: true, id: id || 'current', exportedAt: Date.now(), data: clean });
       }
