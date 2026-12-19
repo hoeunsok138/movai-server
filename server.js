@@ -10870,6 +10870,18 @@ async function apiRoute(req, res, urlPath) {
         mcSave();
         return sendJSON(res, 200, { ok: true });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/delete-message') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const mid = String((body && body.messageId) || '');
+        const idx = data.messages.findIndex((m) => m && m.id === mid);
+        if (idx < 0) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
+        if (data.messages[idx].from !== me.id) return sendJSON(res, 200, { ok: false, error: 'លុបបានតែសាររបស់ខ្លួនឯងទេ' });
+        data.messages.splice(idx, 1);
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/story') {
         const body = await readJSONBody(req, 40 * 1024 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
