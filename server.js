@@ -10749,8 +10749,15 @@ async function apiRoute(req, res, urlPath) {
       if (!Array.isArray(data.audit)) data.audit = [];
       if (!Array.isArray(data.logins)) data.logins = [];
       if (!Array.isArray(data.backups)) data.backups = [];
+      if (!Array.isArray(data.ringtones)) data.ringtones = [];
+      if (typeof st.ringtoneDefaultIn !== 'string') st.ringtoneDefaultIn = 'builtin:movchat';
+      if (typeof st.ringtoneDefaultOut !== 'string') st.ringtoneDefaultOut = 'builtin:classic';
       return st;
     };
+    const MC_BUILTIN_RINGS = ['builtin:movchat', 'builtin:classic', 'builtin:soft', 'builtin:party', 'builtin:bell', 'builtin:sunrise', 'builtin:ocean', 'builtin:galaxy', 'builtin:love', 'builtin:drum', 'builtin:silent'];
+    const mcRingPub = (r) => r ? { id: r.id, name: r.name || 'Ringtone', url: r.url || '', size: Number(r.size) || 0, enabled: r.enabled !== false, mine: !!r.ownerId, createdAt: r.createdAt || 0 } : null;
+    const mcRingsFor = (data, uid) => { mcSettings(data); return data.ringtones.filter((r) => r && r.enabled !== false && (!r.ownerId || r.ownerId === uid)).map(mcRingPub); };
+    const mcRingOk = (data, uid, v) => { v = String(v || ''); if (!v || MC_BUILTIN_RINGS.includes(v)) return true; mcSettings(data); return data.ringtones.some((r) => r && r.id === v && r.enabled !== false && (!r.ownerId || r.ownerId === uid)); };
     const mcIp = () => getClientIp(req);
     const mcDevice = () => ({ device: deviceFromUA(req.headers && req.headers['user-agent']), model: modelFromUA(req.headers && req.headers['user-agent']) || '', ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 180) });
     const mcAudit = (data, action, detail) => { mcSettings(data); data.audit.push({ id: 'au_' + crypto.randomBytes(6).toString('hex'), at: Date.now(), action: String(action || '').slice(0, 60), detail: String(detail || '').slice(0, 300), ip: mcIp() }); if (data.audit.length > 500) data.audit = data.audit.slice(-500); };
@@ -10859,7 +10866,9 @@ async function apiRoute(req, res, urlPath) {
         }).filter((s) => s.user);
         mcSave();
         return sendJSON(res, 200, {
-          ok: true, now: Date.now(), me: mcPub(me),
+          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }),
+          ringtones: mcRingsFor(data, me.id),
+          ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut },
           users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
           friends: mcFriends(data, me.id).map((u) => u.id),
           requestsIn: (me.requestsIn || []).map((rid) => mcPub(data.users[rid])).filter(Boolean),
@@ -10886,11 +10895,16 @@ async function apiRoute(req, res, urlPath) {
         const name = mcClean(body.name, 40); if (name) me.name = name;
         if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
         const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
-        me.bio = mcClean(body.bio, 160);
+        if (body.bio !== undefined) me.bio = mcClean(body.bio, 160);
         if (body.premiumTheme !== undefined) {
           const pt = ['default', 'gold', 'cyan', 'rose'].includes(body.premiumTheme) ? body.premiumTheme : 'default';
           if (pt !== 'default' && !mcPremium(me)) return sendJSON(res, 200, { ok: false, error: 'Theme នេះសម្រាប់ Premium ♛ · Premium theme only', needPremium: true });
           me.premiumTheme = pt;
+        }
+        if (body.ringtoneIn !== undefined || body.ringtoneOut !== undefined) {
+          const rin = String(body.ringtoneIn || ''), rout = String(body.ringtoneOut || '');
+          if (!mcRingOk(data, me.id, rin) || !mcRingOk(data, me.id, rout)) return sendJSON(res, 200, { ok: false, error: 'Ringtone នេះមិនមានទេ សូមជ្រើសផ្សេង' });
+          me.ringtoneIn = rin; me.ringtoneOut = rout;
         }
         const avB64 = String(body.avatarData || '').replace(/\s/g, '');
         if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
@@ -10905,7 +10919,32 @@ async function apiRoute(req, res, urlPath) {
           mcPwSet(me, newPassword);
         }
         me.lastSeen = Date.now(); await mcSave();
-        return sendJSON(res, 200, { ok: true, me: mcPub(me) });
+        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
+      }
+      // User's own ringtone upload (owner order 2026-12-19): audio file
+      // -> Cloudinary, private to this account, can set as in/out now.
+      if (req.method === 'POST' && urlPath === '/api/movchat/ringtone/upload') {
+        const body = await readJSONBody(req, 24 * 1024 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const name = mcClean(body && body.name, 80) || 'Ringtone របស់ខ្ញុំ';
+        const b64 = String((body && body.data) || '').replace(/\s/g, '');
+        const size = Math.floor(Number(body && body.size) || 0);
+        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > 15 * 1024 * 1024 * 4 / 3) return sendJSON(res, 200, { ok: false, error: 'ឯកសារសំឡេងធំពេក (អតិបរមា 15 MB)' });
+        const mime = mcClean(body && body.mime, 60) || 'audio/mpeg';
+        if (!/^audio\//.test(mime)) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើសឯកសារសំឡេង (MP3/M4A/WAV)' });
+        mcSettings(data);
+        if (data.ringtones.filter((r) => r && r.ownerId === me.id).length >= 20) return sendJSON(res, 200, { ok: false, error: 'Ringtone ផ្ទាល់ខ្លួនអតិបរមា 20' });
+        const pub = 'movchat/ringtone/' + me.id + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+        const stored = await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
+        if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុក Ringtone មិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
+        const ring = { id: 'rt_' + crypto.randomBytes(6).toString('hex'), name, url: stored.url, size, mime, ownerId: me.id, enabled: true, createdAt: Date.now() };
+        data.ringtones.push(ring);
+        const useFor = String((body && body.useFor) || '');
+        if (useFor === 'in' || useFor === 'both') me.ringtoneIn = ring.id;
+        if (useFor === 'out' || useFor === 'both') me.ringtoneOut = ring.id;
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, ringtone: mcRingPub(ring), ringtones: mcRingsFor(data, me.id), me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/friend') {
         const body = await readJSONBody(req, 64 * 1024);
@@ -11299,10 +11338,11 @@ async function apiRoute(req, res, urlPath) {
           totalMessages: data.messages.length,
           storiesActive: data.stories.filter((x) => x && now - x.at < 24 * 3600 * 1000).length,
           totalFiles: files.length,
+          ringtones: (data.ringtones || []).length,
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders, shield: mcShield(data), settings: mcSt });
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders, shield: mcShield(data), settings: mcSt, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await adminKeyOk(req);
@@ -11405,6 +11445,72 @@ async function apiRoute(req, res, urlPath) {
         for (const u of Object.values(clean.users || {})) { delete u.tokenHash; delete u.pwHash; delete u.pwSalt; }
         mcAudit(data, 'backup-download', id || 'current'); mcSave();
         return sendJSON(res, 200, { ok: true, id: id || 'current', exportedAt: Date.now(), data: clean });
+      }
+
+      // ---- Ringtones admin (owner order 2026-12-19): Admin adds music
+      // (upload audio or paste URL), enable/disable/delete, set the
+      // default incoming/outgoing ringtone for everyone. Users then
+      // pick their own in Profile -> Settings.
+      if (req.method === 'GET' && urlPath === '/api/movchat/admin/ringtones') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        return sendJSON(res, 200, { ok: true, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/ringtones') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 24 * 1024 * 1024);
+        const name = mcClean(body && body.name, 80);
+        if (!name) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ Ringtone' });
+        let url = mcClean(body && body.url, 500), size = 0;
+        const b64 = String((body && body.data) || '').replace(/\s/g, '');
+        if (b64) {
+          if (!/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > 15 * 1024 * 1024 * 4 / 3) return sendJSON(res, 200, { ok: false, error: 'ឯកសារសំឡេងធំពេក (អតិបរមា 15 MB)' });
+          const mime = mcClean(body && body.mime, 60) || 'audio/mpeg';
+          if (!/^audio\//.test(mime)) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើសឯកសារសំឡេង (MP3/M4A/WAV)' });
+          size = Math.floor(Number(body && body.size) || 0);
+          const pub = 'movchat/ringtone/admin/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+          const stored = await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុក Ringtone មិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
+          url = stored.url;
+        }
+        if (!/^https:\/\//i.test(url)) return sendJSON(res, 200, { ok: false, error: 'សូម Upload ឯកសារសំឡេង ឬដាក់ Link https://…' });
+        mcSettings(data);
+        const ring = { id: 'rt_' + crypto.randomBytes(6).toString('hex'), name, url, size, ownerId: '', enabled: true, createdAt: Date.now() };
+        data.ringtones.push(ring);
+        const useFor = String((body && body.useFor) || '');
+        if (useFor === 'in' || useFor === 'both') mcSt.ringtoneDefaultIn = ring.id;
+        if (useFor === 'out' || useFor === 'both') mcSt.ringtoneDefaultOut = ring.id;
+        mcAudit(data, 'ringtone-add', name);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, ringtone: mcRingPub(ring), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/ringtone-action') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        const act = String((body && body.action) || '');
+        const id = String((body && body.id) || '');
+        mcSettings(data);
+        if (act === 'default-in' || act === 'default-out') {
+          if (!mcRingOk(data, '', id) || !id) return sendJSON(res, 200, { ok: false, error: 'Ringtone នេះមិនមានទេ' });
+          if (act === 'default-in') mcSt.ringtoneDefaultIn = id; else mcSt.ringtoneDefaultOut = id;
+          mcAudit(data, 'ringtone-' + act, id);
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+        }
+        const ring = data.ringtones.find((r) => r && r.id === id);
+        if (!ring) return sendJSON(res, 200, { ok: false, error: 'រក Ringtone មិនឃើញទេ' });
+        if (act === 'toggle') ring.enabled = ring.enabled === false ? true : false;
+        else if (act === 'delete') {
+          data.ringtones = data.ringtones.filter((r) => r && r.id !== id);
+          if (mcSt.ringtoneDefaultIn === id) mcSt.ringtoneDefaultIn = 'builtin:movchat';
+          if (mcSt.ringtoneDefaultOut === id) mcSt.ringtoneDefaultOut = 'builtin:classic';
+          Object.values(data.users).forEach((u) => { if (u.ringtoneIn === id) u.ringtoneIn = ''; if (u.ringtoneOut === id) u.ringtoneOut = ''; });
+        } else return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+        mcAudit(data, 'ringtone-' + act, ring.name || id);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, ringtone: mcRingPub(ring), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
 
       // ---- Storage Accounts manager (owner order 2026-12-19): many
