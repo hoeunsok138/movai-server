@@ -7951,12 +7951,14 @@ async function apiRoute(req, res, urlPath) {
           };
           const _wtStyle = _wtStyles[body.thumbStyle] ? body.thumbStyle : 'cinematic';
           const _wtTopic = (typeof body.topic === 'string' && body.topic.trim()) ? body.topic.trim().slice(0, 300) : prompt.slice(0, 500);
+          const _wtText = (typeof body.thumbnailText === 'string') ? body.thumbnailText.trim().slice(0, 120) : '';
           const _wtW = Math.max(64, Math.min(2048, Number(body.width) || 1920));
           const _wtH = Math.max(64, Math.min(2048, Number(body.height) || 1080));
           const _wtComp = _wtH > _wtW
             ? 'vertical composition, main subject in the upper two-thirds, calm darker negative space in the lower third reserved for title text'
             : 'wide 16:9 composition, rule of thirds, one strong focal subject on the right third, calm darker negative space on the lower-left reserved for title text';
-          prompt = ('Award-winning professional YouTube thumbnail photograph about: ' + _wtTopic + '. '
+          prompt = ('Award-winning professional YouTube thumbnail photograph. EXACT SUBJECT — follow this literally, do not substitute, invent or add a different subject: ' + _wtTopic + '. '
+            + (_wtText ? 'The thumbnail title text is "' + _wtText + '" — the scene must visually match the meaning of this exact text and topic; if it names a place, event, person or object, show exactly that, with no unrelated landmarks, people or objects. ' : '')
             + _wtStyles[_wtStyle] + '. ' + _wtComp + '. '
             + 'Ultra detailed textures, photorealistic, sharp focus on the subject, deep depth, dramatic sky, '
             + 'no text, no words, no letters, no numbers, no logo, no watermark, no signature, '
