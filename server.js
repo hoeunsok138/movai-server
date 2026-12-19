@@ -11846,6 +11846,22 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, seq: mcLive.seq });
       }
 
+      const mcMusicLibSave = async (me, track) => { /* Oun: Add once = saved permanently to account */
+        if (!Array.isArray(me.liveMusicLib)) me.liveMusicLib = [];
+        if (!me.liveMusicLib.some((x) => x && x.url === track.url)) {
+          me.liveMusicLib.push({ id: track.id, title: track.title, url: track.url, dur: track.dur || 0, by: track.by || me.name, original: !!track.original, mime: track.mime || '', size: track.size || 0, at: Date.now() });
+          if (me.liveMusicLib.length > 200) me.liveMusicLib = me.liveMusicLib.slice(-200);
+        }
+        await mcSave();
+      };
+      if (req.method === 'POST' && urlPath === '/api/movchat/live/music-lib') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!Array.isArray(me.liveMusicLib)) me.liveMusicLib = [];
+        if (body.action === 'delete') { me.liveMusicLib = me.liveMusicLib.filter((x) => x && x.id !== String(body.trackId || '') && x.url !== String(body.url || '')); await mcSave(); }
+        return sendJSON(res, 200, { ok: true, musicLib: me.liveMusicLib });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/live/music-upload') {
         const body = await readJSONBody(req, 40 * 1024 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
@@ -11872,7 +11888,7 @@ async function apiRoute(req, res, urlPath) {
         if (!stored || !stored.url) stored = await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub.replace(/\.[a-z0-9]+$/i, ''));
         if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុកបទមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
         const track = { id: 't' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), title, url: stored.url, dur: Math.min(7200, Math.max(0, Number(body.dur) || 0)), by: me.name, original: true, mime, size: Math.floor(b64.length * 3 / 4) };
-        r.music.queue.push(track);
+        r.music.queue.push(track); await mcMusicLibSave(me, track);
         const sysChat2 = (text) => { r.chat.push({ id: 'c' + Date.now().toString(36), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
         if (r.music.index < 0) { r.music.index = r.music.queue.length - 1; r.music.pos = 0; r.music.playing = true; r.music.updatedAt = Date.now(); r.music.playId = (r.music.playId || 0) + 1; sysChat2('🎵 ' + me.name + ' ចាក់បទ៖ ' + title); }
         else sysChat2('🎵 ' + me.name + ' Add បទចូល Playlist៖ ' + title + ' (' + r.music.queue.length + ' បទ)');
@@ -11887,7 +11903,7 @@ async function apiRoute(req, res, urlPath) {
         const sysChat = (r, text) => { r.chat.push({ id: 'c' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
         if (act === 'create') {
           const old = mcLiveRoomOf(me.id); if (old) { delete old.members[me.id]; old.seats = old.seats.map((s) => s === me.id ? null : s); if (old.hostId === me.id) delete mcLive.rooms[old.id]; }
-          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), hostId: me.id, title: mcClean(body.title, 80) || ('Live របស់ ' + me.name), mode: body.mode === 'audio' ? 'audio' : 'video', startedAt: Date.now(), hostSeen: Date.now(), seats: [me.id].concat(Array(11).fill(null)), requests: [], members: {}, chat: [], giftsTotal: 0, hearts: 0, botHearts: 0, botsOn: body.botsOn !== false, botTarget: [5, 10, 15, 20].includes(Number(body.botTarget)) ? Number(body.botTarget) : 10, botNextJoin: Date.now() + 800, pk: null, music: { queue: [], index: -1, playing: false, pos: 0, updatedAt: Date.now(), repeat: 'all', playId: 0 } };
+          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), hostId: me.id, title: mcClean(body.title, 80) || ('Live របស់ ' + me.name), mode: body.mode === 'audio' ? 'audio' : 'video', startedAt: Date.now(), hostSeen: Date.now(), seats: [me.id].concat(Array(11).fill(null)), requests: [], members: {}, chat: [], giftsTotal: 0, hearts: 0, botHearts: 0, botsOn: body.botsOn !== false, botTarget: [5, 10, 15, 20].includes(Number(body.botTarget)) ? Number(body.botTarget) : 10, botNextJoin: Date.now() + 800, pk: null, music: { queue: (Array.isArray(me.liveMusicLib) ? me.liveMusicLib.slice(-50).map((x) => ({ id: x.id, title: x.title, url: x.url, dur: x.dur || 0, by: x.by || me.name, original: !!x.original, mime: x.mime || '', size: x.size || 0, saved: true })) : []), index: (Array.isArray(me.liveMusicLib) && me.liveMusicLib.length ? 0 : -1), playing: false, pos: 0, updatedAt: Date.now(), repeat: 'all', playId: 0 } };
           r.members[me.id] = { lastSeen: Date.now(), mic: true, cam: r.mode === 'video' };
           mcLive.rooms[r.id] = r; sysChat(r, '🔴 ' + me.name + ' ចាប់ផ្តើម Live ហើយ!');
           return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me), gifts: MC_GIFTS });
@@ -12015,7 +12031,7 @@ async function apiRoute(req, res, urlPath) {
             if (!/^https:\/\//i.test(url)) return sendJSON(res, 200, { ok: false, error: 'Link បទចម្រៀងមិនត្រឹមត្រូវទេ (ត្រូវ https://...mp3)' });
             if (mu.queue.length >= 50) return sendJSON(res, 200, { ok: false, error: 'Playlist ពេញហើយ (50 បទ)' });
             const track = { id: 't' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), title: mcClean(body.title, 120) || 'បទចម្រៀង', url, dur: Math.min(7200, Math.max(0, Number(body.dur) || 0)), by: me.name };
-            mu.queue.push(track);
+            mu.queue.push(track); await mcMusicLibSave(me, track);
             if (mu.index < 0) { startAt(mu.queue.length - 1, 0); sysChat(r, '🎵 ' + me.name + ' ចាក់បទ៖ ' + track.title); }
             else sysChat(r, '🎵 ' + me.name + ' Add បទចូល Playlist៖ ' + track.title + ' (' + mu.queue.length + ' បទ)');
             return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
@@ -12043,7 +12059,9 @@ async function apiRoute(req, res, urlPath) {
           else if (op === 'remove') {
             const ix = Number(body.index);
             if (!(ix >= 0 && ix < mu.queue.length)) return sendJSON(res, 200, { ok: false, error: 'បទមិនត្រឹមត្រូវទេ' });
-            mu.queue.splice(ix, 1);
+            const gone = mu.queue.splice(ix, 1)[0];
+            [me, data.users[r.hostId]].forEach((u) => { if (u && Array.isArray(u.liveMusicLib)) u.liveMusicLib = u.liveMusicLib.filter((x) => x && x.url !== gone.url); });
+            await mcSave();
             if (!mu.queue.length) { mu.index = -1; mu.playing = false; mu.pos = 0; mu.updatedAt = Date.now(); mu.playId = (mu.playId || 0) + 1; }
             else if (ix === mu.index) startAt(Math.min(ix, mu.queue.length - 1), 0);
             else if (ix < mu.index) mu.index -= 1;
