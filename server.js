@@ -12030,6 +12030,8 @@ async function apiRoute(req, res, urlPath) {
             const url = mcClean(body.url, 600);
             if (!/^https:\/\//i.test(url)) return sendJSON(res, 200, { ok: false, error: 'Link បទចម្រៀងមិនត្រឹមត្រូវទេ (ត្រូវ https://...mp3)' });
             if (mu.queue.length >= 50) return sendJSON(res, 200, { ok: false, error: 'Playlist ពេញហើយ (50 បទ)' });
+            const existIx = mu.queue.findIndex((x) => x.url === url);
+            if (existIx >= 0) { startAt(existIx, 0); sysChat(r, '🎵 ចាក់បទ៖ ' + mu.queue[existIx].title); return sendJSON(res, 200, { ok: true, room: mcLivePub(r) }); }
             const track = { id: 't' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), title: mcClean(body.title, 120) || 'បទចម្រៀង', url, dur: Math.min(7200, Math.max(0, Number(body.dur) || 0)), by: me.name };
             mu.queue.push(track); await mcMusicLibSave(me, track);
             if (mu.index < 0) { startAt(mu.queue.length - 1, 0); sysChat(r, '🎵 ' + me.name + ' ចាក់បទ៖ ' + track.title); }
