@@ -10732,9 +10732,61 @@ async function apiRoute(req, res, urlPath) {
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
     const mcClean = (s, n) => String(s || '').trim().slice(0, n);
     const mcFriends = (data, id) => Object.values(data.users).filter((u) => u.id !== id && Array.isArray(u.friends) && u.friends.includes(id) && Array.isArray(data.users[id].friends) && data.users[id].friends.includes(u.id));
+    // ---- Protection system (owner order 2026-12-19): shield settings,
+    // spam/abuse reports, login/device/IP log, rate limits, backups,
+    // audit log, maintenance mode. All stored in the movchat doc.
+    const mcSettings = (data) => {
+      if (!data.settings || typeof data.settings !== 'object') data.settings = {};
+      const st = data.settings;
+      if (typeof st.maintenance !== 'boolean') st.maintenance = false;
+      if (typeof st.maintenanceMsg !== 'string') st.maintenanceMsg = 'MovChat កំពុងថែទាំមួយភ្លែត សូមរង់ចាំបន្តិច · Maintenance, back soon';
+      if (typeof st.blockLinks !== 'boolean') st.blockLinks = false;
+      if (!Array.isArray(st.spamWords)) st.spamWords = [];
+      if (!st.rate || typeof st.rate !== 'object') st.rate = {};
+      const dflt = { msgPerMin: 30, loginPerHour: 20, registerPerHour: 10, reportPerDay: 10 };
+      for (const k of Object.keys(dflt)) if (!(Number(st.rate[k]) > 0)) st.rate[k] = dflt[k];
+      if (!Array.isArray(data.reports)) data.reports = [];
+      if (!Array.isArray(data.audit)) data.audit = [];
+      if (!Array.isArray(data.logins)) data.logins = [];
+      if (!Array.isArray(data.backups)) data.backups = [];
+      return st;
+    };
+    const mcIp = () => getClientIp(req);
+    const mcDevice = () => ({ device: deviceFromUA(req.headers && req.headers['user-agent']), model: modelFromUA(req.headers && req.headers['user-agent']) || '', ua: String((req.headers && req.headers['user-agent']) || '').slice(0, 180) });
+    const mcAudit = (data, action, detail) => { mcSettings(data); data.audit.push({ id: 'au_' + crypto.randomBytes(6).toString('hex'), at: Date.now(), action: String(action || '').slice(0, 60), detail: String(detail || '').slice(0, 300), ip: mcIp() }); if (data.audit.length > 500) data.audit = data.audit.slice(-500); };
+    const mcLoginLog = (data, entry) => { mcSettings(data); data.logins.push(Object.assign({ id: 'lg_' + crypto.randomBytes(6).toString('hex'), at: Date.now(), ip: mcIp() }, mcDevice(), entry || {})); if (data.logins.length > 500) data.logins = data.logins.slice(-500); };
+    const mcRateMap = globalThis.__movchatRate || (globalThis.__movchatRate = new Map());
+    const mcRate = (key, limit, windowMs) => {
+      const now = Date.now(); const k = String(key);
+      let arr = (mcRateMap.get(k) || []).filter((t) => now - t < windowMs);
+      if (arr.length >= limit) { mcRateMap.set(k, arr); return false; }
+      arr.push(now); mcRateMap.set(k, arr);
+      if (mcRateMap.size > 5000) mcRateMap.clear();
+      return true;
+    };
+    const mcShield = (data) => {
+      const st = mcSettings(data); const now = Date.now();
+      const pendingReports = data.reports.filter((r) => r && r.status === 'pending').length;
+      const failed24 = data.logins.filter((l) => l && !l.ok && now - l.at < 86400000).length;
+      const lastBackupAt = data.backups.length ? Math.max.apply(null, data.backups.map((b) => Number(b.at) || 0)) : 0;
+      let score = 100;
+      if (st.maintenance) score -= 5;
+      score -= Math.min(30, pendingReports * 6);
+      score -= Math.min(25, failed24 * 2);
+      if (!lastBackupAt || now - lastBackupAt > 7 * 86400000) score -= 15;
+      if (!st.spamWords.length && !st.blockLinks) score -= 5;
+      score = Math.max(0, Math.min(100, score));
+      return { score, level: score >= 85 ? 'green' : score >= 60 ? 'yellow' : 'red', pendingReports, failedLogins24h: failed24, lastBackupAt, maintenance: st.maintenance };
+    };
     try {
       const data = await mcLoad();
+      const mcSt = mcSettings(data);
+      if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
+          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login'].includes(urlPath)) {
+        return sendJSON(res, 200, { ok: false, maintenance: true, error: '🛠️ ' + mcSt.maintenanceMsg });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/register') {
+        if (!mcRate('register:' + mcIp(), mcSt.rate.registerPerHour, 3600000)) return sendJSON(res, 200, { ok: false, error: 'បង្កើតគណនីច្រើនពេកពី IP នេះ សូមរង់ចាំបន្តិច · Too many signups, try later', rateLimited: true });
         const body = await readJSONBody(req, 12 * 1024 * 1024);
         const name = mcClean(body && body.name, 40);
         const gender = ['male', 'female', 'other'].includes(body && body.gender) ? body.gender : '';
@@ -10758,27 +10810,32 @@ async function apiRoute(req, res, urlPath) {
         const now = Date.now();
         data.users[id] = { id, code, name, gender, age, avatar, bio: '', tokenHash: mcHash(token), friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
+        Object.assign(data.users[id], { lastIp: mcIp(), loginCount: 1 }, mcDevice());
+        mcLoginLog(data, { ok: true, kind: 'register', userId: id, name });
         await mcSave();
         return sendJSON(res, 200, { ok: true, id, token, me: mcPub(data.users[id]) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/login') {
+        if (!mcRate('login:' + mcIp(), mcSt.rate.loginPerHour, 3600000)) { mcLoginLog(data, { ok: false, kind: 'login', name: '', reason: 'rate-limit' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'ព្យាយាមចូលច្រើនពេក សូមរង់ចាំបន្តិច · Too many login attempts', rateLimited: true }); }
         const body = await readJSONBody(req, 64 * 1024);
         const name = mcClean(body && body.name, 40);
         const password = String((body && body.password) || '');
         if (!name || password.length < 4) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ និង Password ឲ្យត្រឹមត្រូវ' });
         const cands = Object.values(data.users).filter((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase());
-        if (!cands.length) return sendJSON(res, 200, { ok: false, error: 'រកឈ្មោះនេះមិនឃើញទេ សូមចុច Sign Up' });
+        if (!cands.length) { mcLoginLog(data, { ok: false, kind: 'login', name, reason: 'not-found' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'រកឈ្មោះនេះមិនឃើញទេ សូមចុច Sign Up' }); }
         if (cands.every((u) => u.banned)) return sendJSON(res, 200, { ok: false, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin · This account is banned by Admin', banned: true });
         let me = cands.find((u) => !u.banned && mcPwOk(u, password));
         let setNow = false;
         if (!me) {
           // Existing account from before passwords: first Sign in sets it.
           me = cands.find((u) => !u.banned && !u.pwHash);
-          if (!me) return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' });
+          if (!me) { mcLoginLog(data, { ok: false, kind: 'login', name, userId: (cands[0] || {}).id || '', reason: 'wrong-password' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' }); }
           mcPwSet(me, password); setNow = true;
         }
         const token = crypto.randomBytes(32).toString('hex');
         me.tokenHash = mcHash(token); me.lastSeen = Date.now();
+        me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
+        mcLoginLog(data, { ok: true, kind: 'login', userId: me.id, name: me.name });
         await mcSave();
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), passwordSetNow: setNow });
       }
@@ -10801,6 +10858,7 @@ async function apiRoute(req, res, urlPath) {
           messages: msgs, stories,
           myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length,
           storyLimit: mcPremium(me) ? null : 5,
+          maintenance: { on: mcSt.maintenance, msg: mcSt.maintenanceMsg },
           premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 },
           storage: mcStorageInfo(data, me)
         });
@@ -10887,11 +10945,23 @@ async function apiRoute(req, res, urlPath) {
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
         const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
         if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'ត្រូវ Add Friend សិន ទើបឆាតបាន' });
+        if (!mcRate('msg:' + me.id, mcSt.rate.msgPerMin, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
         const kind = ['text', 'voice', 'image', 'video', 'sticker'].includes(body.kind) ? body.kind : 'text';
         const text = mcClean(body.text, 4000);
         let url = '';
         if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
         if (kind === 'sticker' && !text) return sendJSON(res, 200, { ok: false, error: 'Sticker មិនត្រឹមត្រូវទេ' });
+        if (kind === 'text' && text) {
+          const low = text.toLowerCase();
+          const hitWord = mcSt.spamWords.find((w) => w && low.includes(String(w).toLowerCase()));
+          const hitLink = mcSt.blockLinks && /(https?:\/\/|www\.|t\.me\/|bit\.ly)/i.test(text);
+          if (hitWord || hitLink) {
+            data.reports.push({ id: 'rp_' + crypto.randomBytes(6).toString('hex'), at: Date.now(), reporterId: 'shield', reporterName: '🛡️ Shield', targetId: me.id, targetName: me.name, targetCode: me.code, reason: hitLink ? 'auto: link blocked' : 'auto: spam word', detail: text.slice(0, 200), status: 'pending', auto: true });
+            mcAudit(data, 'shield-block', me.name + ' (' + me.code + ') ' + (hitLink ? 'link' : 'spam word'));
+            await mcSave();
+            return sendJSON(res, 200, { ok: false, error: '🛡️ សារនេះត្រូវបាន Shield រារាំង · Blocked by protection shield', shield: true });
+          }
+        }
         if (['voice', 'image', 'video'].includes(kind)) {
           const b64 = String(body.data || '').replace(/\s/g, '');
           const prem = mcPremium(me);
@@ -10958,6 +11028,19 @@ async function apiRoute(req, res, urlPath) {
       }
 
       // MovChat Premium $2.99/30 days: KHQR receipt -> purchase-request
+      if (req.method === 'POST' && urlPath === '/api/movchat/report') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        const target = data.users[String((body && body.to) || '')];
+        if (!me || !target || target.id === me.id) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
+        if (!mcRate('report:' + me.id, mcSt.rate.reportPerDay, 86400000)) return sendJSON(res, 200, { ok: false, error: 'Report ច្រើនពេកថ្ងៃនេះ · Too many reports today', rateLimited: true });
+        if (data.reports.some((r) => r && r.status === 'pending' && r.reporterId === me.id && r.targetId === target.id)) return sendJSON(res, 200, { ok: true, already: true });
+        const reason = mcClean(body.reason, 200) || 'spam/abuse';
+        data.reports.push({ id: 'rp_' + crypto.randomBytes(6).toString('hex'), at: Date.now(), reporterId: me.id, reporterName: me.name, targetId: target.id, targetName: target.name, targetCode: target.code, reason, detail: mcClean(body.detail, 300), messageId: mcClean(body.messageId, 80), status: 'pending', auto: false });
+        mcAudit(data, 'report', me.name + ' reported ' + target.name + ' (' + target.code + '): ' + reason);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true });
+      }
       // kind 'movchat-premium' -> Admin approves -> premiumUntil on the
       // MovChat user (story unlimited, bigger files, themes/badge,
       // priority listing). No Song Credits touched.
@@ -11152,6 +11235,8 @@ async function apiRoute(req, res, urlPath) {
             storageUntil: mcStorageActive(u) ? Number(u.storageUntil) : 0,
             storageUsedBytes: used, storageQuotaBytes: quota,
             files: files.filter((f) => f && f.userId === u.id).length,
+            lastIp: u.lastIp || '', device: u.device || '', model: u.model || '', loginCount: Number(u.loginCount) || 0,
+            reportsAgainst: data.reports.filter((r) => r && r.targetId === u.id && r.status === 'pending').length,
           };
         }).sort((x, y) => (y.lastSeen || 0) - (x.lastSeen || 0));
         const reqs = await loadPurchaseRequests();
@@ -11183,7 +11268,7 @@ async function apiRoute(req, res, urlPath) {
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders });
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders, shield: mcShield(data), settings: mcSt });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await adminKeyOk(req);
@@ -11193,18 +11278,18 @@ async function apiRoute(req, res, urlPath) {
         const act = String((body && body.action) || '');
         if (!target) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើ MovChat មិនឃើញទេ · MovChat user not found' });
         if (act === 'ban') {
-          target.banned = true; target.bannedAt = Date.now();
+          target.banned = true; target.bannedAt = Date.now(); mcAudit(data, 'ban', target.name + ' (' + target.code + ')');
           target.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); // log the device out now
           await mcSave();
           return sendJSON(res, 200, { ok: true, action: act, userId: target.id, banned: true });
         }
         if (act === 'unban') {
-          target.banned = false; target.bannedAt = 0;
+          target.banned = false; target.bannedAt = 0; mcAudit(data, 'unban', target.name + ' (' + target.code + ')');
           await mcSave();
           return sendJSON(res, 200, { ok: true, action: act, userId: target.id, banned: false });
         }
         if (act === 'delete') {
-          const tid = target.id;
+          const tid = target.id; mcAudit(data, 'delete-user', target.name + ' (' + target.code + ')');
           delete data.users[tid];
           data.messages = data.messages.filter((m) => m && m.from !== tid && m.to !== tid);
           data.stories = data.stories.filter((x) => x && x.userId !== tid);
@@ -11220,6 +11305,73 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ · Unknown action' });
       }
 
+
+      // ---- Protection / Security admin (owner order 2026-12-19) ----
+      if (req.method === 'GET' && urlPath === '/api/movchat/admin/security') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const ipMap = {};
+        for (const l of data.logins) { if (!l || !l.ip) continue; const r = ipMap[l.ip] || (ipMap[l.ip] = { ip: l.ip, total: 0, failed: 0, lastAt: 0, device: '', model: '', names: [] }); r.total++; if (!l.ok) r.failed++; if (l.at > r.lastAt) { r.lastAt = l.at; r.device = l.device || ''; r.model = l.model || ''; } if (l.name && !r.names.includes(l.name)) r.names.push(l.name); }
+        return sendJSON(res, 200, { ok: true, shield: mcShield(data), settings: mcSt,
+          reports: data.reports.slice(-200).reverse(),
+          logins: data.logins.slice(-200).reverse(),
+          audit: data.audit.slice(-200).reverse(),
+          backups: data.backups.slice(-50).reverse(),
+          ips: Object.values(ipMap).sort((x, y) => y.lastAt - x.lastAt).slice(0, 100) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/settings') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        if (typeof body.maintenance === 'boolean') mcSt.maintenance = body.maintenance;
+        if (typeof body.maintenanceMsg === 'string') mcSt.maintenanceMsg = mcClean(body.maintenanceMsg, 200) || mcSt.maintenanceMsg;
+        if (typeof body.blockLinks === 'boolean') mcSt.blockLinks = body.blockLinks;
+        if (Array.isArray(body.spamWords)) mcSt.spamWords = body.spamWords.map((w) => mcClean(w, 40)).filter(Boolean).slice(0, 100);
+        if (body.rate && typeof body.rate === 'object') for (const k of ['msgPerMin', 'loginPerHour', 'registerPerHour', 'reportPerDay']) { const v = Math.floor(Number(body.rate[k])); if (v >= 1 && v <= 10000) mcSt.rate[k] = v; }
+        mcAudit(data, 'settings', 'maintenance=' + mcSt.maintenance + ' blockLinks=' + mcSt.blockLinks + ' spamWords=' + mcSt.spamWords.length + ' rate=' + JSON.stringify(mcSt.rate));
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, settings: mcSt, shield: mcShield(data) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/report-action') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        const rep2 = data.reports.find((r) => r && r.id === String((body && body.reportId) || ''));
+        if (!rep2) return sendJSON(res, 200, { ok: false, error: 'រក Report មិនឃើញទេ' });
+        const act = String((body && body.action) || '');
+        if (act === 'dismiss') rep2.status = 'dismissed';
+        else if (act === 'resolve') rep2.status = 'resolved';
+        else if (act === 'ban') { const t = data.users[rep2.targetId]; if (t) { t.banned = true; t.bannedAt = Date.now(); t.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); } rep2.status = 'resolved'; }
+        else if (act === 'delete-message') { if (rep2.messageId) data.messages = data.messages.filter((m) => m && m.id !== rep2.messageId); rep2.status = 'resolved'; }
+        else return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+        rep2.decidedAt = Date.now();
+        mcAudit(data, 'report-' + act, rep2.targetName + ' (' + rep2.targetCode + ') ' + rep2.reason);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, shield: mcShield(data) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/backup') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const id = 'bk_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
+        const snap = JSON.parse(JSON.stringify(data));
+        await saveKvDoc('movchat-backup-' + id, snap, 'movchat-backup-' + id + '.json');
+        const meta = { id, at: Date.now(), users: Object.keys(data.users).length, messages: data.messages.length, stories: data.stories.length, files: Array.isArray(data.files) ? data.files.length : 0, bytes: Buffer.byteLength(JSON.stringify(snap)) };
+        data.backups.push(meta); if (data.backups.length > 50) data.backups = data.backups.slice(-50);
+        mcAudit(data, 'backup', id + ' users=' + meta.users + ' messages=' + meta.messages);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, backup: meta, shield: mcShield(data) });
+      }
+      if (req.method === 'GET' && urlPath === '/api/movchat/admin/backup-download') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const id = String(new URL(req.url, 'http://localhost').searchParams.get('id') || '');
+        const snap = id ? await loadKvDoc('movchat-backup-' + id, null) : JSON.parse(JSON.stringify(data));
+        if (!snap) return sendJSON(res, 200, { ok: false, error: 'រក Backup មិនឃើញទេ' });
+        const clean = JSON.parse(JSON.stringify(snap));
+        for (const u of Object.values(clean.users || {})) { delete u.tokenHash; delete u.pwHash; delete u.pwSalt; }
+        mcAudit(data, 'backup-download', id || 'current'); mcSave();
+        return sendJSON(res, 200, { ok: true, id: id || 'current', exportedAt: Date.now(), data: clean });
+      }
 
       // ---- Storage Accounts manager (owner order 2026-12-19): many
       // Cloudflare R2 + Cloudinary accounts, add/remove/toggle like the
