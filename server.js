@@ -10994,9 +10994,11 @@ async function apiRoute(req, res, urlPath) {
         if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase())) return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូម Sign in ឬដូរឈ្មោះ' });
         let avatar = '';
         const avB64 = String((body && body.avatarData) || '').replace(/\s/g, '');
-        if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
+        if (avB64) {
+          if (!/^[A-Za-z0-9+/=]+$/.test(avB64) || avB64.length >= 8 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'រូប Profile មិនត្រឹមត្រូវ ឬធំពេក សូមជ្រើសរូបផ្សេង' });
           const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
-          if (stored && stored.url) avatar = stored.url;
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូប Profile មិនបានទេ សូមព្យាយាមម្ដងទៀត' });
+          avatar = stored.url;
         }
         const id = 'mc_' + crypto.randomBytes(8).toString('hex');
         let code = '';
@@ -11084,6 +11086,17 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 12 * 1024 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        /* Profile photo (Oun 2026-12-20: photo not sticking): upload
+           FIRST and fail loudly — before, a failed Cloudinary upload
+           silently returned ok:true with the old avatar, so the new
+           photo reverted on the next state load. */
+        const avB64 = String(body.avatarData || '').replace(/\s/g, '');
+        if (avB64) {
+          if (!/^[A-Za-z0-9+/=]+$/.test(avB64) || avB64.length >= 8 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'រូប Profile មិនត្រឹមត្រូវ ឬធំពេក សូមជ្រើសរូបផ្សេង' });
+          const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូប Profile មិនបានទេ សូមព្យាយាមម្ដងទៀត' });
+          me.avatar = stored.url;
+        }
         const name = mcClean(body.name, 40); if (name) me.name = name;
         if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
         const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
@@ -11105,11 +11118,6 @@ async function apiRoute(req, res, urlPath) {
           const rin = String(body.ringtoneIn || ''), rout = String(body.ringtoneOut || '');
           if (!mcRingOk(data, me.id, rin) || !mcRingOk(data, me.id, rout)) return sendJSON(res, 200, { ok: false, error: 'Ringtone នេះមិនមានទេ សូមជ្រើសផ្សេង' });
           me.ringtoneIn = rin; me.ringtoneOut = rout;
-        }
-        const avB64 = String(body.avatarData || '').replace(/\s/g, '');
-        if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
-          const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
-          if (stored && stored.url) me.avatar = stored.url;
         }
         const newPassword = String(body.newPassword || '');
         if (newPassword) {
