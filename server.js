@@ -7846,6 +7846,28 @@ async function apiRoute(req, res, urlPath) {
     })();
     return;
   }
+  // GET /api/yt/img-proxy?u=<encoded image url> — War Teacher thumbnail
+  // preview: provider image hosts (e.g. Agnes) send no CORS headers, so
+  // the browser cannot load them with crossOrigin=anonymous for canvas.
+  // Proxy allowlisted image hosts with CORS so preview + download work.
+  if (req.method === 'GET' && urlPath === '/api/yt/img-proxy') {
+    (async () => {
+      try {
+        const u = new URL(url.searchParams.get('u') || '');
+        const host = u.hostname.toLowerCase();
+        const okHost = ['agnes-ai.space','cloudinary.com','magichour.ai','novai','googleusercontent.com','ytimg.com'].some((d) => host === d || host.endsWith('.' + d) || host.includes(d));
+        if (u.protocol !== 'https:' || !okHost || cobaltIsPrivateIp(host)) return sendJSON(res, 403, { ok: false, error: 'host not allowed' });
+        const r = await fetch(u.toString(), { signal: AbortSignal.timeout(60000) });
+        const ct = r.headers.get('content-type') || '';
+        if (!r.ok || !ct.startsWith('image/')) return sendJSON(res, 502, { ok: false, error: 'image fetch failed' });
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (buf.length > 20 * 1024 * 1024) return sendJSON(res, 413, { ok: false, error: 'image too large' });
+        res.writeHead(200, { 'Content-Type': ct, 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=86400', 'Access-Control-Allow-Origin': '*' });
+        res.end(buf);
+      } catch (e) { try { sendJSON(res, 502, { ok: false, error: 'image proxy failed' }); } catch (_) {} }
+    })();
+    return;
+  }
   if (req.method === 'POST' && urlPath === '/api/gen/image') {
     const genCtx = { provider: '', email: '' };
     await wrapGenLog(res, 'image', genCtx);
