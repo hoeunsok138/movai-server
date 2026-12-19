@@ -10721,7 +10721,7 @@ async function apiRoute(req, res, urlPath) {
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
     const mcPremium = (u) => !!(u && Number(u.premiumUntil) > Date.now());
-    const MC_STORAGE_PLANS = { '10': { gb: 10, price: 1.99 }, '30': { gb: 30, price: 4.99 }, '50': { gb: 50, price: 6.99 }, '100': { gb: 100, price: 11.99 } };
+    const MC_STORAGE_PLANS = { '10': { gb: 10, price: 4.99 }, '30': { gb: 30, price: 9.99 }, '50': { gb: 50, price: 14.99 }, '100': { gb: 100, price: 24.99 } };
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
