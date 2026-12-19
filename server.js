@@ -10543,7 +10543,7 @@ async function apiRoute(req, res, urlPath) {
         const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, temperature: 0.7, max_tokens: 4000, messages }),
+          body: JSON.stringify({ model, temperature: 0.7, max_tokens: 2000, messages }),
           signal: AbortSignal.timeout(25000),
         });
         const j = await r.json().catch(() => null);
@@ -10610,6 +10610,44 @@ async function apiRoute(req, res, urlPath) {
     if (email) _lastChatAt.set(email, now);
     return greet;
   }
+
+  // Chat fallback providers (2026-12-19): when every Groq key/model is
+  // rate-limited (TPM on long War Teacher arrange prompts), try the other
+  // stored-key OpenAI-compatible providers instead of failing to the
+  // website's canned fallback. Keys stay server-side; provider names are
+  // never returned to the client.
+  async function chatFallbackCall(systemPrompt, history, message) {
+    const messages = [{ role: 'system', content: systemPrompt.slice(0, 12000) }];
+    if (Array.isArray(history)) for (const h of history.slice(-6)) {
+      if (h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string' && h.content.trim())
+        messages.push({ role: h.role, content: h.content.trim().slice(0, 2000) });
+    }
+    messages.push({ role: 'user', content: message });
+    const provs = [
+      { p: 'openrouter', url: 'https://openrouter.ai/api/v1/chat/completions', models: ['openrouter/free', 'meta-llama/llama-3.3-70b-instruct:free', 'google/gemma-3-27b-it:free', 'deepseek/deepseek-chat-v3-0324:free'] },
+      { p: 'novai', url: 'https://aiapi-pro.com/v1/chat/completions', models: ['glm-4-flash', 'glm-4.5-flash', 'glm-4-air'] },
+      { p: 'agnes', url: 'https://apihub.agnes-ai.com/v1/chat/completions', models: ['agnes-2.0-flash', 'agnes-1.5-flash', 'agnes-2.5-flash'] },
+    ];
+    let lastErr = null;
+    for (const prov of provs) {
+      try {
+        return await withProviderKeyRotation(prov.p, async (k) => {
+          let e2 = null;
+          for (const model of prov.models) {
+            try {
+              const r = await fetch(prov.url, { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json', 'HTTP-Referer': 'https://movai-78r6.onrender.com', 'X-Title': 'MovAi' }, body: JSON.stringify({ model, temperature: 0.7, max_tokens: 2000, messages }), signal: AbortSignal.timeout(45000) });
+              const j = await r.json().catch(() => null);
+              const content = j && j.choices && j.choices[0] && j.choices[0].message && typeof j.choices[0].message.content === 'string' ? j.choices[0].message.content : '';
+              if (r.ok && content.trim() && chatReplyLangOk(content, message)) return { reply: content.trim(), model: '' };
+              e2 = rotErr(prov.p + ' HTTP ' + r.status, r.status);
+            } catch (e) { e2 = rotErr(prov.p + ': ' + (e && e.message ? e.message : 'failed'), 0); }
+          }
+          throw e2 || rotErr(prov.p + ' failed', 0);
+        });
+      } catch (e) { lastErr = e; console.error('[chat fallback]', prov.p, e && e.message ? String(e.message).slice(0, 160) : e); }
+    }
+    throw lastErr || new Error('chat fallback failed');
+  }
   // POST /api/chat — {email?, message, history?} — PUBLIC (no admin key).
   // Runs the 5-stage pipeline above and returns {ok:true, reply}.
   if (req.method === 'POST' && urlPath === '/api/chat') {
@@ -10629,8 +10667,14 @@ async function apiRoute(req, res, urlPath) {
           return { reply: r.reply, model: r.model || '' };
         }, reqKey);
       } catch (e) {
-        if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Groq API Key ទេ · Admin has not set a Groq API Key yet' });
-        return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Groq: request failed' });
+        // Groq rate-limited / no key / down: fall back to other stored-key
+        // chat providers so the website gets a live answer, not canned text.
+        try {
+          replyObj = await chatFallbackCall(CHAT_SYSTEM_PROMPT + '\n\n' + context, body && body.history, v.message);
+        } catch (e2) {
+          if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Groq API Key ទេ · Admin has not set a Groq API Key yet' });
+          return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Groq: request failed' });
+        }
       }
       const ms = Date.now() - t0;
       return sendJSON(res, 200, { ok: true, reply: chatDirectReply(replyObj.reply), model: replyObj.model || '', ms });
