@@ -7853,7 +7853,7 @@ async function apiRoute(req, res, urlPath) {
   if (req.method === 'GET' && urlPath === '/api/yt/img-proxy') {
     (async () => {
       try {
-        const u = new URL(url.searchParams.get('u') || '');
+        const u = new URL(new URL(req.url, 'http://x').searchParams.get('u') || '');
         const host = u.hostname.toLowerCase();
         const okHost = ['agnes-ai.space','cloudinary.com','magichour.ai','novai','googleusercontent.com','ytimg.com'].some((d) => host === d || host.endsWith('.' + d) || host.includes(d));
         if (u.protocol !== 'https:' || !okHost || cobaltIsPrivateIp(host)) return sendJSON(res, 403, { ok: false, error: 'host not allowed' });
@@ -7864,7 +7864,7 @@ async function apiRoute(req, res, urlPath) {
         if (buf.length > 20 * 1024 * 1024) return sendJSON(res, 413, { ok: false, error: 'image too large' });
         res.writeHead(200, { 'Content-Type': ct, 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=86400', 'Access-Control-Allow-Origin': '*' });
         res.end(buf);
-      } catch (e) { try { sendJSON(res, 502, { ok: false, error: 'image proxy failed' }); } catch (_) {} }
+      } catch (e) { console.error('[yt/img-proxy]', e && e.message); try { sendJSON(res, 502, { ok: false, error: 'image proxy failed' }); } catch (_) {} }
     })();
     return;
   }
