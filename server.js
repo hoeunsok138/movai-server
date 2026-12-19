@@ -7950,20 +7950,32 @@ async function apiRoute(req, res, urlPath) {
             bright: 'bright high-click YouTube thumbnail, vivid saturated colours, clean daylight, crystal-clear subject, cheerful energetic mood, crisp edges, maximum small-size readability'
           };
           const _wtStyle = _wtStyles[body.thumbStyle] ? body.thumbStyle : 'cinematic';
-          const _wtTopic = (typeof body.topic === 'string' && body.topic.trim()) ? body.topic.trim().slice(0, 300) : prompt.slice(0, 500);
-          const _wtText = (typeof body.thumbnailText === 'string') ? body.thumbnailText.trim().slice(0, 120) : '';
+          // Exact scene from the client Muse interpretation step
+          // (Khmer topic -> precise English subject/count/action/
+          // setting). NEVER put the overlay title words or any
+          // aspect-ratio numbers in the prompt: 2026-12-19 the model
+          // baked "WAR TEACHER" and rendered a giant "16:9" as art,
+          // and "face close to camera" turned robots into portraits.
+          const _wtScene = (typeof body.scene === 'string' && body.scene.trim()) ? body.scene.trim().slice(0, 600) : '';
+          const _wtSubject = (typeof body.subject === 'string') ? body.subject.trim().slice(0, 200) : '';
+          const _wtAction = (typeof body.action === 'string') ? body.action.trim().slice(0, 200) : '';
+          const _wtSetting = (typeof body.setting === 'string') ? body.setting.trim().slice(0, 200) : '';
+          const _wtTopic = _wtScene || ((typeof body.topic === 'string' && body.topic.trim()) ? body.topic.trim().slice(0, 300) : prompt.slice(0, 500));
           const _wtW = Math.max(64, Math.min(2048, Number(body.width) || 1920));
           const _wtH = Math.max(64, Math.min(2048, Number(body.height) || 1080));
           const _wtComp = _wtH > _wtW
-            ? 'vertical composition, one huge unmistakable focal subject filling the upper two-thirds, face or main subject large, sharp and close to camera with a strong emotional expression when a person fits the topic, calm darker negative space in the lower third reserved for title text'
-            : 'wide 16:9 composition, rule of thirds, one huge unmistakable focal subject on the right third filling half the frame, face or main subject large, sharp and close to camera with a strong emotional expression when a person fits the topic, foreground depth layers, calm darker negative space on the lower-left reserved for title text';
-          prompt = ('Award-winning professional YouTube thumbnail photograph. EXACT SUBJECT — follow this literally, do not substitute, invent or add a different subject: ' + _wtTopic + '. '
-            + (_wtText ? 'The thumbnail title text is "' + _wtText + '" — the scene must visually match the meaning of this exact text and topic; if it names a place, event, person or object, show exactly that, with no unrelated landmarks, people or objects. ' : '')
+            ? 'vertical composition, the exact subject huge and unmistakable filling the upper two-thirds, sharp and close to camera, calm darker negative space in the lower third kept empty'
+            : 'wide cinematic composition, rule of thirds, the exact subject huge and unmistakable filling half the frame, sharp and close to camera, foreground depth layers, calm darker negative space on the lower-left kept empty';
+          prompt = ('Award-winning professional YouTube thumbnail photograph. EXACT SCENE — show exactly this and nothing else: ' + _wtTopic + '. '
+            + (_wtSubject ? 'EXACT SUBJECT AND COUNT: ' + _wtSubject + ' — exactly that many, no more, no fewer, do not replace it with a human or any other subject. ' : '')
+            + (_wtAction ? 'EXACT ACTION: ' + _wtAction + ' — the subject must clearly be doing this action. ' : '')
+            + (_wtSetting ? 'EXACT SETTING: ' + _wtSetting + '. ' : '')
+            + 'Do not add any people, faces, landmarks or objects that are not in the exact scene. Show the action happening right now in a dynamic mid-action pose with the full subject visible, never a standing portrait. If the subject is a robot or machine it is fully mechanical metal with no human face and no skin. '
             + _wtStyles[_wtStyle] + '. ' + _wtComp + '. '
-            + 'Ultra detailed textures, photorealistic, tack-sharp focus on the focal subject, catchlights in the eyes, deep depth, dramatic sky, rich colour separation, readable at tiny phone size, '
-            + 'NEGATIVE — absolutely none of these: no text, no words, no letters, no numbers, no captions, no logo, no watermark, no signature, no badge, '
+            + 'Ultra detailed textures, photorealistic, tack-sharp focus on the exact subject, deep depth, dramatic sky, rich colour separation, readable at tiny phone size, '
+            + 'NEGATIVE — absolutely none of these anywhere in the image: no text, no words, no letters, no numbers, no digits, no aspect-ratio figures, no captions, no typography, no signage, no logo, no watermark, no signature, no badge, '
             + 'no gore, no blood, no bodies, no cartoon, no anime, no illustration, no CGI game look, no blurry, no soft focus, no low resolution, '
-            + 'no distorted faces, no deformed hands, no extra fingers, no duplicate people, no cloned faces, no cropped head, no busy cluttered background, no washed-out colours, no dull flat lighting').slice(0, 2000);
+            + 'no distorted faces, no deformed hands, no extra fingers, no duplicate subjects, no cloned faces, no cropped head, no busy cluttered background, no washed-out colours, no dull flat lighting').slice(0, 2000);
         }
         const width = Math.max(64, Math.min(2048, Number(body.width) || 768));
         const height = Math.max(64, Math.min(2048, Number(body.height) || 768));
@@ -8074,10 +8086,12 @@ async function apiRoute(req, res, urlPath) {
           const _wtVarN = (body.brand === 'war-teacher' && body.isThumbnail === true)
             ? Math.max(1, Math.min(3, Math.floor(Number(body.variations) || 1))) : 1;
           if (_wtVarN > 1) {
+            // Same exact subject, count and action in EVERY
+            // variation — only the camera/composition changes.
             const _wtVarSuffix = [
-              ' Variation A: hero close-up — focal face/subject very large on the right, intense expression, shallow depth of field, background softly blurred.',
-              ' Variation B: epic wide shot — monumental scale, dramatic sky dominating, subject silhouetted against glowing light, strong leading lines.',
-              ' Variation C: dramatic low angle — subject towering and powerful, sparks/dust/light rays in the air, maximum colour contrast and click appeal.'
+              ' Same exact subject, same count, same action. Camera variation A: hero close-up, the exact subject very large on the right, shallow depth of field, background softly blurred.',
+              ' Same exact subject, same count, same action. Camera variation B: epic wide shot, monumental scale, dramatic sky, the exact subject silhouetted against glowing light, strong leading lines.',
+              ' Same exact subject, same count, same action. Camera variation C: dramatic low angle, the exact subject towering and powerful, sparks and dust and light rays in the air, maximum colour contrast.'
             ];
             const _wtResults = await Promise.allSettled(_wtVarSuffix.slice(0, _wtVarN).map((_sfx, _i) =>
               _tryAgnesAuto(_autoOrder[_i % _autoOrder.length], (prompt + _sfx).slice(0, 2000))
