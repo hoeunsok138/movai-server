@@ -74,6 +74,9 @@ function sendJSON(res, code, obj, opts) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
+    'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+    'Pragma': 'no-cache',
+    'Expires': '0',
   };
   if (!opts || !opts.noCors) {
     // CORS: the MovAi website and the MovAi Admin app are separate origins.
@@ -10715,8 +10718,24 @@ async function apiRoute(req, res, urlPath) {
         if (!mcState.data.users || typeof mcState.data.users !== 'object') mcState.data.users = {};
         if (!Array.isArray(mcState.data.messages)) mcState.data.messages = [];
         if (!Array.isArray(mcState.data.stories)) mcState.data.stories = [];
+        /* presence survives restart/redeploy: merge newest lastSeen */
+        try {
+          const pres = await loadKvDoc('movchat-presence', {});
+          if (pres && typeof pres === 'object') for (const uid of Object.keys(pres)) {
+            const u = mcState.data.users[uid];
+            if (u && Number(pres[uid]) > (Number(u.lastSeen) || 0)) u.lastSeen = Number(pres[uid]);
+          }
+        } catch (e) {}
       }
       return mcState.data;
+    };
+    const mcPresenceSave = () => {
+      const now = Date.now();
+      if (mcState.lastPresenceSave && now - mcState.lastPresenceSave < 15000) return;
+      mcState.lastPresenceSave = now;
+      const pres = {};
+      for (const u of Object.values(mcState.data.users || {})) if (u && u.id) pres[u.id] = Number(u.lastSeen) || 0;
+      saveKvDoc('movchat-presence', pres).catch(() => {});
     };
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
@@ -10864,7 +10883,7 @@ async function apiRoute(req, res, urlPath) {
           }
           return out;
         }).filter((s) => s.user);
-        if (!mcState.lastPresenceSave || Date.now() - mcState.lastPresenceSave > 60000) { mcState.lastPresenceSave = Date.now(); mcSave(); }
+        mcPresenceSave();
         return sendJSON(res, 200, {
           ok: true, now: Date.now(), me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }),
           ringtones: mcRingsFor(data, me.id),
@@ -10886,10 +10905,9 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false });
         me.lastSeen = Date.now();
-        /* presence is in-memory authoritative; persist at most every 60s so
-           4s heartbeats don't queue full-doc kv writes behind real saves */
-        const hbNow = Date.now();
-        if (!mcState.lastPresenceSave || hbNow - mcState.lastPresenceSave > 60000) { mcState.lastPresenceSave = hbNow; mcSave(); }
+        /* presence in-memory authoritative; small presence doc saved
+           at most every 15s (not the full movchat doc) */
+        const hbNow = Date.now(); mcPresenceSave();
         return sendJSON(res, 200, { ok: true, now: hbNow });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/profile') {
@@ -11264,7 +11282,7 @@ async function apiRoute(req, res, urlPath) {
 
       // WebRTC call signaling (voice + video): in-memory only for speed
       // (no kv writes -> smooth, no lag), signals expire after 2 minutes.
-      const mcCalls = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: 0, signals: [] });
+      const mcCalls = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: Date.now(), signals: [] }); /* timestamp seq: survives restart, old clients never skip new invites */
       const mcPruneCalls = () => { const cut = Date.now() - 180000; mcCalls.signals = mcCalls.signals.filter((x) => x.at > cut).slice(-800); };
       if (req.method === 'POST' && urlPath === '/api/movchat/call-signal') {
         const body = await readJSONBody(req, 256 * 1024);
@@ -11277,7 +11295,8 @@ async function apiRoute(req, res, urlPath) {
         const callId = mcClean(body.callId, 80);
         if (!type || !callId) return sendJSON(res, 200, { ok: false, error: 'Call មិនត្រឹមត្រូវទេ' });
         mcPruneCalls();
-        const sig = { seq: ++mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
+        mcCalls.seq = Math.max(Date.now(), mcCalls.seq + 1);
+        const sig = { seq: mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
         mcCalls.signals.push(sig);
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq });
@@ -11286,11 +11305,14 @@ async function apiRoute(req, res, urlPath) {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
         if (!me) return sendJSON(res, 200, { ok: false });
-        me.lastSeen = Date.now(); /* 1s call poll doubles as presence heartbeat; in-memory only, no kv write */
+        me.lastSeen = Date.now(); mcPresenceSave(); /* 1s call poll doubles as presence heartbeat */
         mcPruneCalls();
-        const since = Number(q.get('since') || 0);
-        const mine = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since).slice(-60);
-        return sendJSON(res, 200, { ok: true, seq: mcCalls.seq, signals: mine });
+        let since = Number(q.get('since') || 0);
+        if (!(since >= 0) || since > mcCalls.seq) since = 0; /* stale/future epoch: resync, don't skip invites */
+        const all = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since);
+        const mine = all.slice(0, 300); /* in order; never drop the invite behind ICE */
+        const nextSeq = mine.length ? mine[mine.length - 1].seq : mcCalls.seq;
+        return sendJSON(res, 200, { ok: true, now: Date.now(), seq: mcCalls.seq, nextSeq, signals: mine });
       }
 
 
