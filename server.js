@@ -10522,14 +10522,14 @@ async function apiRoute(req, res, urlPath) {
     }
     return true;
   }
-  async function chatThinkerCallGroq(systemPrompt, history, message, key) {
+  async function chatThinkerCallGroq(systemPrompt, history, message, key, opts) {
     const messages = [{ role: 'system', content: systemPrompt }];
     if (Array.isArray(history)) {
-      for (const h of history.slice(-10)) {
+      for (const h of history.slice(opts&&opts.histN?-opts.histN:-4)) {
         if (!h || typeof h !== 'object') continue;
         const role = h.role === 'assistant' ? 'assistant' : (h.role === 'user' ? 'user' : null);
         if (!role || typeof h.content !== 'string' || !h.content.trim()) continue;
-        messages.push({ role, content: h.content.trim().slice(0, 2000) });
+        messages.push({ role, content: h.content.trim().slice(0, opts&&opts.histChars?opts.histChars:600) });
       }
     }
     messages.push({ role: 'user', content: message });
@@ -10543,8 +10543,8 @@ async function apiRoute(req, res, urlPath) {
         const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: { 'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ model, temperature: 0.7, max_tokens: 2000, messages }),
-          signal: AbortSignal.timeout(25000),
+          body: JSON.stringify({ model, temperature: 0.7, max_tokens: (opts&&opts.maxTokens)||1200, messages }),
+          signal: AbortSignal.timeout(30000),
         });
         const j = await r.json().catch(() => null);
         if (!r.ok) {
@@ -10616,11 +10616,11 @@ async function apiRoute(req, res, urlPath) {
   // stored-key OpenAI-compatible providers instead of failing to the
   // website's canned fallback. Keys stay server-side; provider names are
   // never returned to the client.
-  async function chatFallbackCall(systemPrompt, history, message) {
-    const messages = [{ role: 'system', content: systemPrompt.slice(0, 12000) }];
-    if (Array.isArray(history)) for (const h of history.slice(-6)) {
+  async function chatFallbackCall(systemPrompt, history, message, opts) {
+    const messages = [{ role: 'system', content: systemPrompt.slice(0, 4000) }];
+    if (Array.isArray(history)) for (const h of history.slice(opts&&opts.histN?-opts.histN:-4)) {
       if (h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string' && h.content.trim())
-        messages.push({ role: h.role, content: h.content.trim().slice(0, 2000) });
+        messages.push({ role: h.role, content: h.content.trim().slice(0, opts&&opts.histChars?opts.histChars:600) });
     }
     messages.push({ role: 'user', content: message });
     const provs = [
@@ -10628,25 +10628,21 @@ async function apiRoute(req, res, urlPath) {
       { p: 'novai', url: 'https://aiapi-pro.com/v1/chat/completions', models: ['glm-4-flash', 'glm-4.5-flash', 'glm-4-air'] },
       { p: 'agnes', url: 'https://apihub.agnes-ai.com/v1/chat/completions', models: ['agnes-2.0-flash', 'agnes-1.5-flash', 'agnes-2.5-flash'] },
     ];
-    let lastErr = null;
-    for (const prov of provs) {
-      try {
-        return await withProviderKeyRotation(prov.p, async (k) => {
-          let e2 = null;
-          for (const model of prov.models) {
-            try {
-              const r = await fetch(prov.url, { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json', 'HTTP-Referer': 'https://movai-78r6.onrender.com', 'X-Title': 'MovAi' }, body: JSON.stringify({ model, temperature: 0.7, max_tokens: 2000, messages }), signal: AbortSignal.timeout(45000) });
-              const j = await r.json().catch(() => null);
-              const content = j && j.choices && j.choices[0] && j.choices[0].message && typeof j.choices[0].message.content === 'string' ? j.choices[0].message.content : '';
-              if (r.ok && content.trim() && chatReplyLangOk(content, message)) return { reply: content.trim(), model: '' };
-              e2 = rotErr(prov.p + ' HTTP ' + r.status, r.status);
-            } catch (e) { e2 = rotErr(prov.p + ': ' + (e && e.message ? e.message : 'failed'), 0); }
-          }
-          throw e2 || rotErr(prov.p + ' failed', 0);
-        });
-      } catch (e) { lastErr = e; console.error('[chat fallback]', prov.p, e && e.message ? String(e.message).slice(0, 160) : e); }
-    }
-    throw lastErr || new Error('chat fallback failed');
+    const oneProv = async (prov) => withProviderKeyRotation(prov.p, async (k) => {
+      let e2 = null;
+      for (const model of prov.models) {
+        try {
+          const r = await fetch(prov.url, { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json', 'HTTP-Referer': 'https://movai-78r6.onrender.com', 'X-Title': 'MovAi' }, body: JSON.stringify({ model, temperature: 0.7, max_tokens: (opts&&opts.maxTokens)||1200, messages }), signal: AbortSignal.timeout(30000) });
+          const j = await r.json().catch(() => null);
+          const content = j && j.choices && j.choices[0] && j.choices[0].message && typeof j.choices[0].message.content === 'string' ? j.choices[0].message.content : '';
+          if (r.ok && content.trim() && chatReplyLangOk(content, message)) return { reply: content.trim(), model: '' };
+          e2 = rotErr(prov.p + ' HTTP ' + r.status, r.status);
+        } catch (e) { e2 = rotErr(prov.p + ': ' + (e && e.message ? e.message : 'failed'), 0); }
+      }
+      throw e2 || rotErr(prov.p + ' failed', 0);
+    });
+    try { return await Promise.any(provs.map(oneProv)); }
+    catch (e) { console.error('[chat fallback] all providers failed'); throw new Error('chat fallback failed'); }
   }
   // POST /api/chat — {email?, message, history?} — PUBLIC (no admin key).
   // Runs the 5-stage pipeline above and returns {ok:true, reply}.
@@ -10657,23 +10653,43 @@ async function apiRoute(req, res, urlPath) {
       const v = chatLeaderValidate(body);
       if (!v.ok) return sendJSON(res, 200, { ok: false, error: v.error });
       const reqKey = body && typeof body.key === 'string' ? body.key : '';
-      const context = await chatReceiverContext(email);
       const t0 = Date.now();
+      // War Teacher (wt:1): SHORT prompt only — no MOVAI_BOOK/context.
+      // Root cause 2026-12-19: book+system+long prompt blew Groq TPM,
+      // website fell back to canned wrong-topic answers.
+      const isWt = !!(body && body.wt) || /War Teacher|@TheWarTeacher/.test(v.message + JSON.stringify((body && body.history) || []).slice(0, 500));
       let replyObj;
-      try {
-        replyObj = await withProviderKeyRotation('groq', async (k) => {
-          const r = await chatThinkerCallGroq(CHAT_SYSTEM_PROMPT + '\n\n' + MOVAI_BOOK + '\n\n' + context, body && body.history, v.message, k);
-          if (!r.ok) throw rotErr(r.error || 'Groq: request failed', r.status || 0);
+      if (isWt) {
+        const sys = 'You are Muse, assistant for Oun, War Teacher YouTube (@TheWarTeacher). Reply short Khmer (English only for titles/JSON). Goal Rank 1. Never invent watch hours/country/CTR. No gore, AI disclosure, neutral. Never Vietnamese or other AI names. Answer ONLY what asked.';
+        const opts = { maxTokens: /JSON array|ONLY JSON/.test(v.message) ? 1600 : 700, histN: 2, histChars: 300 };
+        const cacheKey = v.message.slice(0, 780);
+        const hit = globalThis.__wtChatCache && globalThis.__wtChatCache.get(cacheKey);
+        if (hit && Date.now() - hit.at < 300000) return sendJSON(res, 200, { ok: true, reply: hit.reply, model: '', ms: 0, cached: true });
+        const groqP = withProviderKeyRotation('groq', async (k) => {
+          const r = await chatThinkerCallGroq(sys, body && body.history, v.message.slice(0, 780), k, opts);
+          if (!r.ok) throw rotErr(r.error || 'Groq failed', r.status || 0);
           return { reply: r.reply, model: r.model || '' };
         }, reqKey);
-      } catch (e) {
-        // Groq rate-limited / no key / down: fall back to other stored-key
-        // chat providers so the website gets a live answer, not canned text.
+        const fbP = chatFallbackCall(sys, body && body.history, v.message.slice(0, 780), opts);
+        try { replyObj = await Promise.any([groqP, fbP]); }
+        catch (e) { return sendJSON(res, 200, { ok: false, error: 'AI busy, retry' }); }
+        globalThis.__wtChatCache = globalThis.__wtChatCache || new Map();
+        if (globalThis.__wtChatCache.size > 200) globalThis.__wtChatCache.clear();
+        globalThis.__wtChatCache.set(cacheKey, { reply: chatDirectReply(replyObj.reply), at: Date.now() });
+      } else {
+        const context = await chatReceiverContext(email);
         try {
-          replyObj = await chatFallbackCall(CHAT_SYSTEM_PROMPT + '\n\n' + context, body && body.history, v.message);
-        } catch (e2) {
-          if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Groq API Key ទេ · Admin has not set a Groq API Key yet' });
-          return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Groq: request failed' });
+          replyObj = await withProviderKeyRotation('groq', async (k) => {
+            const r = await chatThinkerCallGroq(CHAT_SYSTEM_PROMPT + '\n\n' + MOVAI_BOOK + '\n\n' + context, body && body.history, v.message, k);
+            if (!r.ok) throw rotErr(r.error || 'Groq: request failed', r.status || 0);
+            return { reply: r.reply, model: r.model || '' };
+          }, reqKey);
+        } catch (e) {
+          try { replyObj = await chatFallbackCall(CHAT_SYSTEM_PROMPT + '\n\n' + context, body && body.history, v.message); }
+          catch (e2) {
+            if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Groq API Key ទេ · Admin has not set a Groq API Key yet' });
+            return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Groq: request failed' });
+          }
         }
       }
       const ms = Date.now() - t0;
