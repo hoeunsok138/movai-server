@@ -10720,7 +10720,8 @@ async function apiRoute(req, res, urlPath) {
     };
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash } : null;
+    const mcPremium = (u) => !!(u && Number(u.premiumUntil) > Date.now());
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && token && u.tokenHash === mcHash(token)) ? u : null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
@@ -10793,7 +10794,9 @@ async function apiRoute(req, res, urlPath) {
           requestsIn: (me.requestsIn || []).map((rid) => mcPub(data.users[rid])).filter(Boolean),
           requestsOut: me.requestsOut || [],
           messages: msgs, stories,
-          myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length
+          myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length,
+          storyLimit: mcPremium(me) ? null : 5,
+          premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 }
         });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
@@ -10811,6 +10814,11 @@ async function apiRoute(req, res, urlPath) {
         if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
         const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
         me.bio = mcClean(body.bio, 160);
+        if (body.premiumTheme !== undefined) {
+          const pt = ['default', 'gold', 'cyan', 'rose'].includes(body.premiumTheme) ? body.premiumTheme : 'default';
+          if (pt !== 'default' && !mcPremium(me)) return sendJSON(res, 200, { ok: false, error: 'Theme នេះសម្រាប់ Premium ♛ · Premium theme only', needPremium: true });
+          me.premiumTheme = pt;
+        }
         const avB64 = String(body.avatarData || '').replace(/\s/g, '');
         if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
           const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
@@ -10867,7 +10875,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/message') {
-        const body = await readJSONBody(req, 40 * 1024 * 1024);
+        const body = await readJSONBody(req, 76 * 1024 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         const other = data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
@@ -10880,8 +10888,10 @@ async function apiRoute(req, res, urlPath) {
         if (kind === 'sticker' && !text) return sendJSON(res, 200, { ok: false, error: 'Sticker មិនត្រឹមត្រូវទេ' });
         if (['voice', 'image', 'video'].includes(kind)) {
           const b64 = String(body.data || '').replace(/\s/g, '');
-          const maxB64 = (kind === 'video' ? 25 : kind === 'image' ? 10 : 6) * 1024 * 1024 * 4 / 3;
-          if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក ឬមិនត្រឹមត្រូវ' });
+          const prem = mcPremium(me);
+          const maxMB = kind === 'video' ? (prem ? 50 : 25) : kind === 'image' ? (prem ? 20 : 10) : (prem ? 15 : 6);
+          const maxB64 = maxMB * 1024 * 1024 * 4 / 3;
+          if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក (អតិបរមា ' + maxMB + ' MB' + (prem ? ' Premium ♛' : ' — Premium បានធំជាង') + ')' });
           const mime = mcClean(body.mime, 60) || (kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : 'audio/webm');
           const pub = 'movchat/' + kind + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
           const stored = kind === 'image'
@@ -10917,16 +10927,18 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/story') {
-        const body = await readJSONBody(req, 40 * 1024 * 1024);
+        const body = await readJSONBody(req, 76 * 1024 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         const today = mcDay();
         const mineToday = data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length;
-        if (mineToday >= 5) return sendJSON(res, 200, { ok: false, error: 'ថ្ងៃនេះផុស Story បាន 5 ហើយ — ស្អែកផុសទៀត' });
+        if (!mcPremium(me) && mineToday >= 5) return sendJSON(res, 200, { ok: false, error: 'ថ្ងៃនេះផុស Story បាន 5 ហើយ — Premium ផុសគ្មានកំណត់ ♛', needPremium: true });
         const kind = body.kind === 'video' ? 'video' : 'image';
         const b64 = String(body.data || '').replace(/\s/g, '');
-        const maxB64 = (kind === 'video' ? 25 : 10) * 1024 * 1024 * 4 / 3;
-        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក ឬមិនត្រឹមត្រូវ' });
+        const premS = mcPremium(me);
+        const maxMBs = kind === 'video' ? (premS ? 50 : 25) : (premS ? 20 : 10);
+        const maxB64 = maxMBs * 1024 * 1024 * 4 / 3;
+        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក (អតិបរមា ' + maxMBs + ' MB' + (premS ? ' Premium ♛' : ' — Premium បានធំជាង') + ')' });
         const mime = mcClean(body.mime, 60) || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
         const pub = 'movchat/story/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
         const stored = kind === 'image'
@@ -10936,7 +10948,46 @@ async function apiRoute(req, res, urlPath) {
         const story = { id: 'ms_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), userId: me.id, kind, url: stored.url, caption: mcClean(body.caption, 200), at: Date.now() };
         data.stories.push(story);
         me.lastSeen = Date.now(); await mcSave();
-        return sendJSON(res, 200, { ok: true, story, leftToday: 5 - mineToday - 1 });
+        return sendJSON(res, 200, { ok: true, story, leftToday: mcPremium(me) ? null : 5 - mineToday - 1 });
+      }
+
+      // MovChat Premium $2.99/30 days: KHQR receipt -> purchase-request
+      // kind 'movchat-premium' -> Admin approves -> premiumUntil on the
+      // MovChat user (story unlimited, bigger files, themes/badge,
+      // priority listing). No Song Credits touched.
+      if (req.method === 'GET' && urlPath === '/api/movchat/premium/status') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const reqs = await loadPurchaseRequests();
+        const pend = reqs.find((x) => x && x.kind === 'movchat-premium' && x.movchatUserId === me.id && x.status === 'pending');
+        return sendJSON(res, 200, { ok: true, premium: mcPremium(me), premiumUntil: mcPremium(me) ? Number(me.premiumUntil) : 0, pending: !!pend, price: 2.99, days: 30 });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/premium/request') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const email = normEmail(body && body.email);
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail របស់អ្នក' });
+        const receiptUrl = typeof (body && body.receiptUrl) === 'string' ? body.receiptUrl.trim().slice(0, 500) : '';
+        if (!receiptUrl) return sendJSON(res, 200, { ok: false, error: 'សូមផ្ទុករូបវិក្កយបត្រជាមុនសិន' });
+        const reqs = await loadPurchaseRequests();
+        if (reqs.some((x) => x && x.kind === 'movchat-premium' && x.movchatUserId === me.id && x.status === 'pending')) return sendJSON(res, 200, { ok: false, error: 'already_sent', alreadySent: true });
+        const nowIso = new Date().toISOString();
+        const r = {
+          id: newPurchaseId(), email, packageId: 'movchat-premium', kind: 'movchat-premium',
+          method: (body && body.method) === 'usdt' ? 'usdt' : 'khqr',
+          plan: 'MovChat Premium · 30 days', amount: 2.99,
+          credits: 0, songCredits: 0, days: 30,
+          movchatUserId: me.id, movchatCode: me.code, movchatName: me.name,
+          receiptUrl, status: 'pending', createdAt: nowIso, updatedAt: nowIso,
+        };
+        r.dupReceipt = reqs.some((x) => x.receiptUrl && x.receiptUrl === receiptUrl);
+        reqs.push(r);
+        await savePurchaseRequests(reqs);
+        scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-request', email, '♛ សំណើទិញ MovChat Premium · MovChat Premium request', email + ' · MovChat ' + me.name + ' (' + me.code + ') សុំ Premium 30 ថ្ងៃ តម្លៃ $2.99 (KHQR — មានវិក្កយបត្រភ្ជាប់មក)', { extra: { pkg: 'movchat-premium', pkgName: 'MovChat Premium · 30 days', priceText: '$2.99', creditText: 'MovChat Premium 30 days · ' + me.name + ' ' + me.code, movchatPremium: true, movchatUserId: me.id } });
+        return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status } });
       }
 
       // WebRTC call signaling (voice + video): in-memory only for speed
@@ -16801,6 +16852,28 @@ async function apiRoute(req, res, urlPath) {
         await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · Gmail slot approved', 'Gmail Slot 1 គណនី ($' + walletMoney(r.amount || 0).toFixed(2) + ') បានអនុម័ត — ឥឡូវ ' + r.email + ' អាចចូលប្រើបានហើយ · Your extra Gmail slot is approved — you can sign in now', { extra: { deviceSlot: true, fingerprint: dsFp2, decision: 'approved' } });
         await markPurchaseRequestDecided(r.email, r.packageId, 'approved', dsNow);
         return sendJSON(res, 200, { ok: true, request: r, slots: dsRec2.slots, deviceLimit: Math.min(dsDl2.limit + dsRec2.slots, dsDl2.maxAccounts) });
+      }
+      if (r.kind === 'movchat-premium') {
+        // MovChat Premium approve: grant 30 days on the MovChat user.
+        // Mutate the in-memory MovChat doc when loaded so a later
+        // mcSave cannot overwrite the grant; stacks on current expiry.
+        const mpNow = Date.now();
+        const mpState = globalThis.__movchat;
+        const mpDoc = (mpState && mpState.data) ? mpState.data : await loadKvDoc('movchat', { users: {}, messages: [], stories: [] });
+        const mpUser = mpDoc && mpDoc.users ? mpDoc.users[String(r.movchatUserId || '')] : null;
+        if (!mpUser) return sendJSON(res, 200, { ok: false, error: 'រកគណនី MovChat នេះមិនឃើញទេ · MovChat account not found' });
+        mpUser.premiumUntil = Math.max(mpNow, Number(mpUser.premiumUntil) || 0) + 30 * 86400000;
+        if (mpState && !mpState.data) mpState.data = mpDoc;
+        await saveKvDoc('movchat', mpDoc, 'movchat.json');
+        r.status = 'approved';
+        r.decidedAt = new Date(mpNow).toISOString();
+        r.updatedAt = r.decidedAt;
+        r.premiumUntil = mpUser.premiumUntil;
+        await savePurchaseRequests(reqs);
+        scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-approved', r.email, '♛ បានអនុម័ត · MovChat Premium approved', 'MovChat Premium ($2.99) បានអនុម័ត — ' + (mpUser.name || '') + ' ប្រើ Premium 30 ថ្ងៃ: Story គ្មានកំណត់ File ធំ Theme/Badge ♛ · Premium active for 30 days', { extra: { movchatPremium: true, movchatUserId: mpUser.id, decision: 'approved' } });
+        await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
+        return sendJSON(res, 200, { ok: true, request: r, premiumUntil: mpUser.premiumUntil });
       }
       if (r.kind === 'player-upgrade') {
         // Player Vocal Remover approve: grant 15 days unlimited on the
