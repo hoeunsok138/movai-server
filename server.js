@@ -10472,7 +10472,7 @@ async function apiRoute(req, res, urlPath) {
     if (!body || typeof body !== 'object') return { ok: false, error: 'សូមសរសេរសំណួរជាមុនសិន · Please write a message first' };
     const message = typeof body.message === 'string' ? body.message.trim() : '';
     if (!message) return { ok: false, error: 'សូមសរសេរសំណួរជាមុនសិន · Please write a message first' };
-    if (message.length > 2000) return { ok: false, error: 'សារវែងពេក (អតិបរមា 2000 តួអក្សរ) · Message too long (max 2000 characters)' };
+    if (message.length > 12000) return { ok: false, error: 'សារវែងពេក (អតិបរមា 12000 តួអក្សរ) · Message too long (max 12000 characters)' }; // War Teacher arrange/Power-Plan prompts carry channel context (>2000) — rejecting them forced canned fallback (2026-12-19)
     return { ok: true, message };
   }
   async function chatReceiverContext(email) {
@@ -10515,7 +10515,7 @@ async function apiRoute(req, res, urlPath) {
   // model is tried instead of handing a mixed-language reply to the user.
   function chatReplyLangOk(reply, userMessage) {
     const s = String(reply || '');
-    if (/[\u0E00-\u0E7F]/.test(s)) return false;
+    if (/[\u0E00-\u0E7F\u0E80-\u0EFF]/.test(s)) return false; // Thai + Lao drift (seen live 2026-12-19)
     if (/[\u3040-\u309F\u30A0-\u30FF\uFF66-\uFF9D\u4E00-\u9FFF\u3400-\u4DBF\u3000-\u303F]/.test(s)) return false;
     if (!/[\u1780-\u17FF]/.test(String(userMessage || ''))) {
       if (/[\u1780-\u17FF]/.test(s)) return false;
