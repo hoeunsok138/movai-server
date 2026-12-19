@@ -6438,6 +6438,27 @@ function _freeWindow(rec, days) {
 // 3-day window (thumbnails). 1-day window (images).
 function _free3Window(rec) { return _freeWindow(rec, IMG_FREE_3DAY_DAYS); }
 function _freeDailyWindow(rec) { return _freeWindow(rec, IMG_FREE_DAILY_DAYS); }
+// War Teacher thumbnail guest quota (2026-12-19, Oun: no Email field,
+ // no sign-in). In-memory per IP+device, 10/day, 2/min burst, global
+ // 300/day abuse cap. Resets on restart — acceptable for free thumbs.
+const _wtGuest = new Map(); let _wtGuestDay = '', _wtGuestGlobal = 0;
+function wtGuestTake(req, deviceId) {
+  const today = imgFreeTodayDate();
+  if (_wtGuestDay !== today) { _wtGuestDay = today; _wtGuestGlobal = 0; _wtGuest.clear(); }
+  if (_wtGuestGlobal >= 300) return { error: 'Thumbnail Free ថ្ងៃនេះអស់ហើយ សាកថ្ងៃស្អែក · Free thumbnails used up today, try tomorrow' };
+  const key = (getClientIp(req) || 'noip') + '|' + String(deviceId || '').slice(0, 64);
+  const now = Date.now();
+  let rec = _wtGuest.get(key);
+  if (!rec) { rec = { used: 0, hits: [] }; _wtGuest.set(key, rec); }
+  rec.hits = rec.hits.filter((t) => now - t < 60000);
+  if (rec.hits.length >= 2) return { error: 'បង្កើតលឿនពេក — រង់ចាំបន្តិច · Too fast, please wait a moment' };
+  if (rec.used >= 10) return { error: 'Thumbnail Free អស់ហើយ (10/10) ថ្ងៃនេះ — ស្អែកបានទៀត · Free thumbnails used up (10/10) today' };
+  rec.used += 1; rec.hits.push(now); _wtGuestGlobal += 1;
+  return { imgFree: { date: today, limit: 10, used: rec.used, left: 10 - rec.used, kind: 'thumbnail', guest: true }, key };
+}
+function wtGuestRefund(key) {
+  try { const rec = key && _wtGuest.get(key); if (rec && rec.used > 0) { rec.used -= 1; if (_wtGuestGlobal > 0) _wtGuestGlobal -= 1; } } catch (e) {}
+}
 // Give one free-image/thumbnail slot back (provider call failed
 // before any image was produced). Never lets the count go below 0.
 // isThumbnail=true refunds the thumbnail counter, else the image one;
@@ -7835,9 +7856,10 @@ async function apiRoute(req, res, urlPath) {
       }
       try {
         if (!body || typeof body.prompt !== 'string' || !body.prompt.trim()) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរ prompt ជាមុនសិន' });
-        if (!normEmail(body.email)) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
-        const provider = body.provider;
-        const _gateErr = await genFairnessGate(normEmail(body.email), provider);
+        const _wtGuestReq = body.brand === 'war-teacher' && body.isThumbnail === true && !normEmail(body.email);
+        if (!normEmail(body.email) && !_wtGuestReq) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
+        const provider = _wtGuestReq ? 'auto' : body.provider;
+        const _gateErr = await genFairnessGate(normEmail(body.email) || ('wt-guest:' + (getClientIp(req) || 'noip')), provider);
         if (_gateErr) return sendJSON(res, 200, { ok: false, error: _gateErr });
         const _blkErr = await genBlockedCheck(normEmail(body.email), req);
         if (_blkErr) return sendJSON(res, 200, { ok: false, error: _blkErr });
@@ -7853,8 +7875,12 @@ async function apiRoute(req, res, urlPath) {
         // coming from Magic Hour (TEST, paid) instead of Agnes.
         // The website passes isThumbnail:true for thumbnails so the
         // thumbnail counter is used; regular images use the image one.
-        let _imgFree = null;
-        if (provider === 'novai' || provider === 'agnes' || provider === 'auto') {
+        let _imgFree = null, _wtGuestKey = null;
+        if (_wtGuestReq) {
+          const _g = wtGuestTake(req, body.deviceId);
+          if (_g.error) return sendJSON(res, 200, { ok: false, error: _g.error, code: 'image_free_daily_limit' });
+          _imgFree = _g.imgFree; _wtGuestKey = _g.key;
+        } else if (provider === 'novai' || provider === 'agnes' || provider === 'auto') {
           const _freeEm = normEmail(body.email);
           const _freeUsers = await loadUsers();
           const _freeU = _freeUsers[_freeEm];
@@ -7994,7 +8020,7 @@ async function apiRoute(req, res, urlPath) {
             catch (e) { _autoErr = e; if (e && e.noKey) break; }
           }
           if (!_autoOut) {
-            const _uu = (await loadUsers())[normEmail(body.email)];
+            const _uu = _wtGuestReq ? null : (await loadUsers())[normEmail(body.email)];
             const _bal = _uu ? Math.floor(numOr(_uu.credits, 0)) : 0;
             for (const _m of _autoMHTestModels) {
               const _c = IMAGE_COSTS[_m] || 5;
@@ -8021,7 +8047,7 @@ async function apiRoute(req, res, urlPath) {
             } catch (e) { _autoErr = e; }
           }
           if (!_autoOut) {
-            if (_imgFree) await imgFreeRefund(body.email, body.isThumbnail === true);
+            if (_wtGuestKey) wtGuestRefund(_wtGuestKey); else if (_imgFree) await imgFreeRefund(body.email, body.isThumbnail === true);
             return sendJSON(res, 200, { ok: false, error: (_autoErr && _autoErr.message) || 'Image failed — please try again' });
           }
           // Magic Hour is paid (TEST), so it does NOT consume the free
