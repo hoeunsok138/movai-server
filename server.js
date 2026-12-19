@@ -7392,6 +7392,133 @@ async function apiRoute(req, res, urlPath) {
       if (ipc.rateLimited) { try { res.setHeader('Retry-After', String(ipc.retryAfter || 60)); } catch (e) {} return sendJSON(res, 429, { ok: false, error: 'Request ច្រើនពេក — សូមរង់ចាំ ' + (ipc.retryAfter || 60) + ' វិនាទី · Too many requests, please wait' }); }
     }
   }
+  // GET /api/yt/channel?handle=@TheWarTeacher | ?channelId=UC... — PUBLIC.
+  // War Teacher website: real public channel data parsed server-side from
+  // YouTube's public channel page (no API key). Honest error, never fake
+  // numbers. Cache 1h per channel.
+  if (req.method === 'GET' && urlPath === '/api/yt/channel') {
+    try {
+      const q = new URL(req.url, 'http://x').searchParams;
+      let handle = String(q.get('handle') || '').trim().replace(/^@/, '');
+      const channelId = String(q.get('channelId') || '').trim();
+      if (channelId && !/^UC[A-Za-z0-9_-]{20,}$/.test(channelId)) return sendJSON(res, 400, { ok: false, error: 'channelId មិនត្រឹមត្រូវ' });
+      if (!channelId && !/^[A-Za-z0-9._-]{3,30}$/.test(handle)) return sendJSON(res, 400, { ok: false, error: 'Handle មិនត្រឹមត្រូវ ឧ. @TheWarTeacher' });
+      const cacheKey = (channelId || ('@' + handle.toLowerCase()));
+      const cache = (globalThis.__ytChanCache = globalThis.__ytChanCache || new Map());
+      const hit = cache.get(cacheKey);
+      if (hit && Date.now() - hit.at < 3600000) return sendJSON(res, 200, Object.assign({ cached: true }, hit.data));
+      const base = channelId ? ('https://www.youtube.com/channel/' + channelId) : ('https://www.youtube.com/@' + handle);
+      const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept-Language': 'en-US,en;q=0.9', 'Cookie': 'CONSENT=YES+cb; SOCS=CAI' };
+      const fetchPage = async (u) => {
+        const r = await fetch(u, { headers, signal: AbortSignal.timeout(20000), redirect: 'follow' });
+        if (!r.ok) throw new Error('YouTube HTTP ' + r.status);
+        return await r.text();
+      };
+      const extractData = (html) => {
+        const m = html.match(/var ytInitialData\s*=\s*/);
+        if (!m) return null;
+        let i = m.index + m[0].length;
+        if (html[i] !== '{') return null;
+        let depth = 0, inStr = false, esc2 = false;
+        for (let j = i; j < html.length; j++) {
+          const c = html[j];
+          if (inStr) { if (esc2) esc2 = false; else if (c === '\\') esc2 = true; else if (c === '"') inStr = false; }
+          else if (c === '"') inStr = true;
+          else if (c === '{') depth++;
+          else if (c === '}') { depth--; if (!depth) { try { return JSON.parse(html.slice(i, j + 1)); } catch (e) { return null; } } }
+        }
+        return null;
+      };
+      const textOf = (v) => {
+        if (!v) return '';
+        if (typeof v === 'string') return v;
+        if (v.simpleText) return v.simpleText;
+        if (Array.isArray(v.runs)) return v.runs.map(r => r.text || '').join('');
+        if (v.content) return v.content;
+        return '';
+      };
+      const found = { meta: null, header: null, about: null, videos: [] };
+      const walk = (o, depth) => {
+        if (!o || typeof o !== 'object' || depth > 40) return;
+        if (Array.isArray(o)) { for (const x of o) walk(x, depth + 1); return; }
+        if (o.channelMetadataRenderer && !found.meta) found.meta = o.channelMetadataRenderer;
+        if (o.c4TabbedHeaderRenderer && !found.header) found.header = o.c4TabbedHeaderRenderer;
+        if (o.pageHeaderRenderer && !found.header) found.header = o.pageHeaderRenderer;
+        if (o.channelAboutFullMetadataRenderer && !found.about) found.about = o.channelAboutFullMetadataRenderer;
+        if (o.aboutChannelRenderer && o.aboutChannelRenderer.metadata && o.aboutChannelRenderer.metadata.aboutChannelViewModel) found.about = o.aboutChannelRenderer.metadata.aboutChannelViewModel;
+        if (o.aboutChannelViewModel && o.aboutChannelViewModel.subscriberCountText) found.about = o.aboutChannelViewModel;
+        if (o.lockupViewModel && o.lockupViewModel.contentId && found.videos.length < 12 && !found.videos.some(v => v.id === o.lockupViewModel.contentId)) {
+          const lv = o.lockupViewModel;
+          const lm = (lv.metadata && lv.metadata.lockupMetadataViewModel) || {};
+          const rows = (lm.metadata && lm.metadata.contentMetadataViewModel && lm.metadata.contentMetadataViewModel.metadataRows) || [];
+          const parts = [];
+          rows.forEach(r => (r.metadataParts || []).forEach(pp => { if (pp.text && pp.text.content) parts.push(pp.text.content); }));
+          const srcs = (lv.contentImage && lv.contentImage.thumbnailViewModel && lv.contentImage.thumbnailViewModel.image && lv.contentImage.thumbnailViewModel.image.sources) || [];
+          found.videos.push({ id: lv.contentId, title: (lm.title && lm.title.content) || '', views: parts.find(x => /view/i.test(x)) || (parts[0] ? parts[0] + ' views' : ''), published: parts.find(x => /ago|streamed/i.test(x)) || '', thumbnail: (srcs.length ? srcs[srcs.length - 1].url : ('https://i.ytimg.com/vi/' + lv.contentId + '/hqdefault.jpg')), url: 'https://www.youtube.com/watch?v=' + lv.contentId });
+        }
+        const vr = o.videoRenderer || o.gridVideoRenderer;
+        if (vr && vr.videoId && found.videos.length < 12 && !found.videos.some(v => v.id === vr.videoId)) {
+          const th = vr.thumbnail && vr.thumbnail.thumbnails;
+          found.videos.push({ id: vr.videoId, title: textOf(vr.title), views: textOf(vr.viewCountText), published: textOf(vr.publishedTimeText), thumbnail: (th && th.length ? th[th.length - 1].url : ('https://i.ytimg.com/vi/' + vr.videoId + '/hqdefault.jpg')), url: 'https://www.youtube.com/watch?v=' + vr.videoId });
+        }
+        for (const k in o) walk(o[k], depth + 1);
+      };
+      const htmlMain = await fetchPage(base + '?hl=en');
+      const dataMain = extractData(htmlMain);
+      if (dataMain) walk(dataMain, 0);
+      // About page carries views / joined / country / full description.
+      try { const d2 = extractData(await fetchPage(base + '/about?hl=en')); if (d2) walk(d2, 0); } catch (e) {}
+      const meta = found.meta || {};
+      const hdr = found.header || {};
+      const about = found.about || {};
+      const name = meta.title || textOf(hdr.title) || '';
+      if (!name && !meta.channelId) return sendJSON(res, 502, { ok: false, error: 'ទាញទិន្នន័យ Channel ពី YouTube មិនបានឥឡូវនេះ សាកម្តងទៀត' });
+      const avatarThumbs = (meta.avatar && meta.avatar.thumbnails) || (hdr.avatar && hdr.avatar.thumbnails) || [];
+      const bannerThumbs = (hdr.banner && hdr.banner.thumbnails) || [];
+      // pageHeaderRenderer shape: content.pageHeaderViewModel.*
+      let phSubs = '', phVideos = '', phHandle = '', phDesc = '', phAvatar = '', phBanner = '';
+      try {
+        const vm = hdr.content && hdr.content.pageHeaderViewModel;
+        if (vm) {
+          const rows = (vm.metadata && vm.metadata.contentMetadataViewModel && vm.metadata.contentMetadataViewModel.metadataRows) || [];
+          const parts = [];
+          rows.forEach(r => (r.metadataParts || []).forEach(p => { if (p.text && p.text.content) parts.push(p.text.content); }));
+          phHandle = parts.find(p => p.startsWith('@')) || '';
+          phSubs = parts.find(p => /subscriber/i.test(p)) || '';
+          phVideos = parts.find(p => /video/i.test(p)) || '';
+          phDesc = (vm.description && vm.description.descriptionPreviewViewModel && vm.description.descriptionPreviewViewModel.description && vm.description.descriptionPreviewViewModel.description.content) || '';
+          const img = vm.image && vm.image.decoratedAvatarViewModel && vm.image.decoratedAvatarViewModel.avatar && vm.image.decoratedAvatarViewModel.avatar.avatarViewModel && vm.image.decoratedAvatarViewModel.avatar.avatarViewModel.image;
+          if (img && img.sources && img.sources.length) phAvatar = img.sources[img.sources.length - 1].url;
+          const bn = vm.banner && vm.banner.imageBannerViewModel && vm.banner.imageBannerViewModel.image;
+          if (bn && bn.sources && bn.sources.length) phBanner = bn.sources[bn.sources.length - 1].url;
+        }
+      } catch (e) {}
+      const out = {
+        ok: true,
+        channel: {
+          name,
+          handle: phHandle || (handle ? '@' + handle : ''),
+          channelId: meta.externalId || meta.channelId || about.channelId || channelId || '',
+          subscribers: textOf(hdr.subscriberCountText) || phSubs || textOf(about.subscriberCountText) || '',
+          videos: textOf(hdr.videosCountText) || phVideos || textOf(about.videoCountText) || '',
+          views: textOf(about.viewCountText) || textOf(about.viewsCountText) || '',
+          description: meta.description || phDesc || textOf(about.description) || '',
+          keywords: meta.keywords || '',
+          avatar: phAvatar || (avatarThumbs.length ? avatarThumbs[avatarThumbs.length - 1].url : ''),
+          banner: phBanner || (bannerThumbs.length ? bannerThumbs[bannerThumbs.length - 1].url : ''),
+          country: textOf(about.country) || textOf(about.countryText) || '',
+          joined: textOf(about.joinedDateText) || '',
+          url: base,
+          latestVideos: found.videos.slice(0, 8),
+          fetchedAt: new Date().toISOString(),
+        },
+      };
+      cache.set(cacheKey, { at: Date.now(), data: out });
+      return sendJSON(res, 200, out);
+    } catch (e) {
+      return sendJSON(res, 502, { ok: false, error: 'ទាញទិន្នន័យ Channel មិនបាន៖ ' + String(e && e.message || e).slice(0, 120) });
+    }
+  }
   // ---- AI Auto Lyrics Generator (OpenRouter Free API) ----
   // POST /api/gen/lyrics — {email, title, language, voice} → {ok:true, lyrics, model, aiLyr}
   // The user only enters a Title; the AI writes complete lyrics
