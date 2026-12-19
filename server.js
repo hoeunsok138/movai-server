@@ -10744,7 +10744,7 @@ async function apiRoute(req, res, urlPath) {
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
-    const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
+    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && !u.banned && token && u.tokenHash === mcHash(token)){u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
@@ -10834,7 +10834,7 @@ async function apiRoute(req, res, urlPath) {
         while (Object.values(data.users).some((u) => u.code === code));
         const token = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
-        data.users[id] = { id, code, name, gender, age, avatar, bio: '', tokenHash: mcHash(token), friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
+        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
         Object.assign(data.users[id], { lastIp: mcIp(), loginCount: 1 }, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'register', userId: id, name });
@@ -10891,7 +10891,7 @@ async function apiRoute(req, res, urlPath) {
           users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
           friends: mcFriends(data, me.id).map((u) => u.id),
           requestsIn: (me.requestsIn || []).map((rid) => mcPub(data.users[rid])).filter(Boolean),
-          requestsOut: me.requestsOut || [],
+          requestsOut: me.requestsOut || [], helloCounts: (()=>{const h={};for(const m of data.messages){if(m&&m.from===me.id)h[m.to]=(h[m.to]||0)+1}return h})(),
           messages: msgs, stories,
           myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length,
           storyLimit: mcPremium(me) ? null : 5,
@@ -10918,6 +10918,7 @@ async function apiRoute(req, res, urlPath) {
         if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
         const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
         if (body.bio !== undefined) me.bio = mcClean(body.bio, 160);
+        if (body.interests !== undefined) me.interests = mcInterests(body.interests);
         if (body.premiumTheme !== undefined) {
           const pt = ['default', 'gold', 'cyan', 'rose'].includes(body.premiumTheme) ? body.premiumTheme : 'default';
           if (pt !== 'default' && !mcPremium(me)) return sendJSON(res, 200, { ok: false, error: 'Theme នេះសម្រាប់ Premium ♛ · Premium theme only', needPremium: true });
@@ -11014,9 +11015,15 @@ async function apiRoute(req, res, urlPath) {
         const other = data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
         const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
-        if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'ត្រូវ Add Friend សិន ទើបឆាតបាន' });
-        if (!mcRate('msg:' + me.id, mcSt.rate.msgPerMin, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
         const kind = ['text', 'voice', 'image', 'video', 'sticker', 'music', 'file', 'location', 'contact'].includes(body.kind) ? body.kind : 'text';
+        if (!isFriend) {
+          /* Hello before friend (owner 2026-12-19): only 2 messages
+             (text/image/sticker) until the other accepts Add Friend. */
+          const helloSent = data.messages.filter((m) => m && m.from === me.id && m.to === other.id).length;
+          if (!['text','image','sticker'].includes(kind)) return sendJSON(res, 200, { ok: false, error: '👋 មុនជាមិត្តផ្ញើបានតែអក្សរ រូបភាព Sticker — ទទួល Add Friend សិនទើបផ្ញើបានទាំងអស់', needFriend: true, helloSent, helloLimit: 2 });
+          if (helloSent >= 2) return sendJSON(res, 200, { ok: false, error: '👋 ផ្ញើ Hi បាន 2 ដងហើយ — រង់ចាំគេទទួល Add Friend សិន ទើបឆាតបានពេញលេញ', needFriend: true, helloSent, helloLimit: 2 });
+        }
+        if (!mcRate('msg:' + me.id, mcSt.rate.msgPerMin, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
         const text = mcClean(body.text, 4000);
         let url = '';
         if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
