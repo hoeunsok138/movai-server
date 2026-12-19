@@ -10847,7 +10847,16 @@ async function apiRoute(req, res, urlPath) {
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
         const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-600);
-        const stories = data.stories.map((s) => ({ id: s.id, userId: s.userId, kind: s.kind, url: s.url, caption: s.caption || '', at: s.at, user: mcPub(data.users[s.userId]) })).filter((s) => s.user);
+        const stories = data.stories.map((s) => {
+          const views = Array.isArray(s.views) ? s.views : [];
+          const likes = Array.isArray(s.likes) ? s.likes : [];
+          const out = { id: s.id, userId: s.userId, kind: s.kind, url: s.url, caption: s.caption || '', at: s.at, user: mcPub(data.users[s.userId]), viewCount: views.length, likeCount: likes.length, likedByMe: likes.some((x) => x && x.userId === me.id) };
+          if (s.userId === me.id) {
+            out.viewers = views.map((x) => ({ user: mcPub(data.users[x.userId]), at: x.at, liked: likes.some((y) => y && y.userId === x.userId) })).filter((x) => x.user).sort((a, b) => b.at - a.at);
+            out.likers = likes.map((x) => ({ user: mcPub(data.users[x.userId]), at: x.at })).filter((x) => x.user).sort((a, b) => b.at - a.at);
+          }
+          return out;
+        }).filter((s) => s.user);
         mcSave();
         return sendJSON(res, 200, {
           ok: true, now: Date.now(), me: mcPub(me),
@@ -11021,10 +11030,35 @@ async function apiRoute(req, res, urlPath) {
           ? await cloudinaryStoreImage('data:' + mime + ';base64,' + b64, pub)
           : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
         if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផុស Story មិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
-        const story = { id: 'ms_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), userId: me.id, kind, url: stored.url, caption: mcClean(body.caption, 200), at: Date.now() };
+        const story = { id: 'ms_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), userId: me.id, kind, url: stored.url, caption: mcClean(body.caption, 200), at: Date.now(), views: [], likes: [] };
         data.stories.push(story);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, story, leftToday: mcPremium(me) ? null : 5 - mineToday - 1 });
+      }
+
+      if (req.method === 'POST' && (urlPath === '/api/movchat/story-view' || urlPath === '/api/movchat/story-like')) {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const story = data.stories.find((x) => x && x.id === String((body && body.storyId) || ''));
+        if (!story || Date.now() - story.at >= 24 * 3600 * 1000) return sendJSON(res, 200, { ok: false, error: 'Story នេះផុតកំណត់ហើយ' });
+        if (!Array.isArray(story.views)) story.views = [];
+        if (!Array.isArray(story.likes)) story.likes = [];
+        if (urlPath.endsWith('story-view')) {
+          if (story.userId !== me.id && !story.views.some((x) => x && x.userId === me.id)) story.views.push({ userId: me.id, at: Date.now() });
+        } else {
+          if (story.userId === me.id) return sendJSON(res, 200, { ok: false, error: 'ម្ចាស់មើលអ្នក Like បាន មិនបាច់ Like ខ្លួនឯងទេ' });
+          if (!story.views.some((x) => x && x.userId === me.id)) story.views.push({ userId: me.id, at: Date.now() });
+          const ix = story.likes.findIndex((x) => x && x.userId === me.id);
+          if (ix >= 0) story.likes.splice(ix, 1); else story.likes.push({ userId: me.id, at: Date.now() });
+        }
+        me.lastSeen = Date.now(); await mcSave();
+        const out = { ok: true, storyId: story.id, viewCount: story.views.length, likeCount: story.likes.length, likedByMe: story.likes.some((x) => x.userId === me.id) };
+        if (story.userId === me.id) {
+          out.viewers = story.views.map((x) => ({ user: mcPub(data.users[x.userId]), at: x.at, liked: story.likes.some((y) => y.userId === x.userId) })).filter((x) => x.user).sort((a, b) => b.at - a.at);
+          out.likers = story.likes.map((x) => ({ user: mcPub(data.users[x.userId]), at: x.at })).filter((x) => x.user).sort((a, b) => b.at - a.at);
+        }
+        return sendJSON(res, 200, out);
       }
 
       // MovChat Premium $2.99/30 days: KHQR receipt -> purchase-request
