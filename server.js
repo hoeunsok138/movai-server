@@ -11344,6 +11344,165 @@ async function apiRoute(req, res, urlPath) {
       }
 
 
+      // ---- MovChat LIVE rooms (Oun 2026-12-20, Bigo-style): center +
+      // opens Live. Host + 8 guest seats, mic/cam, room chat, gifts
+      // (coins -> host diamonds), PK battle. Real WebRTC mesh: server
+      // only relays offer/answer/ICE signals between room members.
+      // Rooms are ephemeral (in-memory); coins/diamonds persist on user.
+      const mcLive = globalThis.__movchatLive || (globalThis.__movchatLive = { rooms: {}, seq: Date.now(), signals: [] });
+      const MC_GIFTS = { rose: { icon: '🌹', name: 'Rose', coins: 1 }, heart: { icon: '❤️', name: 'Heart', coins: 5 }, star: { icon: '⭐', name: 'Star', coins: 10 }, crown: { icon: '👑', name: 'Crown', coins: 50 }, rocket: { icon: '🚀', name: 'Rocket', coins: 100 }, castle: { icon: '🏰', name: 'Castle', coins: 500 } };
+      const mcCoins = (u) => { if (!Number.isFinite(Number(u.liveCoins))) u.liveCoins = 500; return Number(u.liveCoins); };
+      const mcLivePrune = () => {
+        const now = Date.now();
+        for (const r of Object.values(mcLive.rooms)) {
+          for (const [uid, m] of Object.entries(r.members)) if (now - m.lastSeen > 25000) { delete r.members[uid]; r.seats = r.seats.map((s) => s === uid ? null : s); r.requests = r.requests.filter((x) => x !== uid); }
+          if (!r.members[r.hostId] && now - r.hostSeen > 30000) delete mcLive.rooms[r.id];
+          else if (r.pk && r.pk.active && now > r.pk.endsAt) { r.pk.active = false; r.chat.push({ id: 'c' + now.toString(36), from: '', name: 'PK', text: '🏆 PK ចប់! ' + (r.pk.scoreA === r.pk.scoreB ? 'ស្មើគ្នា' : ((r.pk.scoreA > r.pk.scoreB ? r.pk.nameA : r.pk.nameB) + ' ឈ្នះ')) + ' (' + r.pk.scoreA + ' : ' + r.pk.scoreB + ')', at: now, sys: 1 }); }
+        }
+        mcLive.signals = mcLive.signals.filter((x) => now - x.at < 90000).slice(-600);
+      };
+      const mcLivePub = (r) => ({
+        id: r.id, hostId: r.hostId, title: r.title, mode: r.mode, startedAt: r.startedAt,
+        seats: r.seats, requests: r.requests, giftsTotal: r.giftsTotal, pk: r.pk,
+        members: Object.entries(r.members).map(([uid, m]) => { const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId }; }),
+        chat: r.chat.slice(-60),
+      });
+      const mcLiveRoomOf = (uid) => Object.values(mcLive.rooms).find((r) => r.members[uid]) || null;
+      if (req.method === 'GET' && urlPath === '/api/movchat/live/list') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        mcLivePrune();
+        const rooms = Object.values(mcLive.rooms).map((r) => { const h = data.users[r.hostId]; return { id: r.id, hostId: r.hostId, hostName: h ? h.name : 'MovChat', hostAvatar: h ? (h.avatar || '') : '', title: r.title, mode: r.mode, viewers: Object.keys(r.members).length, startedAt: r.startedAt }; }).sort((a, b) => b.viewers - a.viewers);
+        return sendJSON(res, 200, { ok: true, now: Date.now(), rooms, coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0, gifts: MC_GIFTS });
+      }
+      if (req.method === 'GET' && urlPath === '/api/movchat/live/state') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        mcLivePrune();
+        const r = mcLive.rooms[String(q.get('roomId') || '')];
+        if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
+        r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
+        let since = Number(q.get('since') || 0); if (!(since >= 0) || since > mcLive.seq) since = 0;
+        const sigs = mcLive.signals.filter((x) => x.roomId === r.id && x.to === me.id && x.seq > since).slice(0, 200);
+        return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), signals: sigs, nextSeq: sigs.length ? sigs[sigs.length - 1].seq : mcLive.seq, coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0 });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/live/signal') {
+        const body = await readJSONBody(req, 256 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        mcLivePrune();
+        const r = mcLive.rooms[String((body && body.roomId) || '')];
+        const to = String((body && body.to) || '');
+        if (!me || !r || !r.members[me.id] || !r.members[to] || to === me.id) return sendJSON(res, 200, { ok: false, error: 'បន្ទប់ Live មិនត្រឹមត្រូវទេ' });
+        const type = ['offer', 'answer', 'ice'].includes(body.type) ? body.type : '';
+        if (!type) return sendJSON(res, 200, { ok: false, error: 'Signal មិនត្រឹមត្រូវទេ' });
+        mcLive.seq = Math.max(Date.now(), mcLive.seq + 1);
+        mcLive.signals.push({ seq: mcLive.seq, roomId: r.id, from: me.id, to, type, data: body.data || null, at: Date.now() });
+        return sendJSON(res, 200, { ok: true, seq: mcLive.seq });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/live') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        mcLivePrune();
+        const act = String((body && body.action) || '');
+        const sysChat = (r, text) => { r.chat.push({ id: 'c' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
+        if (act === 'create') {
+          const old = mcLiveRoomOf(me.id); if (old) { delete old.members[me.id]; old.seats = old.seats.map((s) => s === me.id ? null : s); if (old.hostId === me.id) delete mcLive.rooms[old.id]; }
+          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), hostId: me.id, title: mcClean(body.title, 80) || ('Live របស់ ' + me.name), mode: body.mode === 'audio' ? 'audio' : 'video', startedAt: Date.now(), hostSeen: Date.now(), seats: [me.id, null, null, null, null, null, null, null, null], requests: [], members: {}, chat: [], giftsTotal: 0, pk: null };
+          r.members[me.id] = { lastSeen: Date.now(), mic: true, cam: r.mode === 'video' };
+          mcLive.rooms[r.id] = r; sysChat(r, '🔴 ' + me.name + ' ចាប់ផ្តើម Live ហើយ!');
+          return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0, gifts: MC_GIFTS });
+        }
+        const r = mcLive.rooms[String((body && body.roomId) || '')];
+        if (!r) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
+        if (act === 'join') {
+          if (!r.members[me.id]) { r.members[me.id] = { lastSeen: Date.now(), mic: false, cam: false }; sysChat(r, '👋 ' + me.name + ' ចូលបន្ទប់'); }
+          else r.members[me.id].lastSeen = Date.now();
+          return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0, gifts: MC_GIFTS });
+        }
+        if (!r.members[me.id]) return sendJSON(res, 200, { ok: false, error: 'សូមចូលបន្ទប់សិន' });
+        r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
+        const mySeat = r.seats.indexOf(me.id);
+        if (act === 'leave') {
+          delete r.members[me.id]; r.seats = r.seats.map((s) => s === me.id ? null : s); r.requests = r.requests.filter((x) => x !== me.id);
+          if (me.id === r.hostId) delete mcLive.rooms[r.id]; else sysChat(r, me.name + ' ចាកចេញ');
+          return sendJSON(res, 200, { ok: true, left: true });
+        }
+        if (act === 'end') {
+          if (me.id !== r.hostId) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ទើបបិទ Live បាន' });
+          delete mcLive.rooms[r.id];
+          return sendJSON(res, 200, { ok: true, left: true });
+        }
+        if (act === 'seat-request') {
+          if (mySeat >= 0) return sendJSON(res, 200, { ok: false, error: 'អ្នកអង្គុយលើកៅអីរួចហើយ' });
+          if (!r.seats.slice(1).includes(null)) return sendJSON(res, 200, { ok: false, error: 'កៅអីពេញអស់ហើយ' });
+          if (!r.requests.includes(me.id)) { r.requests.push(me.id); sysChat(r, '🎤 ' + me.name + ' សុំឡើងកៅអី'); }
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'seat-approve' || act === 'seat-decline' || act === 'seat-kick' || act === 'guest-mute') {
+          if (me.id !== r.hostId) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ទើបធ្វើបាន' });
+          const target = String(body.targetId || '');
+          r.requests = r.requests.filter((x) => x !== target);
+          if (act === 'seat-approve') {
+            const ix = r.seats.indexOf(null, 1);
+            if (ix < 0 || !r.members[target]) return sendJSON(res, 200, { ok: false, error: 'កៅអីពេញ ឬភ្ញៀវចេញហើយ' });
+            r.seats[ix] = target; r.members[target].mic = true; r.members[target].cam = r.mode === 'video';
+            sysChat(r, '🎤 ' + (data.users[target] ? data.users[target].name : '') + ' ឡើងកៅអីហើយ');
+          }
+          if (act === 'seat-kick') { r.seats = r.seats.map((s, i) => i > 0 && s === target ? null : s); if (r.members[target]) { r.members[target].mic = false; r.members[target].cam = false; } }
+          if (act === 'guest-mute' && r.members[target]) r.members[target].mic = false;
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'seat-leave') {
+          if (me.id === r.hostId) return sendJSON(res, 200, { ok: false, error: 'Host ចុចបិទ Live ដើម្បីចប់' });
+          r.seats = r.seats.map((s) => s === me.id ? null : s); r.members[me.id].mic = false; r.members[me.id].cam = false;
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'mic' || act === 'cam') {
+          if (mySeat < 0) return sendJSON(res, 200, { ok: false, error: 'ត្រូវអង្គុយលើកៅអីសិន ទើបបើក Mic/Camera បាន' });
+          r.members[me.id][act] = !!body.on;
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'chat') {
+          const text = mcClean(body.text, 300);
+          if (!text) return sendJSON(res, 200, { ok: false, error: 'សរសេរសារសិន' });
+          r.chat.push({ id: 'c' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), from: me.id, name: me.name, text, at: Date.now() });
+          if (r.chat.length > 120) r.chat = r.chat.slice(-120);
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'gift') {
+          const g = MC_GIFTS[String(body.giftId || '')];
+          const targetId = String(body.targetId || r.hostId);
+          const target = data.users[targetId];
+          if (!g || !target || !r.members[targetId]) return sendJSON(res, 200, { ok: false, error: 'អំណោយមិនត្រឹមត្រូវទេ' });
+          if (mcCoins(me) < g.coins) return sendJSON(res, 200, { ok: false, error: 'Coins មិនគ្រប់ទេ (មាន ' + mcCoins(me) + ' 🪙)' });
+          me.liveCoins = mcCoins(me) - g.coins;
+          target.liveDiamonds = (Number(target.liveDiamonds) || 0) + g.coins;
+          r.giftsTotal += g.coins;
+          if (r.pk && r.pk.active) { if (targetId === r.pk.a) r.pk.scoreA += g.coins; else if (targetId === r.pk.b) r.pk.scoreB += g.coins; }
+          sysChat(r, g.icon + ' ' + me.name + ' ផ្ញើ ' + g.name + ' (' + g.coins + ' 🪙) ឲ្យ ' + target.name);
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r), coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0 });
+        }
+        if (act === 'pk-start') {
+          if (me.id !== r.hostId) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ទើបចាប់ PK បាន' });
+          const guest = r.seats.slice(1).find((s) => s);
+          if (!guest) return sendJSON(res, 200, { ok: false, error: 'ត្រូវមានភ្ញៀវលើកៅអីសិន ទើប PK បាន' });
+          const mins = Math.max(1, Math.min(10, Number(body.minutes) || 3));
+          r.pk = { active: true, a: r.hostId, b: guest, nameA: me.name, nameB: data.users[guest] ? data.users[guest].name : 'Guest', scoreA: 0, scoreB: 0, endsAt: Date.now() + mins * 60000 };
+          sysChat(r, '⚔️ PK ចាប់ផ្តើម! ' + r.pk.nameA + ' VS ' + r.pk.nameB + ' (' + mins + ' នាទី) — ផ្ញើអំណោយឲ្យអ្នកណា ពិន្ទុឡើងខាងនោះ');
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'pk-stop') {
+          if (me.id !== r.hostId) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ទើបឈប់ PK បាន' });
+          if (r.pk) r.pk.active = false;
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+      }
+
       // ---- MovChat Admin (owner order 2026-12-19): panel inside the
       // existing MovAi Admin. Admin-key protected (same key). Overview =
       // stats + every user (no token/password hashes) + Premium/Storage
