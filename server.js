@@ -10720,8 +10720,10 @@ async function apiRoute(req, res, urlPath) {
     };
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0 } : null;
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash } : null;
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && token && u.tokenHash === mcHash(token)) ? u : null; };
+    const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
+    const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
     const mcClean = (s, n) => String(s || '').trim().slice(0, n);
     const mcFriends = (data, id) => Object.values(data.users).filter((u) => u.id !== id && Array.isArray(u.friends) && u.friends.includes(id) && Array.isArray(data.users[id].friends) && data.users[id].friends.includes(u.id));
@@ -10733,6 +10735,10 @@ async function apiRoute(req, res, urlPath) {
         const gender = ['male', 'female', 'other'].includes(body && body.gender) ? body.gender : '';
         const age = Math.floor(Number(body && body.age));
         if (!name || !gender || !(age >= 5 && age <= 120)) return sendJSON(res, 200, { ok: false, error: 'សូមបំពេញឈ្មោះ ភេទ និងអាយុឲ្យត្រឹមត្រូវ' });
+        const password = String((body && body.password) || '');
+        if (password.length < 4) return sendJSON(res, 200, { ok: false, error: 'Password ត្រូវមានយ៉ាងតិច 4 តួ' });
+        if (password !== String((body && body.password2) || '')) return sendJSON(res, 200, { ok: false, error: 'Password ទាំងពីរមិនដូចគ្នាទេ' });
+        if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase())) return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូម Sign in ឬដូរឈ្មោះ' });
         let avatar = '';
         const avB64 = String((body && body.avatarData) || '').replace(/\s/g, '');
         if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
@@ -10746,8 +10752,29 @@ async function apiRoute(req, res, urlPath) {
         const token = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
         data.users[id] = { id, code, name, gender, age, avatar, bio: '', tokenHash: mcHash(token), friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
+        mcPwSet(data.users[id], password);
         await mcSave();
         return sendJSON(res, 200, { ok: true, id, token, me: mcPub(data.users[id]) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/login') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const name = mcClean(body && body.name, 40);
+        const password = String((body && body.password) || '');
+        if (!name || password.length < 4) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ និង Password ឲ្យត្រឹមត្រូវ' });
+        const cands = Object.values(data.users).filter((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase());
+        if (!cands.length) return sendJSON(res, 200, { ok: false, error: 'រកឈ្មោះនេះមិនឃើញទេ សូមចុច Sign Up' });
+        let me = cands.find((u) => mcPwOk(u, password));
+        let setNow = false;
+        if (!me) {
+          // Existing account from before passwords: first Sign in sets it.
+          me = cands.find((u) => !u.pwHash);
+          if (!me) return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' });
+          mcPwSet(me, password); setNow = true;
+        }
+        const token = crypto.randomBytes(32).toString('hex');
+        me.tokenHash = mcHash(token); me.lastSeen = Date.now();
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), passwordSetNow: setNow });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/state') {
         const q = new URL(req.url, 'http://localhost').searchParams;
@@ -10788,6 +10815,13 @@ async function apiRoute(req, res, urlPath) {
         if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
           const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
           if (stored && stored.url) me.avatar = stored.url;
+        }
+        const newPassword = String(body.newPassword || '');
+        if (newPassword) {
+          if (newPassword.length < 4) return sendJSON(res, 200, { ok: false, error: 'Password ត្រូវមានយ៉ាងតិច 4 តួ' });
+          if (newPassword !== String(body.newPassword2 || '')) return sendJSON(res, 200, { ok: false, error: 'Password ទាំងពីរមិនដូចគ្នាទេ' });
+          if (me.pwHash && !mcPwOk(me, String(body.currentPassword || ''))) return sendJSON(res, 200, { ok: false, error: 'Password ចាស់មិនត្រឹមត្រូវទេ' });
+          mcPwSet(me, newPassword);
         }
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, me: mcPub(me) });
