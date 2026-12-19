@@ -11024,7 +11024,7 @@ async function apiRoute(req, res, urlPath) {
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
           url = stored.url;
         }
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: kind === 'voice' || kind === 'image' || kind === 'video' ? mcClean(body.caption, 500) : text, url, dur: Math.min(600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false };
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: kind === 'voice' || kind === 'image' || kind === 'video' ? mcClean(body.caption, 500) : text, url, dur: Math.min(600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false };
         data.messages.push(msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
@@ -11037,6 +11037,15 @@ async function apiRoute(req, res, urlPath) {
         data.messages.forEach((m) => { if (m && m.to === me.id && m.from === String(body.with || '')) m.read = true; });
         mcSave();
         return sendJSON(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/voice-listened') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
+        if (!m || m.kind !== 'voice' || m.to !== me.id) return sendJSON(res, 200, { ok: false });
+        if (!m.listened) { m.listened = true; m.listenedAt = Date.now(); m.read = true; await mcSave(); }
+        return sendJSON(res, 200, { ok: true, listened: true });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/delete-message') {
         const body = await readJSONBody(req, 64 * 1024);
