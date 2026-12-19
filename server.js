@@ -10994,6 +10994,19 @@ async function apiRoute(req, res, urlPath) {
     };
     try {
       const data = await mcLoad();
+      /* Owner profile photo set by Muse (Oun 2026-12-20: "តាំងរូបអត់បាន
+         អ្នកតាំងខ្លួនឯងទៅ" — he cannot set it, set it for him): owner
+         account MC-86N629 had empty avatar (HEIC upload never landed);
+         copy his existing MovChet account (MC-F4LGZC) profile photo to
+         the owner account once, persisted. Only when owner avatar is
+         empty — never overwrites a photo he sets later himself. */
+      try {
+        const _ownerU = Object.values(data.users).find((u) => u && MC_OWNER_CODES.includes(String(u.code || '')));
+        if (_ownerU && !_ownerU.avatar) {
+          const _srcU = Object.values(data.users).find((u) => u && u.code === 'MC-F4LGZC' && u.avatar);
+          if (_srcU) { _ownerU.avatar = _srcU.avatar; mcAudit(data, 'owner-avatar-set', _ownerU.name + ' (' + _ownerU.code + ') from MC-F4LGZC'); await mcSave(); }
+        }
+      } catch (e) {}
       const mcSt = mcSettings(data);
       if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
           !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login'].includes(urlPath)) {
@@ -12143,6 +12156,14 @@ async function apiRoute(req, res, urlPath) {
           mcAudit(data, act, target.name + ' (' + target.code + ')');
           await mcSave();
           return sendJSON(res, 200, { ok: true, action: act, userId: target.id, owner: mcIsOwner(target) });
+        }
+        if (act === 'set-avatar') {
+          const av = String((body && body.avatarUrl) || '').trim();
+          if (!/^https:\/\/res\.cloudinary\.com\/[^\s"'<>]+$/.test(av)) return sendJSON(res, 200, { ok: false, error: 'Avatar URL មិនត្រឹមត្រូវទេ' });
+          target.avatar = av;
+          mcAudit(data, 'set-avatar', target.name + ' (' + target.code + ')');
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, action: act, userId: target.id, avatar: target.avatar });
         }
         if (act === 'ban') {
           target.banned = true; target.bannedAt = Date.now(); mcAudit(data, 'ban', target.name + ' (' + target.code + ')');
