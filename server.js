@@ -10938,6 +10938,37 @@ async function apiRoute(req, res, urlPath) {
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, story, leftToday: 5 - mineToday - 1 });
       }
+
+      // WebRTC call signaling (voice + video): in-memory only for speed
+      // (no kv writes -> smooth, no lag), signals expire after 2 minutes.
+      const mcCalls = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: 0, signals: [] });
+      const mcPruneCalls = () => { const cut = Date.now() - 120000; mcCalls.signals = mcCalls.signals.filter((x) => x.at > cut).slice(-800); };
+      if (req.method === 'POST' && urlPath === '/api/movchat/call-signal') {
+        const body = await readJSONBody(req, 256 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        const other = data.users[String((body && body.to) || '')];
+        if (!me || !other || other.id === me.id) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
+        const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
+        if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'ត្រូវ Add Friend សិន ទើបខលបាន' });
+        const type = ['invite','answer','ice','reject','end','busy'].includes(body.type) ? body.type : '';
+        const callId = mcClean(body.callId, 80);
+        if (!type || !callId) return sendJSON(res, 200, { ok: false, error: 'Call មិនត្រឹមត្រូវទេ' });
+        mcPruneCalls();
+        const sig = { seq: ++mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
+        mcCalls.signals.push(sig);
+        me.lastSeen = Date.now();
+        return sendJSON(res, 200, { ok: true, seq: sig.seq });
+      }
+      if (req.method === 'GET' && urlPath === '/api/movchat/call-poll') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false });
+        mcPruneCalls();
+        const since = Number(q.get('since') || 0);
+        const mine = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since).slice(-60);
+        return sendJSON(res, 200, { ok: true, seq: mcCalls.seq, signals: mine });
+      }
+
       return sendJSON(res, 200, { ok: false, error: 'MovChat API: unknown endpoint' });
     } catch (e) {
       return sendJSON(res, 200, { ok: false, error: 'Server មានបញ្ហា — សូមព្យាយាមម្ដងទៀត' });
