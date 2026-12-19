@@ -10745,38 +10745,53 @@ async function apiRoute(req, res, urlPath) {
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
-    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameOf(u)==='free3d'?mcFreeFrameUntil(u):0 } : null;
+    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)) } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
        Old liveCoins = cards balance, liveDiamonds = received cards. */
-    const MC_CARD_PACKAGES = [1,2,5,10,20,50,69].map((usd) => ({ usd, cards: usd * 45 }));
+    /* Package bonus frames (Oun 2026-12-20): buying a card package also
+       grants a modern/powerful frame, stronger by package tier. Granted
+       together with the cards on Admin approve; timed 7/15/30 days. */
+    const MC_PACKAGE_FRAMES = [
+      { id:'pkg-neon', icon:'💠', name:'ស៊ុម Neon Modern', level:0, price:90, pkgUsd:1, pkgDays:7 },
+      { id:'pkg-pulse', icon:'🌀', name:'ស៊ុម Pulse Modern', level:0, price:135, pkgUsd:2, pkgDays:7 },
+      { id:'pkg-aurora', icon:'🌈', name:'ស៊ុម Aurora Power', level:0, price:270, pkgUsd:5, pkgDays:15 },
+      { id:'pkg-quantum', icon:'⚛️', name:'ស៊ុម Quantum Power', level:0, price:540, pkgUsd:10, pkgDays:30 },
+      { id:'pkg-titan', icon:'🛡️', name:'ស៊ុម Titan Premium', level:0, price:1080, pkgUsd:20, pkgDays:30 },
+      { id:'pkg-empire', icon:'🏰', name:'ស៊ុម Royal Empire', level:0, price:2160, pkgUsd:50, pkgDays:30 },
+      { id:'pkg-supreme-power', icon:'🔱', name:'ស៊ុម SUPREME POWER MAX', level:0, price:3105, pkgUsd:69, pkgDays:30 },
+    ];
+    const MC_PKG_FRAME_BY_USD = Object.fromEntries(MC_PACKAGE_FRAMES.map((f) => [f.pkgUsd, f]));
+    const MC_CARD_PACKAGES = [1,2,5,10,20,50,69].map((usd) => { const f = MC_PKG_FRAME_BY_USD[usd];
+      return { usd, cards: usd * 45, frame: { id: f.id, icon: f.icon, name: f.name, days: f.pkgDays } }; });
     /* 20 avatar frames by tier Lv.1-Lv.150 Max (Oun 2026-12-20, surpass
        Bigo): reaching the Lv unlocks free; or buy early with cards.
        Old 5 paid frames keep id+price, owners keep them. */
     const MC_FRAME_LIST = [
-      { id:'sprout', icon:'🌱', name:'ស៊ុមពន្លក Sprout', level:1, price:45 },
+      { id:'sprout', icon:'🌱', name:'ស៊ុមពន្លក Sprout', level:1, price:45, freeTrial:7 },
       { id:'bubble', icon:'🫧', name:'ស៊ុមពពុះ Bubble', level:8, price:60 },
-      { id:'star', icon:'⭐', name:'ស៊ុមផ្កាយ Star', level:16, price:75 },
+      { id:'star', icon:'⭐', name:'ស៊ុមផ្កាយ Star', level:16, price:75, freeTrial:7 },
       { id:'heart', icon:'💗', name:'ស៊ុមបេះដូង Heart', level:24, price:90 },
       { id:'gold', icon:'👑', name:'ស៊ុមមាស Gold', level:32, price:45 },
-      { id:'ocean', icon:'🌊', name:'ស៊ុមមហាសមុទ្រ Ocean', level:40, price:135 },
+      { id:'ocean', icon:'🌊', name:'ស៊ុមមហាសមុទ្រ Ocean', level:40, price:135, freeTrial:15 },
       { id:'fire', icon:'🔥', name:'ស៊ុមភ្លើង Fire', level:48, price:90 },
-      { id:'emerald', icon:'💚', name:'ស៊ុមត្បូង Emerald', level:56, price:180 },
+      { id:'emerald', icon:'💚', name:'ស៊ុមត្បូង Emerald', level:56, price:180, freeTrial:15 },
       { id:'diamond', icon:'💎', name:'ស៊ុមពេជ្រ Diamond', level:64, price:225 },
-      { id:'wings', icon:'🪽', name:'ស៊ុមស្លាប Wings', level:72, price:270 },
+      { id:'wings', icon:'🪽', name:'ស៊ុមស្លាប Wings', level:72, price:270, freeTrial:30 },
       { id:'crown', icon:'♛', name:'ស៊ុមម្កុដ Crown', level:80, price:450 },
       { id:'galaxy', icon:'🌌', name:'ស៊ុម Galaxy', level:88, price:900 },
       { id:'dragon', icon:'🐉', name:'ស៊ុមនាគ Dragon', level:96, price:990 },
       { id:'phoenix', icon:'🦅', name:'ស៊ុមហង្ស Phoenix', level:104, price:1080 },
-      { id:'crystal', icon:'🔮', name:'ស៊ុមគ្រីស្តាល់ Crystal', level:112, price:1170 },
+      { id:'crystal', icon:'🔮', name:'ស៊ុមគ្រីស្តាល់ Crystal', level:112, price:1170, freeTrial:30 },
       { id:'royal', icon:'⚜️', name:'ស៊ុមរាជវង្ស Royal', level:120, price:1260 },
       { id:'thunder', icon:'⚡', name:'ស៊ុមរន្ទះ Thunder', level:128, price:1350 },
       { id:'cosmic', icon:'☄️', name:'ស៊ុម Cosmic', level:136, price:1440 },
       { id:'legend', icon:'🏆', name:'ស៊ុម Legend', level:143, price:1620 },
       { id:'supreme', icon:'💠', name:'ស៊ុម Supreme MAX', level:150, price:2250 },
     ];
-    const MC_FRAMES = Object.fromEntries(MC_FRAME_LIST.map((f) => [f.id, f]));
+    const MC_ALL_FRAME_LIST = [...MC_FRAME_LIST, ...MC_PACKAGE_FRAMES];
+    const MC_FRAMES = Object.fromEntries(MC_ALL_FRAME_LIST.map((f) => [f.id, f]));
     const MC_FREE_FRAME = { id:'free3d', icon:'✨', name:'ស៊ុម 3D Free', level:1, price:0, freeDays:3 };
     /* Level Lv.1-Lv.150 Max. XP = heartsReceived*2 + giftsReceivedCards*5
        + giftsSentCards*3 + liveMinutes*10 + messagesSent*1.
@@ -10803,21 +10818,42 @@ async function apiRoute(req, res, urlPath) {
     const mcFreeFrameUntil = (u) => (u && Number(u.createdAt)) ? Number(u.createdAt) + 3 * 86400000 : 0;
     const mcFreeFrameActive = (u) => !!(u && Date.now() < mcFreeFrameUntil(u));
     const mcOwnedFrames = (u) => Array.isArray(u && u.ownedFrames) ? u.ownedFrames.filter((x) => MC_FRAMES[x]) : [];
+    /* Timed frame grants (Oun 2026-12-20): bought 7/15/30D, Free trial
+       7/15/30D claimed once, package bonus frames. frameGrants maps
+       frameId -> expiry ts. Lv-unlocked (and legacy bought) frames are
+       PERMANENT (អចិន្ត្រៃយ៍); timed grants auto-expire to previous/none. */
+    const mcFrameGrants = (u) => { const g = (u && u.frameGrants && typeof u.frameGrants === 'object') ? u.frameGrants : {};
+      const out = {}; for (const k of Object.keys(g)) if (MC_FRAMES[k] && Number(g[k]) > 0) out[k] = Number(g[k]); return out; };
+    const mcFrameGrantUntil = (u, fid) => Number(mcFrameGrants(u)[fid]) || 0;
+    const mcFrameFreeClaimed = (u) => Array.isArray(u && u.frameFreeClaimed) ? u.frameFreeClaimed.filter((x) => MC_FRAMES[x]) : [];
+    const mcFramePermanent = (u, fr) => !!fr && fr.id !== 'free3d' &&
+      (mcOwnedFrames(u).includes(fr.id) || (Number(fr.level) > 0 && mcLevelInfo(u).level >= fr.level));
     const mcCanEquip = (u, fr) => !!fr && (fr.id === 'free3d' ? mcFreeFrameActive(u)
-      : mcOwnedFrames(u).includes(fr.id) || mcLevelInfo(u).level >= fr.level);
+      : mcFramePermanent(u, fr) || mcFrameGrantUntil(u, fr.id) > Date.now());
+    const mcFrameExpiryOf = (u, fid) => { if (!u || !fid) return 0;
+      if (fid === 'free3d') return mcFreeFrameActive(u) ? mcFreeFrameUntil(u) : 0;
+      const fr = MC_FRAMES[fid]; if (!fr || mcFramePermanent(u, fr)) return 0;
+      const until = mcFrameGrantUntil(u, fid); return until > Date.now() ? until : 0; };
+    /* Duration price: 7D cheapest, 30D best value per day. */
+    const MC_FRAME_DAYS = [7, 15, 30];
+    const mcFramePrice = (fr, days) => Math.max(1, Math.ceil((Number(fr && fr.price) || 0) *
+      (days === 7 ? 0.35 : days === 15 ? 0.6 : 1)));
+    const mcEquipFrame = (u, fid) => { const cur = mcFrameOf(u);
+      if (cur && cur !== fid) { u.framePrev = cur; if (fid === 'free3d') u.frameBeforeFree = cur; }
+      u.avatarFrame = fid; u.frameOptOut = !fid; };
     /* Effective frame shown EVERYWHERE: equipped if still valid; expired
-       Free 3D falls back to previous owned frame; new account (<3 days)
-       with nothing equipped auto-wears Free 3D unless they took it off. */
+       timed/Free frame auto-unequips (server-side) back to the previous
+       valid frame, else Free 3D while active, else none. */
     const mcFrameOf = (u) => {
       if (!u) return '';
       const cur = String(u.avatarFrame || '');
-      if (cur === 'free3d') {
-        if (mcFreeFrameActive(u)) return 'free3d';
-        const prev = MC_FRAMES[String(u.frameBeforeFree || '')];
-        return prev && mcCanEquip(u, prev) ? prev.id : '';
+      if (cur === 'free3d' && mcFreeFrameActive(u)) return 'free3d';
+      if (cur && cur !== 'free3d' && MC_FRAMES[cur] && mcCanEquip(u, MC_FRAMES[cur])) return cur;
+      for (const prevId of [String(u.framePrev || ''), String(u.frameBeforeFree || '')]) {
+        if (prevId && prevId !== cur && prevId === 'free3d' && mcFreeFrameActive(u)) return 'free3d';
+        if (prevId && prevId !== cur && MC_FRAMES[prevId] && mcCanEquip(u, MC_FRAMES[prevId])) return prevId;
       }
-      if (cur && MC_FRAMES[cur] && mcCanEquip(u, MC_FRAMES[cur])) return cur;
-      if (!cur && !u.frameOptOut && mcFreeFrameActive(u)) return 'free3d';
+      if (!u.frameOptOut && mcFreeFrameActive(u)) return 'free3d';
       return '';
     };
     const mcCards = (u) => { if (!u) return 0; if (!Number.isFinite(Number(u.liveCoins))) u.liveCoins = 500; return Number(u.liveCoins); };
@@ -10827,12 +10863,21 @@ async function apiRoute(req, res, urlPath) {
       heartsReceived: Number(u && u.heartsReceived) || 0,
       buyRate: '45 កាត = $1', sellRate: '65 កាត = $0.50',
       packages: MC_CARD_PACKAGES,
-      frames: MC_FRAME_LIST.map((f) => Object.assign({}, f, {
-        owned: mcOwnedFrames(u).includes(f.id),
-        unlocked: mcLevelInfo(u).level >= f.level,
-        equipped: mcFrameOf(u) === f.id })),
+      frames: MC_ALL_FRAME_LIST.map((f) => { const perm = mcFramePermanent(u, f);
+        const until = perm ? 0 : mcFrameGrantUntil(u, f.id);
+        return Object.assign({}, f, {
+          owned: mcOwnedFrames(u).includes(f.id),
+          unlocked: Number(f.level) > 0 && mcLevelInfo(u).level >= f.level,
+          permanent: perm,
+          grantUntil: until > Date.now() ? until : 0,
+          grantMsLeft: Math.max(0, until - Date.now()),
+          freeTrial: Number(f.freeTrial) || 0,
+          freeClaimed: mcFrameFreeClaimed(u).includes(f.id),
+          durations: MC_FRAME_DAYS.map((days) => ({ days, price: mcFramePrice(f, days) })),
+          equipped: mcFrameOf(u) === f.id }); }),
       ownedFrames: mcOwnedFrames(u),
       avatarFrame: mcFrameOf(u),
+      frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)),
       level: mcLevelInfo(u),
       freeFrame: Object.assign({}, MC_FREE_FRAME, { active: mcFreeFrameActive(u),
         until: mcFreeFrameUntil(u), msLeft: Math.max(0, mcFreeFrameUntil(u) - Date.now()),
@@ -10935,7 +10980,7 @@ async function apiRoute(req, res, urlPath) {
         while (Object.values(data.users).some((u) => u.code === code));
         const token = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
-        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now };
+        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
         Object.assign(data.users[id], { lastIp: mcIp(), loginCount: 1 }, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'register', userId: id, name });
@@ -11024,9 +11069,8 @@ async function apiRoute(req, res, urlPath) {
         if (body.avatarFrame !== undefined) {
           const fr = String(body.avatarFrame || '');
           const frObj = fr === 'free3d' ? MC_FREE_FRAME : MC_FRAMES[fr];
-          if (fr && !mcCanEquip(me, frObj)) return sendJSON(res, 200, { ok: false, error: frObj ? ('ស៊ុមនេះបើកនៅ Lv.' + frObj.level + ' (អ្នក Lv.' + mcLevelInfo(me).level + ') ឬទិញ ' + frObj.price + ' កាតក្នុង Wallet 🖼️') : 'ស៊ុមរូបមិនត្រឹមត្រូវទេ', needFrame: true, needLevel: frObj ? frObj.level : 0 });
-          if (fr === 'free3d' && me.avatarFrame && me.avatarFrame !== 'free3d') me.frameBeforeFree = me.avatarFrame;
-          me.avatarFrame = fr; me.frameOptOut = !fr;
+          if (fr && !mcCanEquip(me, frObj)) return sendJSON(res, 200, { ok: false, error: frObj ? (frObj.pkgUsd ? ('ស៊ុមនេះបានពីកញ្ចប់ $' + frObj.pkgUsd + ' (' + frObj.pkgDays + ' ថ្ងៃ) ឬទិញ 7/15/30 ថ្ងៃក្នុង Wallet 🖼️') : ('ស៊ុមនេះបើកនៅ Lv.' + frObj.level + ' (អ្នក Lv.' + mcLevelInfo(me).level + ') ឬទិញ 7/15/30 ថ្ងៃក្នុង Wallet 🖼️')) : 'ស៊ុមរូបមិនត្រឹមត្រូវទេ', needFrame: true, needLevel: frObj ? frObj.level : 0 });
+          mcEquipFrame(me, fr);
         }
         if (body.premiumTheme !== undefined) {
           const pt = ['default', 'gold', 'cyan', 'rose'].includes(body.premiumTheme) ? body.premiumTheme : 'default';
@@ -11416,7 +11460,7 @@ async function apiRoute(req, res, urlPath) {
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         const reqs = await loadPurchaseRequests();
         const pend = reqs.filter((x) => x && x.kind === 'movchat-cards' && x.movchatUserId === me.id && x.status === 'pending')
-          .map((x) => ({ id: x.id, amount: x.amount, cards: x.cards, status: x.status, createdAt: x.createdAt }));
+          .map((x) => ({ id: x.id, amount: x.amount, cards: x.cards, status: x.status, createdAt: x.createdAt, frameId: x.frameId || '', frameName: x.frameName || '', frameDays: Number(x.frameDays) || 0 }));
         return sendJSON(res, 200, { ok: true, wallet: mcWallet(data, me), pendingOrders: pend });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/cards/request') {
@@ -11432,13 +11476,14 @@ async function apiRoute(req, res, urlPath) {
         const reqs = await loadPurchaseRequests();
         const nowIso = new Date().toISOString();
         const r = { id: newPurchaseId(), email, packageId: 'movchat-cards-' + pkg.usd, kind: 'movchat-cards', method: 'khqr',
-          plan: 'MovChat Cards ' + pkg.cards + ' កាត ($' + pkg.usd + ')', amount: pkg.usd, cards: pkg.cards,
+          plan: 'MovChat Cards ' + pkg.cards + ' កាត ($' + pkg.usd + ') + ' + pkg.frame.icon + ' ' + pkg.frame.name + ' ' + pkg.frame.days + ' ថ្ងៃ', amount: pkg.usd, cards: pkg.cards,
+          frameId: pkg.frame.id, frameName: pkg.frame.name, frameDays: pkg.frame.days,
           credits: 0, songCredits: 0, days: 0, movchatUserId: me.id, movchatCode: me.code, movchatName: me.name,
           receiptUrl, status: 'pending', createdAt: nowIso, updatedAt: nowIso };
         r.dupReceipt = reqs.some((x) => x.receiptUrl && x.receiptUrl === receiptUrl);
         reqs.push(r); await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
-        await addNotification('purchase-request', email, '🃏 សំណើទិញ MovChat Cards ' + pkg.cards + ' កាត', email + ' · MovChat ' + me.name + ' (' + me.code + ') ទិញ ' + pkg.cards + ' កាត តម្លៃ $' + pkg.usd + ' (45 កាត=$1, KHQR — មានវិក្កយបត្រ)', { extra: { pkg: r.packageId, pkgName: r.plan, priceText: '$' + pkg.usd, creditText: r.plan + ' · ' + me.name + ' ' + me.code, movchatCards: true, movchatUserId: me.id } });
-        return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status, cards: pkg.cards, amount: pkg.usd }, wallet: mcWallet(data, me) });
+        await addNotification('purchase-request', email, '🃏 សំណើទិញ MovChat Cards ' + pkg.cards + ' កាត', email + ' · MovChat ' + me.name + ' (' + me.code + ') ទិញ ' + pkg.cards + ' កាត តម្លៃ $' + pkg.usd + ' (45 កាត=$1 + ' + pkg.frame.name + ' ' + pkg.frame.days + ' ថ្ងៃ, KHQR — មានវិក្កយបត្រ)', { extra: { pkg: r.packageId, pkgName: r.plan, priceText: '$' + pkg.usd, creditText: r.plan + ' · ' + me.name + ' ' + me.code, movchatCards: true, movchatUserId: me.id } });
+        return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status, cards: pkg.cards, amount: pkg.usd, frame: pkg.frame }, wallet: mcWallet(data, me) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/wallet/withdraw') {
         const body = await readJSONBody(req, 64 * 1024);
@@ -11467,22 +11512,40 @@ async function apiRoute(req, res, urlPath) {
         const act2 = String((body && body.action) || 'buy');
         if (act2 === 'unequip') { me.avatarFrame = ''; me.frameOptOut = true; await mcSave(); return sendJSON(res, 200, { ok: true, wallet: mcWallet(data, me), me: mcPub(me) }); }
         if (!fr) return sendJSON(res, 200, { ok: false, error: 'ស៊ុមរូបមិនត្រឹមត្រូវទេ' });
-        if (!Array.isArray(me.ownedFrames)) me.ownedFrames = [];
+        if (!me.frameGrants || typeof me.frameGrants !== 'object') me.frameGrants = {};
+        if (!Array.isArray(me.frameFreeClaimed)) me.frameFreeClaimed = [];
         const lv = mcLevelInfo(me).level;
-        if (act2 === 'equip' && !mcCanEquip(me, fr)) {
-          return sendJSON(res, 200, { ok: false, locked: true, needLevel: fr.level, level: lv,
-            error: fr.id === 'free3d' ? 'ស៊ុម 3D Free អស់ 3 ថ្ងៃហើយ' : ('🔒 ស៊ុមនេះបើកនៅ Lv.' + fr.level + ' (អ្នក Lv.' + lv + ') — ឬទិញ ' + fr.price + ' កាត'),
-            wallet: mcWallet(data, me) });
+        const grantDays = (days) => { const base = Math.max(Date.now(), mcFrameGrantUntil(me, fr.id));
+          me.frameGrants[fr.id] = base + days * 86400000; return me.frameGrants[fr.id]; };
+        if (act2 === 'claim-free') {
+          const days = Number(fr.freeTrial) || 0;
+          if (!days) return sendJSON(res, 200, { ok: false, error: 'ស៊ុមនេះគ្មាន Free trial ទេ', wallet: mcWallet(data, me) });
+          if (me.frameFreeClaimed.includes(fr.id)) return sendJSON(res, 200, { ok: false, error: 'អ្នកបានទទួល Free ' + days + ' ថ្ងៃស៊ុមនេះរួចហើយ — ទទួលបានតែម្តងទេ', wallet: mcWallet(data, me) });
+          me.frameFreeClaimed.push(fr.id);
+          const until = grantDays(days); mcEquipFrame(me, fr.id); await mcSave();
+          return sendJSON(res, 200, { ok: true, frame: fr, charged: 0, freeDays: days, frameUntil: until, wallet: mcWallet(data, me), me: mcPub(me) });
         }
-        let charged = 0;
-        if (fr.id !== 'free3d' && !me.ownedFrames.includes(fr.id) && lv < fr.level) {
-          /* buy early before reaching its Lv */
-          if (mcCards(me) < fr.price) return sendJSON(res, 200, { ok: false, error: 'កាតមិនគ្រប់ទេ (ត្រូវ ' + fr.price + ' កាត, មាន ' + mcCards(me) + ') — ទិញកាតសិន 🃏', needCards: true, wallet: mcWallet(data, me) });
-          me.liveCoins = mcCards(me) - fr.price; charged = fr.price; me.ownedFrames.push(fr.id);
+        if (act2 === 'equip') {
+          if (!mcCanEquip(me, fr)) {
+            return sendJSON(res, 200, { ok: false, locked: true, needLevel: fr.level, level: lv,
+              error: fr.id === 'free3d' ? 'ស៊ុម 3D Free អស់ 3 ថ្ងៃហើយ'
+                : fr.pkgUsd ? ('🔒 ស៊ុមនេះបានពីកញ្ចប់ $' + fr.pkgUsd + ' (' + fr.pkgDays + ' ថ្ងៃ) ឬទិញ 7/15/30 ថ្ងៃ')
+                : ('🔒 ស៊ុមនេះបើកនៅ Lv.' + fr.level + ' (អ្នក Lv.' + lv + ') — ឬទិញ 7/15/30 ថ្ងៃ'),
+              wallet: mcWallet(data, me) });
+          }
+          mcEquipFrame(me, fr.id); await mcSave();
+          return sendJSON(res, 200, { ok: true, frame: fr, charged: 0, frameUntil: mcFrameExpiryOf(me, fr.id), wallet: mcWallet(data, me), me: mcPub(me) });
         }
-        if (fr.id === 'free3d' && me.avatarFrame && me.avatarFrame !== 'free3d') me.frameBeforeFree = me.avatarFrame;
-        me.avatarFrame = fr.id; me.frameOptOut = false; await mcSave();
-        return sendJSON(res, 200, { ok: true, frame: fr, charged, wallet: mcWallet(data, me), me: mcPub(me) });
+        /* buy / renew timed 7/15/30 days (default 30) */
+        if (fr.id === 'free3d') return sendJSON(res, 200, { ok: false, error: 'ស៊ុម 3D Free សម្រាប់គណនីថ្មី 3 ថ្ងៃប៉ុណ្ណោះ', wallet: mcWallet(data, me) });
+        if (mcFramePermanent(me, fr)) { mcEquipFrame(me, fr.id); await mcSave();
+          return sendJSON(res, 200, { ok: true, frame: fr, charged: 0, permanent: true, wallet: mcWallet(data, me), me: mcPub(me) }); }
+        const days = MC_FRAME_DAYS.includes(Number(body && body.days)) ? Number(body.days) : 30;
+        const price = mcFramePrice(fr, days);
+        if (mcCards(me) < price) return sendJSON(res, 200, { ok: false, error: 'កាតមិនគ្រប់ទេ (ត្រូវ ' + price + ' កាតសម្រាប់ ' + days + ' ថ្ងៃ, មាន ' + mcCards(me) + ') — ទិញកាតសិន 🃏', needCards: true, wallet: mcWallet(data, me) });
+        me.liveCoins = mcCards(me) - price;
+        const until = grantDays(days); mcEquipFrame(me, fr.id); await mcSave();
+        return sendJSON(res, 200, { ok: true, frame: fr, charged: price, days, frameUntil: until, wallet: mcWallet(data, me), me: mcPub(me) });
       }
 
       // WebRTC call signaling (voice + video): in-memory only for speed
@@ -11820,7 +11883,7 @@ async function apiRoute(req, res, urlPath) {
             files: files.filter((f) => f && f.userId === u.id).length,
             lastIp: u.lastIp || '', device: u.device || '', model: u.model || '', loginCount: Number(u.loginCount) || 0,
             reportsAgainst: data.reports.filter((r) => r && r.targetId === u.id && r.status === 'pending').length,
-            cards: mcCards(u), receivedCards: mcReceived(u), avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, heartsReceived: Number(u.heartsReceived) || 0,
+            cards: mcCards(u), receivedCards: mcReceived(u), avatarFrame: mcFrameOf(u), frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), frameName: mcFrameOf(u) === 'free3d' ? MC_FREE_FRAME.name : (MC_FRAMES[mcFrameOf(u)] ? MC_FRAMES[mcFrameOf(u)].name : ''), level: mcLevelInfo(u).level, heartsReceived: Number(u.heartsReceived) || 0,
           };
         }).sort((x, y) => (y.lastSeen || 0) - (x.lastSeen || 0));
         const reqs = await loadPurchaseRequests();
@@ -11833,7 +11896,7 @@ async function apiRoute(req, res, urlPath) {
             method: r.method || 'khqr', createdAt: r.createdAt || '', decidedAt: r.decidedAt || '',
             receiptUrl: r.receiptUrl || '', dupReceipt: !!r.dupReceipt,
             movchatUserId: r.movchatUserId || '', movchatName: r.movchatName || '',
-            movchatCode: r.movchatCode || '', storageGB: Number(r.storageGB) || 0, cards: Number(r.cards) || 0, plan: r.plan || '',
+            movchatCode: r.movchatCode || '', storageGB: Number(r.storageGB) || 0, cards: Number(r.cards) || 0, plan: r.plan || '', frameId: r.frameId || (MC_PKG_FRAME_BY_USD[Number(r.amount)] ? MC_PKG_FRAME_BY_USD[Number(r.amount)].id : ''), frameName: r.frameName || (MC_PKG_FRAME_BY_USD[Number(r.amount)] ? MC_PKG_FRAME_BY_USD[Number(r.amount)].name : ''), frameDays: Number(r.frameDays) || (MC_PKG_FRAME_BY_USD[Number(r.amount)] ? MC_PKG_FRAME_BY_USD[Number(r.amount)].pkgDays : 0),
           }));
         const today = mcDay();
         const stats = {
@@ -18028,13 +18091,31 @@ async function apiRoute(req, res, urlPath) {
         if (!mcUser || !grant) return sendJSON(res, 200, { ok: false, error: 'រកគណនី MovChat / កញ្ចប់កាតមិនឃើញទេ' });
         if (!Number.isFinite(Number(mcUser.liveCoins))) mcUser.liveCoins = 500;
         mcUser.liveCoins = Number(mcUser.liveCoins) + grant;
+        /* Package bonus frame granted together with the cards (Oun
+           2026-12-20): stronger frame by package tier, timed days,
+           stacks/extends if already owned, auto-equipped. */
+        const mcPkgFrames = { 1:['pkg-neon','ស៊ុម Neon Modern',7], 2:['pkg-pulse','ស៊ុម Pulse Modern',7],
+          5:['pkg-aurora','ស៊ុម Aurora Power',15], 10:['pkg-quantum','ស៊ុម Quantum Power',30],
+          20:['pkg-titan','ស៊ុម Titan Premium',30], 50:['pkg-empire','ស៊ុម Royal Empire',30],
+          69:['pkg-supreme-power','ស៊ុម SUPREME POWER MAX',30] };
+        const mcPf = mcPkgFrames[Number(r.amount)] || null;
+        let mcFrameUntil = 0;
+        if (mcPf) {
+          if (!mcUser.frameGrants || typeof mcUser.frameGrants !== 'object') mcUser.frameGrants = {};
+          const mcBase = Math.max(mcNow, Number(mcUser.frameGrants[mcPf[0]]) || 0);
+          mcFrameUntil = mcBase + mcPf[2] * 86400000;
+          mcUser.frameGrants[mcPf[0]] = mcFrameUntil;
+          if (mcUser.avatarFrame && mcUser.avatarFrame !== mcPf[0]) mcUser.framePrev = mcUser.avatarFrame;
+          mcUser.avatarFrame = mcPf[0]; mcUser.frameOptOut = false;
+          r.frameId = mcPf[0]; r.frameName = mcPf[1]; r.frameDays = mcPf[2]; r.frameUntil = mcFrameUntil;
+        }
         if (mcState2 && !mcState2.data) mcState2.data = mcDoc;
         await saveKvDoc('movchat', mcDoc, 'movchat.json');
         r.status = 'approved'; r.decidedAt = new Date(mcNow).toISOString(); r.updatedAt = r.decidedAt; r.cardsBalance = mcUser.liveCoins;
         await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
-        await addNotification('purchase-approved', r.email, '🃏 បានអនុម័ត · MovChat Cards approved', 'MovChat Cards ' + grant + ' កាត ($' + Number(r.amount).toFixed(2) + ') បានអនុម័ត — ' + (mcUser.name || '') + ' ទទួលបានកាតចូលគណនីហើយ', { extra: { movchatCards: true, movchatUserId: mcUser.id, decision: 'approved' } });
+        await addNotification('purchase-approved', r.email, '🃏 បានអនុម័ត · MovChat Cards approved', 'MovChat Cards ' + grant + ' កាត ($' + Number(r.amount).toFixed(2) + ') បានអនុម័ត — ' + (mcUser.name || '') + ' ទទួលបានកាតចូលគណនីហើយ' + (mcPf ? ' + 🖼️ ' + mcPf[1] + ' ' + mcPf[2] + ' ថ្ងៃ ពាក់ឲ្យស្រាប់' : ''), { extra: { movchatCards: true, movchatUserId: mcUser.id, decision: 'approved' } });
         await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
-        return sendJSON(res, 200, { ok: true, request: r, cards: mcUser.liveCoins });
+        return sendJSON(res, 200, { ok: true, request: r, cards: mcUser.liveCoins, frameId: r.frameId || '', frameUntil: mcFrameUntil });
       }
       if (r.kind === 'movchat-storage') {
         const msNow = Date.now();
