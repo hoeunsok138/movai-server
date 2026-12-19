@@ -10996,7 +10996,8 @@ async function apiRoute(req, res, urlPath) {
         const avB64 = String((body && body.avatarData) || '').replace(/\s/g, '');
         if (avB64) {
           if (!/^[A-Za-z0-9+/=]+$/.test(avB64) || avB64.length >= 8 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'រូប Profile មិនត្រឹមត្រូវ ឬធំពេក សូមជ្រើសរូបផ្សេង' });
-          const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
+          const avMime = ['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(String(body.avatarMime || '').toLowerCase()) ? String(body.avatarMime).toLowerCase() : 'image/jpeg';
+          const stored = await cloudinaryStoreImage('data:' + avMime + ';base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999), { format: 'jpg' });
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូប Profile មិនបានទេ សូមព្យាយាមម្ដងទៀត' });
           avatar = stored.url;
         }
@@ -11093,7 +11094,8 @@ async function apiRoute(req, res, urlPath) {
         const avB64 = String(body.avatarData || '').replace(/\s/g, '');
         if (avB64) {
           if (!/^[A-Za-z0-9+/=]+$/.test(avB64) || avB64.length >= 8 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'រូប Profile មិនត្រឹមត្រូវ ឬធំពេក សូមជ្រើសរូបផ្សេង' });
-          const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
+          const avMime = ['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(String(body.avatarMime || '').toLowerCase()) ? String(body.avatarMime).toLowerCase() : 'image/jpeg';
+          const stored = await cloudinaryStoreImage('data:' + avMime + ';base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999), { format: 'jpg' });
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូប Profile មិនបានទេ សូមព្យាយាមម្ដងទៀត' });
           me.avatar = stored.url;
         }
@@ -19812,7 +19814,7 @@ async function apiRoute(req, res, urlPath) {
   // Editor fetches as image_file_paths. Same account rotation +
   // serial queue as cloudinaryStoreSong. Returns {publicId, url} or
   // null when every account failed.
-  async function cloudinaryStoreImage(dataUri, publicId) {
+  async function cloudinaryStoreImage(dataUri, publicId, extraOpts) {
     const candidates = await cloudinaryCandidates();
     if (!candidates.length) return null;
     const rot = await loadCloudinaryRotation();
@@ -19827,7 +19829,7 @@ async function apiRoute(req, res, urlPath) {
         try {
           const c = cloudinaryConfigFor(a);
           if (!c) continue;
-          const res = await Promise.race([c.uploader.upload(dataUri, { resource_type: 'image', public_id: publicId, overwrite: false }), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 120000); })]);
+          const res = await Promise.race([c.uploader.upload(dataUri, Object.assign({ resource_type: 'image', public_id: publicId, overwrite: false }, extraOpts || {})), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 120000); })]);
           const url = res && res.secure_url;
           if (!url) continue;
           await saveCloudinaryRotation({ lastAccountId: a.id, updatedAt: new Date().toISOString() });
