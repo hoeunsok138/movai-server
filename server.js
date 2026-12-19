@@ -11500,6 +11500,36 @@ async function apiRoute(req, res, urlPath) {
       }
 
 
+      // ---- MovChat Rank leaderboard (Oun 2026-12-20: Rank Top 1,
+      // big Lv, many cards, numbered order). Real users only (Live bots
+      // are ephemeral room members, never in data.users). Tabs:
+      // lv = Level/XP, cards = cards received, hearts = hearts received.
+      // Owner Lv.150 MAX naturally Top 1 on the Lv tab. ----
+      if (req.method === 'GET' && urlPath === '/api/movchat/rank') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const tab = ['lv', 'cards', 'hearts'].includes(q.get('tab')) ? q.get('tab') : 'lv';
+        const rows = Object.values(data.users).filter((u) => u && !u.banned).map((u) => {
+          const li = mcLevelInfo(u);
+          return Object.assign(mcPub(u), {
+            xp: li.xp,
+            cardsReceived: Number(u.giftsReceivedTotal ?? u.liveDiamonds) || 0,
+            receivedCards: mcReceived(u),
+            heartsReceived: Number(u.heartsReceived) || 0,
+            isMe: u.id === me.id,
+          });
+        });
+        const key = tab === 'cards' ? 'cardsReceived' : tab === 'hearts' ? 'heartsReceived' : 'xp';
+        rows.sort((a, b) => (b[key] - a[key]) || (b.level - a.level) || (b.xp - a.xp) ||
+          (b.cardsReceived - a.cardsReceived) || (b.heartsReceived - a.heartsReceived) ||
+          String(a.name || '').localeCompare(String(b.name || '')));
+        rows.forEach((r, i) => { r.rank = i + 1; });
+        const mine = rows.find((r) => r.isMe) || null;
+        return sendJSON(res, 200, { ok: true, now: Date.now(), tab, total: rows.length,
+          top: rows.slice(0, 50), me: mine });
+      }
+
       // ---- MovChat Cards wallet: buy / withdraw / avatar frames ----
       if (req.method === 'GET' && urlPath === '/api/movchat/wallet/status') {
         const q = new URL(req.url, 'http://localhost').searchParams;
