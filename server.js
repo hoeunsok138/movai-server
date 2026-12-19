@@ -10765,10 +10765,13 @@ async function apiRoute(req, res, urlPath) {
     const MC_PKG_FRAME_BY_USD = Object.fromEntries(MC_PACKAGE_FRAMES.map((f) => [f.pkgUsd, f]));
     const MC_CARD_PACKAGES = [1,2,5,10,20,50,69].map((usd) => { const f = MC_PKG_FRAME_BY_USD[usd];
       return { usd, cards: usd * 45, frame: { id: f.id, icon: f.icon, name: f.name, days: f.pkgDays } }; });
-    /* 20 avatar frames by tier Lv.1-Lv.150 Max (Oun 2026-12-20, surpass
-       Bigo): reaching the Lv unlocks free; or buy early with cards.
-       Old 5 paid frames keep id+price, owners keep them. */
-    const MC_FRAME_LIST = [
+    /* 150 avatar frames, one per Lv.1-Lv.150 (Oun 2026-12-20: make
+       frames for EVERY level 1-150, escalating ornament/power, milestone
+       every 10 extra elaborate, Lv.150 SUPREME MAX most ornate).
+       Reaching the Lv unlocks permanent free; or buy early 7/15/30D.
+       Existing 20 frames keep id/level/price/freeTrial at their Lv so
+       owned/equipped frames map to their Lv frame unchanged. */
+    const MC_LEGACY_FRAMES = [
       { id:'sprout', icon:'🌱', name:'ស៊ុមពន្លក Sprout', level:1, price:45, freeTrial:7 },
       { id:'bubble', icon:'🫧', name:'ស៊ុមពពុះ Bubble', level:8, price:60 },
       { id:'star', icon:'⭐', name:'ស៊ុមផ្កាយ Star', level:16, price:75, freeTrial:7 },
@@ -10790,6 +10793,27 @@ async function apiRoute(req, res, urlPath) {
       { id:'legend', icon:'🏆', name:'ស៊ុម Legend', level:143, price:1620 },
       { id:'supreme', icon:'💠', name:'ស៊ុម Supreme MAX', level:150, price:2250 },
     ];
+    const MC_FRAME_THEMES = [
+      { icon:'🌱', name:'ពន្លក Leaf', motif:'leaf' }, { icon:'🫧', name:'ពពុះ Bubble', motif:'bubble' },
+      { icon:'⭐', name:'ផ្កាយ Star', motif:'star' }, { icon:'💗', name:'បេះដូង Heart', motif:'heart' },
+      { icon:'🌊', name:'រលក Wave', motif:'wave' }, { icon:'💚', name:'ត្បូង Emerald', motif:'gemleaf' },
+      { icon:'🔥', name:'ភ្លើង Flame', motif:'flame' }, { icon:'🪽', name:'ស្លាបគ្រីស្តាល់ Wings', motif:'wings' },
+      { icon:'⚡', name:'រន្ទះ Thunder', motif:'bolt' }, { icon:'👑', name:'ម្កុដ Crown', motif:'bigcrown' },
+      { icon:'🐉', name:'នាគ Dragon', motif:'dragon' }, { icon:'🦅', name:'ហង្ស Phoenix', motif:'phoenix' },
+      { icon:'🌌', name:'Galaxy', motif:'galaxy' }, { icon:'☄️', name:'Cosmic', motif:'cosmic' },
+      { icon:'💠', name:'Supreme', motif:'supreme' },
+    ];
+    const MC_FRAME_LIST = Array.from({ length: 150 }, (_, i) => {
+      const level = i + 1, tier = Math.ceil(level / 10), theme = MC_FRAME_THEMES[tier - 1];
+      const milestone = level % 10 === 0;
+      const legacy = MC_LEGACY_FRAMES.find((f) => f.level === level);
+      if (legacy) return Object.assign({}, legacy, { tier, motif: theme.motif, milestone });
+      const base = Math.round((35 + level * 14.5) / 5) * 5;
+      return { id: 'lv' + level, icon: theme.icon,
+        name: 'ស៊ុម' + theme.name + ' Lv.' + level + (milestone ? ' ពិសេស ✨' : ''),
+        level, tier, motif: theme.motif, milestone,
+        price: milestone ? Math.round(base * 1.2 / 5) * 5 : base };
+    });
     const MC_ALL_FRAME_LIST = [...MC_FRAME_LIST, ...MC_PACKAGE_FRAMES];
     const MC_FRAMES = Object.fromEntries(MC_ALL_FRAME_LIST.map((f) => [f.id, f]));
     const MC_FREE_FRAME = { id:'free3d', icon:'✨', name:'ស៊ុម 3D Free', level:1, price:0, freeDays:3 };
@@ -11602,7 +11626,7 @@ async function apiRoute(req, res, urlPath) {
          they do NOT add to host heartsReceived/XP. Host can toggle
          Bots ON/OFF + count 5/10/15/20 anytime. Default ON 10. ---- */
       const MC_BOT_NAMES = ['ដារ៉ា','សុភា','វិចិត្រ','ចន្ទ្រា','ពិសិដ្ឋ','ម៉ាលី','សំណាង','រតនា','កញ្ញា','បូរ៉ា','ស្រីនាង','ធារ៉ា','វណ្ណា','សុខា','លីដា','ប្រុសពេជ្រ','នីតា','ហេង','ចរិយា','សីហា','មរកត','ពេជ្ររតន៍','សុវណ្ណ','អារីយ៉ា'];
-      const MC_BOT_FRAMES = ['sprout','bubble','star','heart','ocean','emerald','wings','crystal','free3d','gold','diamond','galaxy',''];
+      const MC_BOT_FRAMES = ['sprout','bubble','star','heart','ocean','emerald','wings','crystal','free3d','gold','diamond','galaxy','lv10','lv20','lv30','lv40','lv50','lv60',''];
       const MC_BOT_LINES = ['សួស្តីបង 👋','ចូលស្តាប់ហើយ 🎧','បទនេះពិរោះណាស់ 🎵','សំឡេងច្បាស់ល្អ 🔊','Live នេះសប្បាយមែន 😍','ច្រៀងទៀតបង 🎤','ស្រឡាញ់បទនេះ ❤️','អ្នកមើលច្រើនហើយ 👏','ដាក់បទបន្ទាប់មកបង 🎶','អង្គុយស្តាប់ជាមួយគ្នា 😊','ពិរោះៗ 🔥','បេះដូងឲ្យបង ❤️❤️','ចូលមកមើលរាល់ដងហើយ','សូមបទចាស់មួយបង 🙏','សំឡេងបងល្អណាស់','រីករាយដែលបានចូលរួម 💜','ចាក់បទខ្មែរមកបង 🇰🇭','ស្តាប់មិនចេះធុញទេ 🎧','Live ល្អណាស់បង ⭐','ចុចបេះដូងឲ្យហើយ ❤️'];
       const mcBotIds = (r) => Object.keys(r.members).filter((id) => r.members[id] && r.members[id].bot);
       const mcBotChat = (r, text, sys) => { r.chat.push({ id: 'c' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
