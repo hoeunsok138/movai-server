@@ -10745,18 +10745,80 @@ async function apiRoute(req, res, urlPath) {
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
-    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: u.avatarFrame || '' } : null;
+    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameOf(u)==='free3d'?mcFreeFrameUntil(u):0 } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
        Old liveCoins = cards balance, liveDiamonds = received cards. */
     const MC_CARD_PACKAGES = [1,2,5,10,20,50,69].map((usd) => ({ usd, cards: usd * 45 }));
-    const MC_FRAMES = {
-      gold: { id:'gold', icon:'👑', name:'ស៊ុមមាស Gold', price:45 },
-      fire: { id:'fire', icon:'🔥', name:'ស៊ុមភ្លើង Fire', price:90 },
-      diamond: { id:'diamond', icon:'💎', name:'ស៊ុមពេជ្រ Diamond', price:225 },
-      crown: { id:'crown', icon:'♛', name:'ស៊ុមម្កុដ Crown', price:450 },
-      galaxy: { id:'galaxy', icon:'🌌', name:'ស៊ុម Galaxy', price:900 },
+    /* 20 avatar frames by tier Lv.1-Lv.150 Max (Oun 2026-12-20, surpass
+       Bigo): reaching the Lv unlocks free; or buy early with cards.
+       Old 5 paid frames keep id+price, owners keep them. */
+    const MC_FRAME_LIST = [
+      { id:'sprout', icon:'🌱', name:'ស៊ុមពន្លក Sprout', level:1, price:45 },
+      { id:'bubble', icon:'🫧', name:'ស៊ុមពពុះ Bubble', level:8, price:60 },
+      { id:'star', icon:'⭐', name:'ស៊ុមផ្កាយ Star', level:16, price:75 },
+      { id:'heart', icon:'💗', name:'ស៊ុមបេះដូង Heart', level:24, price:90 },
+      { id:'gold', icon:'👑', name:'ស៊ុមមាស Gold', level:32, price:45 },
+      { id:'ocean', icon:'🌊', name:'ស៊ុមមហាសមុទ្រ Ocean', level:40, price:135 },
+      { id:'fire', icon:'🔥', name:'ស៊ុមភ្លើង Fire', level:48, price:90 },
+      { id:'emerald', icon:'💚', name:'ស៊ុមត្បូង Emerald', level:56, price:180 },
+      { id:'diamond', icon:'💎', name:'ស៊ុមពេជ្រ Diamond', level:64, price:225 },
+      { id:'wings', icon:'🪽', name:'ស៊ុមស្លាប Wings', level:72, price:270 },
+      { id:'crown', icon:'♛', name:'ស៊ុមម្កុដ Crown', level:80, price:450 },
+      { id:'galaxy', icon:'🌌', name:'ស៊ុម Galaxy', level:88, price:900 },
+      { id:'dragon', icon:'🐉', name:'ស៊ុមនាគ Dragon', level:96, price:990 },
+      { id:'phoenix', icon:'🦅', name:'ស៊ុមហង្ស Phoenix', level:104, price:1080 },
+      { id:'crystal', icon:'🔮', name:'ស៊ុមគ្រីស្តាល់ Crystal', level:112, price:1170 },
+      { id:'royal', icon:'⚜️', name:'ស៊ុមរាជវង្ស Royal', level:120, price:1260 },
+      { id:'thunder', icon:'⚡', name:'ស៊ុមរន្ទះ Thunder', level:128, price:1350 },
+      { id:'cosmic', icon:'☄️', name:'ស៊ុម Cosmic', level:136, price:1440 },
+      { id:'legend', icon:'🏆', name:'ស៊ុម Legend', level:143, price:1620 },
+      { id:'supreme', icon:'💠', name:'ស៊ុម Supreme MAX', level:150, price:2250 },
+    ];
+    const MC_FRAMES = Object.fromEntries(MC_FRAME_LIST.map((f) => [f.id, f]));
+    const MC_FREE_FRAME = { id:'free3d', icon:'✨', name:'ស៊ុម 3D Free', level:1, price:0, freeDays:3 };
+    /* Level Lv.1-Lv.150 Max. XP = heartsReceived*2 + giftsReceivedCards*5
+       + giftsSentCards*3 + liveMinutes*10 + messagesSent*1.
+       XP to reach Lv.L = 50*(L-1)^2 (Lv.150 = 1,110,050 XP). */
+    const mcXp = (u) => !u ? 0 : Math.max(0,
+      (Number(u.heartsReceived) || 0) * 2 +
+      (Number(u.giftsReceivedTotal ?? u.liveDiamonds) || 0) * 5 +
+      (Number(u.giftsSentTotal) || 0) * 3 +
+      (Number(u.liveMinutes) || 0) * 10 +
+      (Number(u.messagesSent) || 0));
+    const mcLevelInfo = (u) => {
+      const xp = mcXp(u);
+      const level = Math.min(150, Math.floor(Math.sqrt(xp / 50)) + 1);
+      const xpCur = 50 * (level - 1) * (level - 1);
+      const xpNext = level >= 150 ? xpCur : 50 * level * level;
+      return { level, xp, xpCur, xpNext, max: level >= 150,
+        progress: level >= 150 ? 1 : Math.min(1, (xp - xpCur) / Math.max(1, xpNext - xpCur)),
+        heartsReceived: Number(u && u.heartsReceived) || 0,
+        giftsReceivedCards: Number(u && (u.giftsReceivedTotal ?? u.liveDiamonds)) || 0,
+        giftsSentCards: Number(u && u.giftsSentTotal) || 0,
+        liveMinutes: Number(u && u.liveMinutes) || 0,
+        messagesSent: Number(u && u.messagesSent) || 0 };
+    };
+    const mcFreeFrameUntil = (u) => (u && Number(u.createdAt)) ? Number(u.createdAt) + 3 * 86400000 : 0;
+    const mcFreeFrameActive = (u) => !!(u && Date.now() < mcFreeFrameUntil(u));
+    const mcOwnedFrames = (u) => Array.isArray(u && u.ownedFrames) ? u.ownedFrames.filter((x) => MC_FRAMES[x]) : [];
+    const mcCanEquip = (u, fr) => !!fr && (fr.id === 'free3d' ? mcFreeFrameActive(u)
+      : mcOwnedFrames(u).includes(fr.id) || mcLevelInfo(u).level >= fr.level);
+    /* Effective frame shown EVERYWHERE: equipped if still valid; expired
+       Free 3D falls back to previous owned frame; new account (<3 days)
+       with nothing equipped auto-wears Free 3D unless they took it off. */
+    const mcFrameOf = (u) => {
+      if (!u) return '';
+      const cur = String(u.avatarFrame || '');
+      if (cur === 'free3d') {
+        if (mcFreeFrameActive(u)) return 'free3d';
+        const prev = MC_FRAMES[String(u.frameBeforeFree || '')];
+        return prev && mcCanEquip(u, prev) ? prev.id : '';
+      }
+      if (cur && MC_FRAMES[cur] && mcCanEquip(u, MC_FRAMES[cur])) return cur;
+      if (!cur && !u.frameOptOut && mcFreeFrameActive(u)) return 'free3d';
+      return '';
     };
     const mcCards = (u) => { if (!u) return 0; if (!Number.isFinite(Number(u.liveCoins))) u.liveCoins = 500; return Number(u.liveCoins); };
     const mcReceived = (u) => u ? (Number(u.liveDiamonds) || 0) : 0;
@@ -10764,9 +10826,17 @@ async function apiRoute(req, res, urlPath) {
       cards: mcCards(u), receivedCards: mcReceived(u), coins: mcCards(u), diamonds: mcReceived(u),
       heartsReceived: Number(u && u.heartsReceived) || 0,
       buyRate: '45 កាត = $1', sellRate: '65 កាត = $0.50',
-      packages: MC_CARD_PACKAGES, frames: Object.values(MC_FRAMES),
-      ownedFrames: Array.isArray(u && u.ownedFrames) ? u.ownedFrames : [],
-      avatarFrame: (u && u.avatarFrame) || '',
+      packages: MC_CARD_PACKAGES,
+      frames: MC_FRAME_LIST.map((f) => Object.assign({}, f, {
+        owned: mcOwnedFrames(u).includes(f.id),
+        unlocked: mcLevelInfo(u).level >= f.level,
+        equipped: mcFrameOf(u) === f.id })),
+      ownedFrames: mcOwnedFrames(u),
+      avatarFrame: mcFrameOf(u),
+      level: mcLevelInfo(u),
+      freeFrame: Object.assign({}, MC_FREE_FRAME, { active: mcFreeFrameActive(u),
+        until: mcFreeFrameUntil(u), msLeft: Math.max(0, mcFreeFrameUntil(u) - Date.now()),
+        equipped: mcFrameOf(u) === 'free3d' }),
       withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).filter((w) => w && w.userId === u.id).slice(-30).reverse(),
     });
     /* Multi-session tokens (Oun 2026-12-20: kept logging out): signing in
@@ -10865,7 +10935,7 @@ async function apiRoute(req, res, urlPath) {
         while (Object.values(data.users).some((u) => u.code === code));
         const token = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
-        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], avatarFrame: '', heartsReceived: 0, lastSeen: now, createdAt: now };
+        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
         Object.assign(data.users[id], { lastIp: mcIp(), loginCount: 1 }, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'register', userId: id, name });
@@ -10953,8 +11023,10 @@ async function apiRoute(req, res, urlPath) {
         if (body.avatarEffect !== undefined) me.avatarEffect = ['none','glow','spin','sparkle','pulse','gold','float'].includes(body.avatarEffect) ? body.avatarEffect : 'none';
         if (body.avatarFrame !== undefined) {
           const fr = String(body.avatarFrame || '');
-          if (fr && !(Array.isArray(me.ownedFrames) && me.ownedFrames.includes(fr))) return sendJSON(res, 200, { ok: false, error: 'ស៊ុមរូបនេះមិនទាន់ទិញទេ — ទិញក្នុង Wallet សិន 🖼️', needFrame: true });
-          me.avatarFrame = fr;
+          const frObj = fr === 'free3d' ? MC_FREE_FRAME : MC_FRAMES[fr];
+          if (fr && !mcCanEquip(me, frObj)) return sendJSON(res, 200, { ok: false, error: frObj ? ('ស៊ុមនេះបើកនៅ Lv.' + frObj.level + ' (អ្នក Lv.' + mcLevelInfo(me).level + ') ឬទិញ ' + frObj.price + ' កាតក្នុង Wallet 🖼️') : 'ស៊ុមរូបមិនត្រឹមត្រូវទេ', needFrame: true, needLevel: frObj ? frObj.level : 0 });
+          if (fr === 'free3d' && me.avatarFrame && me.avatarFrame !== 'free3d') me.frameBeforeFree = me.avatarFrame;
+          me.avatarFrame = fr; me.frameOptOut = !fr;
         }
         if (body.premiumTheme !== undefined) {
           const pt = ['default', 'gold', 'cyan', 'rose'].includes(body.premiumTheme) ? body.premiumTheme : 'default';
@@ -11103,7 +11175,7 @@ async function apiRoute(req, res, urlPath) {
           url = stored.url;
         }
         const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false };
-        data.messages.push(msg);
+        data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, message: msg });
@@ -11390,17 +11462,27 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
-        const fr = MC_FRAMES[String((body && body.frameId) || '')];
+        const fid = String((body && body.frameId) || '');
+        const fr = fid === 'free3d' ? MC_FREE_FRAME : MC_FRAMES[fid];
         const act2 = String((body && body.action) || 'buy');
-        if (act2 === 'unequip') { me.avatarFrame = ''; await mcSave(); return sendJSON(res, 200, { ok: true, wallet: mcWallet(data, me), me: mcPub(me) }); }
+        if (act2 === 'unequip') { me.avatarFrame = ''; me.frameOptOut = true; await mcSave(); return sendJSON(res, 200, { ok: true, wallet: mcWallet(data, me), me: mcPub(me) }); }
         if (!fr) return sendJSON(res, 200, { ok: false, error: 'ស៊ុមរូបមិនត្រឹមត្រូវទេ' });
         if (!Array.isArray(me.ownedFrames)) me.ownedFrames = [];
-        if (!me.ownedFrames.includes(fr.id)) {
-          if (mcCards(me) < fr.price) return sendJSON(res, 200, { ok: false, error: 'កាតមិនគ្រប់ទេ (ត្រូវ ' + fr.price + ' កាត, មាន ' + mcCards(me) + ') — ទិញកាតសិន 🃏', needCards: true, wallet: mcWallet(data, me) });
-          me.liveCoins = mcCards(me) - fr.price; me.ownedFrames.push(fr.id);
+        const lv = mcLevelInfo(me).level;
+        if (act2 === 'equip' && !mcCanEquip(me, fr)) {
+          return sendJSON(res, 200, { ok: false, locked: true, needLevel: fr.level, level: lv,
+            error: fr.id === 'free3d' ? 'ស៊ុម 3D Free អស់ 3 ថ្ងៃហើយ' : ('🔒 ស៊ុមនេះបើកនៅ Lv.' + fr.level + ' (អ្នក Lv.' + lv + ') — ឬទិញ ' + fr.price + ' កាត'),
+            wallet: mcWallet(data, me) });
         }
-        me.avatarFrame = fr.id; await mcSave();
-        return sendJSON(res, 200, { ok: true, frame: fr, wallet: mcWallet(data, me), me: mcPub(me) });
+        let charged = 0;
+        if (fr.id !== 'free3d' && !me.ownedFrames.includes(fr.id) && lv < fr.level) {
+          /* buy early before reaching its Lv */
+          if (mcCards(me) < fr.price) return sendJSON(res, 200, { ok: false, error: 'កាតមិនគ្រប់ទេ (ត្រូវ ' + fr.price + ' កាត, មាន ' + mcCards(me) + ') — ទិញកាតសិន 🃏', needCards: true, wallet: mcWallet(data, me) });
+          me.liveCoins = mcCards(me) - fr.price; charged = fr.price; me.ownedFrames.push(fr.id);
+        }
+        if (fr.id === 'free3d' && me.avatarFrame && me.avatarFrame !== 'free3d') me.frameBeforeFree = me.avatarFrame;
+        me.avatarFrame = fr.id; me.frameOptOut = false; await mcSave();
+        return sendJSON(res, 200, { ok: true, frame: fr, charged, wallet: mcWallet(data, me), me: mcPub(me) });
       }
 
       // WebRTC call signaling (voice + video): in-memory only for speed
@@ -11460,7 +11542,7 @@ async function apiRoute(req, res, urlPath) {
       const mcLivePub = (r) => ({
         id: r.id, hostId: r.hostId, title: r.title, mode: r.mode, startedAt: r.startedAt,
         seats: r.seats, requests: r.requests, giftsTotal: r.giftsTotal, hearts: Number(r.hearts) || 0, pk: r.pk,
-        yt: r.yt || null, music: r.music || null, members: Object.entries(r.members).map(([uid, m]) => { const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), avatarFrame: u ? (u.avatarFrame || '') : '', mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId }; }),
+        yt: r.yt || null, music: r.music || null, members: Object.entries(r.members).map(([uid, m]) => { const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), avatarFrame: u ? mcFrameOf(u) : '', level: u ? mcLevelInfo(u).level : 1, mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId }; }),
         chat: r.chat.slice(-60),
       });
       const mcLiveRoomOf = (uid) => Object.values(mcLive.rooms).find((r) => r.members[uid]) || null;
@@ -11469,7 +11551,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, q.get('id'), q.get('token'));
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         mcLivePrune();
-        const rooms = Object.values(mcLive.rooms).map((r) => { const h = data.users[r.hostId]; return { id: r.id, hostId: r.hostId, hostName: h ? h.name : 'MovChat', hostAvatar: h ? (h.avatar || '') : '', title: r.title, mode: r.mode, viewers: Object.keys(r.members).length, startedAt: r.startedAt }; }).sort((a, b) => b.viewers - a.viewers);
+        const rooms = Object.values(mcLive.rooms).map((r) => { const h = data.users[r.hostId]; return { id: r.id, hostId: r.hostId, hostName: h ? h.name : 'MovChat', hostAvatar: h ? (h.avatar || '') : '', hostFrame: h ? mcFrameOf(h) : '', hostLevel: h ? mcLevelInfo(h).level : 1, title: r.title, mode: r.mode, viewers: Object.keys(r.members).length, startedAt: r.startedAt }; }).sort((a, b) => b.viewers - a.viewers);
         return sendJSON(res, 200, { ok: true, now: Date.now(), rooms, coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me), gifts: MC_GIFTS });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/live/state') {
@@ -11480,6 +11562,9 @@ async function apiRoute(req, res, urlPath) {
         const r = mcLive.rooms[String(q.get('roomId') || '')];
         if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
         r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
+        { const m0 = r.members[me.id]; if (!m0.xpAt) m0.xpAt = Date.now();
+          const mins = Math.floor((Date.now() - m0.xpAt) / 60000);
+          if (mins >= 1) { me.liveMinutes = (Number(me.liveMinutes) || 0) + mins; m0.xpAt += mins * 60000; mcSave(); } }
         let since = Number(q.get('since') || 0); if (!(since >= 0) || since > mcLive.seq) since = 0;
         const sigs = mcLive.signals.filter((x) => x.roomId === r.id && x.to === me.id && x.seq > since).slice(0, 200);
         return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), signals: sigs, nextSeq: sigs.length ? sigs[sigs.length - 1].seq : mcLive.seq, coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me) });
@@ -11615,6 +11700,8 @@ async function apiRoute(req, res, urlPath) {
           const cost = qty; /* 1 gift unit = 1 card */
           if (mcCards(me) < cost) return sendJSON(res, 200, { ok: false, needCards: true, error: 'កាតមិនគ្រប់ទេ (ត្រូវ ' + cost.toLocaleString() + ' កាត, មាន ' + mcCards(me).toLocaleString() + ' កាត) — ទិញកាតសិន 🃏', cards: mcCards(me), receivedCards: mcReceived(me) });
           me.liveCoins = mcCards(me) - cost;
+          me.giftsSentTotal = (Number(me.giftsSentTotal) || 0) + cost;
+          target.giftsReceivedTotal = (Number(target.giftsReceivedTotal ?? target.liveDiamonds) || 0) + cost;
           target.liveDiamonds = mcReceived(target) + cost;
           r.giftsTotal += cost;
           if (r.pk && r.pk.active) { if (targetId === r.pk.a) r.pk.scoreA += cost; else if (targetId === r.pk.b) r.pk.scoreB += cost; }
@@ -11733,7 +11820,7 @@ async function apiRoute(req, res, urlPath) {
             files: files.filter((f) => f && f.userId === u.id).length,
             lastIp: u.lastIp || '', device: u.device || '', model: u.model || '', loginCount: Number(u.loginCount) || 0,
             reportsAgainst: data.reports.filter((r) => r && r.targetId === u.id && r.status === 'pending').length,
-            cards: mcCards(u), receivedCards: mcReceived(u), avatarFrame: u.avatarFrame || '', heartsReceived: Number(u.heartsReceived) || 0,
+            cards: mcCards(u), receivedCards: mcReceived(u), avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, heartsReceived: Number(u.heartsReceived) || 0,
           };
         }).sort((x, y) => (y.lastSeen || 0) - (x.lastSeen || 0));
         const reqs = await loadPurchaseRequests();
