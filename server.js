@@ -11364,7 +11364,7 @@ async function apiRoute(req, res, urlPath) {
       const mcLivePub = (r) => ({
         id: r.id, hostId: r.hostId, title: r.title, mode: r.mode, startedAt: r.startedAt,
         seats: r.seats, requests: r.requests, giftsTotal: r.giftsTotal, pk: r.pk,
-        members: Object.entries(r.members).map(([uid, m]) => { const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId }; }),
+        yt: r.yt || null, members: Object.entries(r.members).map(([uid, m]) => { const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId }; }),
         chat: r.chat.slice(-60),
       });
       const mcLiveRoomOf = (uid) => Object.values(mcLive.rooms).find((r) => r.members[uid]) || null;
@@ -11410,7 +11410,7 @@ async function apiRoute(req, res, urlPath) {
         const sysChat = (r, text) => { r.chat.push({ id: 'c' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
         if (act === 'create') {
           const old = mcLiveRoomOf(me.id); if (old) { delete old.members[me.id]; old.seats = old.seats.map((s) => s === me.id ? null : s); if (old.hostId === me.id) delete mcLive.rooms[old.id]; }
-          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), hostId: me.id, title: mcClean(body.title, 80) || ('Live របស់ ' + me.name), mode: body.mode === 'audio' ? 'audio' : 'video', startedAt: Date.now(), hostSeen: Date.now(), seats: [me.id, null, null, null, null, null, null, null, null], requests: [], members: {}, chat: [], giftsTotal: 0, pk: null };
+          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), hostId: me.id, title: mcClean(body.title, 80) || ('Live របស់ ' + me.name), mode: body.mode === 'audio' ? 'audio' : 'video', startedAt: Date.now(), hostSeen: Date.now(), seats: [me.id].concat(Array(11).fill(null)), requests: [], members: {}, chat: [], giftsTotal: 0, pk: null };
           r.members[me.id] = { lastSeen: Date.now(), mic: true, cam: r.mode === 'video' };
           mcLive.rooms[r.id] = r; sysChat(r, '🔴 ' + me.name + ' ចាប់ផ្តើម Live ហើយ!');
           return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0, gifts: MC_GIFTS });
@@ -11485,6 +11485,21 @@ async function apiRoute(req, res, urlPath) {
           sysChat(r, g.icon + ' ' + me.name + ' ផ្ញើ ' + g.name + ' (' + g.coins + ' 🪙) ឲ្យ ' + target.name);
           await mcSave();
           return sendJSON(res, 200, { ok: true, room: mcLivePub(r), coins: mcCoins(me), diamonds: Number(me.liveDiamonds) || 0 });
+        }
+        if (act === 'yt-set') {
+          if (me.id !== r.hostId && mySeat < 0) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ឬអ្នកលើកៅអី ទើបដាក់ YouTube បាន' });
+          const vid = mcClean(body.videoId, 20).replace(/[^A-Za-z0-9_-]/g, '');
+          if (body.clear) { r.yt = null; sysChat(r, '📺 បិទ YouTube ហើយ'); return sendJSON(res, 200, { ok: true, room: mcLivePub(r) }); }
+          if (!vid || vid.length < 6) return sendJSON(res, 200, { ok: false, error: 'Link YouTube មិនត្រឹមត្រូវទេ' });
+          r.yt = { videoId: vid, playing: body.playing !== false, pos: Math.max(0, Number(body.pos) || 0), updatedAt: Date.now(), by: me.name };
+          sysChat(r, '📺 ' + me.name + ' ដាក់ YouTube ឲ្យមើលជាមួយគ្នា');
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+        }
+        if (act === 'yt-sync') {
+          if (!r.yt) return sendJSON(res, 200, { ok: false, error: 'មិនទាន់មាន YouTube ទេ' });
+          if (me.id !== r.hostId && mySeat < 0) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ឬអ្នកលើកៅអី ទើបបញ្ជា YouTube បាន' });
+          r.yt.playing = !!body.playing; r.yt.pos = Math.max(0, Number(body.pos) || 0); r.yt.updatedAt = Date.now();
+          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
         }
         if (act === 'pk-start') {
           if (me.id !== r.hostId) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ទើបចាប់ PK បាន' });
