@@ -10740,12 +10740,18 @@ async function apiRoute(req, res, urlPath) {
     };
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
-    const mcPremium = (u) => !!(u && Number(u.premiumUntil) > Date.now());
+    /* Owner account above all (Oun 2026-12-20: his account, Lv above
+       everyone, everything above everyone). Display privilege only:
+       Lv.150 MAX, SUPREME frame, PRO permanent, Owner badge, top
+       priority. Economy/withdraw untouched. Admin can set owner flag. */
+    const MC_OWNER_CODES = ['MC-86N629'];
+    const mcIsOwner = (u) => !!(u && (u.owner === true || MC_OWNER_CODES.includes(String(u.code || ''))));
+    const mcPremium = (u) => !!(u && (mcIsOwner(u) || Number(u.premiumUntil) > Date.now()));
     const MC_STORAGE_PLANS = { '10': { gb: 10, price: 4.99 }, '30': { gb: 30, price: 9.99 }, '50': { gb: 50, price: 14.99 }, '100': { gb: 100, price: 24.99 } };
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
-    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)) } : null;
+    const MC_INTERESTS=['music','movies','games','sports','food','travel','tech','fashion','cars','animals','nature','study','business','comedy','dance','photo']; const mcInterests=(v)=>Array.isArray(v)?[...new Set(v.filter(x=>MC_INTERESTS.includes(x)))].slice(0,8):[]; const mcIsNew=(u)=>!!(u&&Number(u.createdAt)&&Date.now()-Number(u.createdAt)<3*86400000); const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)) } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
@@ -10827,6 +10833,12 @@ async function apiRoute(req, res, urlPath) {
       (Number(u.liveMinutes) || 0) * 10 +
       (Number(u.messagesSent) || 0));
     const mcLevelInfo = (u) => {
+      if (mcIsOwner(u)) return { level: 150, xp: 1110050, xpCur: 1110050, xpNext: 1110050, max: true, progress: 1,
+        heartsReceived: Number(u.heartsReceived) || 0,
+        giftsReceivedCards: Number(u.giftsReceivedTotal ?? u.liveDiamonds) || 0,
+        giftsSentCards: Number(u.giftsSentTotal) || 0,
+        liveMinutes: Number(u.liveMinutes) || 0,
+        messagesSent: Number(u.messagesSent) || 0 };
       const xp = mcXp(u);
       const level = Math.min(150, Math.floor(Math.sqrt(xp / 50)) + 1);
       const xpCur = 50 * (level - 1) * (level - 1);
@@ -10850,8 +10862,8 @@ async function apiRoute(req, res, urlPath) {
       const out = {}; for (const k of Object.keys(g)) if (MC_FRAMES[k] && Number(g[k]) > 0) out[k] = Number(g[k]); return out; };
     const mcFrameGrantUntil = (u, fid) => Number(mcFrameGrants(u)[fid]) || 0;
     const mcFrameFreeClaimed = (u) => Array.isArray(u && u.frameFreeClaimed) ? u.frameFreeClaimed.filter((x) => MC_FRAMES[x]) : [];
-    const mcFramePermanent = (u, fr) => !!fr && fr.id !== 'free3d' &&
-      (mcOwnedFrames(u).includes(fr.id) || (Number(fr.level) > 0 && mcLevelInfo(u).level >= fr.level));
+    const mcFramePermanent = (u, fr) => !!fr && fr.id !== 'free3d' && (mcIsOwner(u) ||
+      (mcOwnedFrames(u).includes(fr.id) || (Number(fr.level) > 0 && mcLevelInfo(u).level >= fr.level)));
     const mcCanEquip = (u, fr) => !!fr && (fr.id === 'free3d' ? mcFreeFrameActive(u)
       : mcFramePermanent(u, fr) || mcFrameGrantUntil(u, fr.id) > Date.now());
     const mcFrameExpiryOf = (u, fid) => { if (!u || !fid) return 0;
@@ -10870,6 +10882,7 @@ async function apiRoute(req, res, urlPath) {
        valid frame, else Free 3D while active, else none. */
     const mcFrameOf = (u) => {
       if (!u) return '';
+      if (mcIsOwner(u)) return 'supreme'; /* SUPREME MAX permanent */
       const cur = String(u.avatarFrame || '');
       if (cur === 'free3d' && mcFreeFrameActive(u)) return 'free3d';
       if (cur && cur !== 'free3d' && MC_FRAMES[cur] && mcCanEquip(u, MC_FRAMES[cur])) return cur;
@@ -11743,7 +11756,7 @@ async function apiRoute(req, res, urlPath) {
         botCount: mcBotIds(r).length, botHearts: Number(r.botHearts) || 0, viewers: Object.keys(r.members).length,
         yt: r.yt || null, music: r.music || null, members: Object.entries(r.members).map(([uid, m]) => {
           if (m.bot) return { id: uid, name: m.botName, avatar: '', gender: m.botGender, age: m.botAge, botSeed: m.botSeed || 1, premium: false, avatarFrame: m.botFrame || '', level: m.botLevel || 1, mic: false, cam: false, seat: r.seats.indexOf(uid), host: false, bot: true };
-          const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), avatarFrame: u ? mcFrameOf(u) : '', level: u ? mcLevelInfo(u).level : 1, mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId, bot: false };
+          const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), owner: mcIsOwner(u), avatarFrame: u ? mcFrameOf(u) : '', level: u ? mcLevelInfo(u).level : 1, mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId, bot: false };
         }),
         chat: r.chat.slice(-60),
       });
@@ -11753,7 +11766,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, q.get('id'), q.get('token'));
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         mcLivePrune();
-        const rooms = Object.values(mcLive.rooms).map((r) => { const h = data.users[r.hostId]; return { id: r.id, hostId: r.hostId, hostName: h ? h.name : 'MovChat', hostAvatar: h ? (h.avatar || '') : '', hostFrame: h ? mcFrameOf(h) : '', hostLevel: h ? mcLevelInfo(h).level : 1, title: r.title, mode: r.mode, viewers: Object.keys(r.members).length, botCount: mcBotIds(r).length, startedAt: r.startedAt }; }).sort((a, b) => b.viewers - a.viewers);
+        const rooms = Object.values(mcLive.rooms).map((r) => { const h = data.users[r.hostId]; return { id: r.id, hostId: r.hostId, hostName: h ? h.name : 'MovChat', hostAvatar: h ? (h.avatar || '') : '', hostFrame: h ? mcFrameOf(h) : '', hostLevel: h ? mcLevelInfo(h).level : 1, hostOwner: mcIsOwner(h), title: r.title, mode: r.mode, viewers: Object.keys(r.members).length, botCount: mcBotIds(r).length, startedAt: r.startedAt }; }).sort((a, b) => (b.hostOwner ? 1 : 0) - (a.hostOwner ? 1 : 0) || b.viewers - a.viewers);
         return sendJSON(res, 200, { ok: true, now: Date.now(), rooms, coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me), gifts: MC_GIFTS });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/live/state') {
@@ -12039,7 +12052,7 @@ async function apiRoute(req, res, urlPath) {
             requestsIn: Array.isArray(u.requestsIn) ? u.requestsIn.length : 0,
             messages: data.messages.filter((m) => m && (m.from === u.id || m.to === u.id)).length,
             stories: data.stories.filter((x) => x && x.userId === u.id).length,
-            premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0,
+            owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0),
             storageActive: mcStorageActive(u), storageGB: mcStorageActive(u) ? Number(u.storageGB) : 0,
             storageUntil: mcStorageActive(u) ? Number(u.storageUntil) : 0,
             storageUsedBytes: used, storageQuotaBytes: quota,
@@ -12048,7 +12061,7 @@ async function apiRoute(req, res, urlPath) {
             reportsAgainst: data.reports.filter((r) => r && r.targetId === u.id && r.status === 'pending').length,
             cards: mcCards(u), receivedCards: mcReceived(u), avatarFrame: mcFrameOf(u), frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), frameName: mcFrameOf(u) === 'free3d' ? MC_FREE_FRAME.name : (MC_FRAMES[mcFrameOf(u)] ? MC_FRAMES[mcFrameOf(u)].name : ''), level: mcLevelInfo(u).level, heartsReceived: Number(u.heartsReceived) || 0,
           };
-        }).sort((x, y) => (y.lastSeen || 0) - (x.lastSeen || 0));
+        }).sort((x, y) => (y.owner ? 1 : 0) - (x.owner ? 1 : 0) || (y.lastSeen || 0) - (x.lastSeen || 0));
         const reqs = await loadPurchaseRequests();
         const orders = reqs
           .filter((r) => r && (r.kind === 'movchat-premium' || r.kind === 'movchat-storage' || r.kind === 'movchat-cards'))
@@ -12089,6 +12102,13 @@ async function apiRoute(req, res, urlPath) {
         const target = data.users[String((body && body.userId) || '')];
         const act = String((body && body.action) || '');
         if (!target) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើ MovChat មិនឃើញទេ · MovChat user not found' });
+        if (act === 'owner' || act === 'unowner') {
+          target.owner = act === 'owner';
+          if (target.owner) { target.avatarFrame = 'supreme'; target.frameOptOut = false; }
+          mcAudit(data, act, target.name + ' (' + target.code + ')');
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, action: act, userId: target.id, owner: mcIsOwner(target) });
+        }
         if (act === 'ban') {
           target.banned = true; target.bannedAt = Date.now(); mcAudit(data, 'ban', target.name + ' (' + target.code + ')');
           mcRevokeTokens(target); // log every device out now
