@@ -7955,14 +7955,15 @@ async function apiRoute(req, res, urlPath) {
           const _wtW = Math.max(64, Math.min(2048, Number(body.width) || 1920));
           const _wtH = Math.max(64, Math.min(2048, Number(body.height) || 1080));
           const _wtComp = _wtH > _wtW
-            ? 'vertical composition, main subject in the upper two-thirds, calm darker negative space in the lower third reserved for title text'
-            : 'wide 16:9 composition, rule of thirds, one strong focal subject on the right third, calm darker negative space on the lower-left reserved for title text';
+            ? 'vertical composition, one huge unmistakable focal subject filling the upper two-thirds, face or main subject large, sharp and close to camera with a strong emotional expression when a person fits the topic, calm darker negative space in the lower third reserved for title text'
+            : 'wide 16:9 composition, rule of thirds, one huge unmistakable focal subject on the right third filling half the frame, face or main subject large, sharp and close to camera with a strong emotional expression when a person fits the topic, foreground depth layers, calm darker negative space on the lower-left reserved for title text';
           prompt = ('Award-winning professional YouTube thumbnail photograph. EXACT SUBJECT — follow this literally, do not substitute, invent or add a different subject: ' + _wtTopic + '. '
             + (_wtText ? 'The thumbnail title text is "' + _wtText + '" — the scene must visually match the meaning of this exact text and topic; if it names a place, event, person or object, show exactly that, with no unrelated landmarks, people or objects. ' : '')
             + _wtStyles[_wtStyle] + '. ' + _wtComp + '. '
-            + 'Ultra detailed textures, photorealistic, sharp focus on the subject, deep depth, dramatic sky, '
-            + 'no text, no words, no letters, no numbers, no logo, no watermark, no signature, '
-            + 'no gore, no blood, no bodies, no cartoon, no blurry, no distorted faces').slice(0, 2000);
+            + 'Ultra detailed textures, photorealistic, tack-sharp focus on the focal subject, catchlights in the eyes, deep depth, dramatic sky, rich colour separation, readable at tiny phone size, '
+            + 'NEGATIVE — absolutely none of these: no text, no words, no letters, no numbers, no captions, no logo, no watermark, no signature, no badge, '
+            + 'no gore, no blood, no bodies, no cartoon, no anime, no illustration, no CGI game look, no blurry, no soft focus, no low resolution, '
+            + 'no distorted faces, no deformed hands, no extra fingers, no duplicate people, no cloned faces, no cropped head, no busy cluttered background, no washed-out colours, no dull flat lighting').slice(0, 2000);
         }
         const width = Math.max(64, Math.min(2048, Number(body.width) || 768));
         const height = Math.max(64, Math.min(2048, Number(body.height) || 768));
@@ -8022,9 +8023,9 @@ async function apiRoute(req, res, urlPath) {
           for (const _rr of _ratios) { const _d = Math.abs(Math.log(_ar / _rr[1])); if (_d < _bd) { _bd = _d; _r = _rr[0]; } }
           return _r;
         }
-        async function _tryAgnesAuto(model) {
+        async function _tryAgnesAuto(model, promptOverride) {
           return await withProviderKeyRotation('agnes', async (k) => {
-            const r = await fetch('https://apihub.agnes-ai.com/v1/images/generations', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, prompt, size: '1K', ratio: _autoAgnesRatio(), n: 1 }), signal: AbortSignal.timeout(60000) });
+            const r = await fetch('https://apihub.agnes-ai.com/v1/images/generations', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, prompt: promptOverride || prompt, size: '1K', ratio: _autoAgnesRatio(), n: 1 }), signal: AbortSignal.timeout(60000) });
             const j = await r.json().catch(() => null);
             const url = j && j.data && (Array.isArray(j.data) ? (j.data[0] && (j.data[0].url || j.data[0].image_url)) : (j.data.url || j.data.image_url));
             if (url) return { done: true, imageUrl: url };
@@ -8063,7 +8064,35 @@ async function apiRoute(req, res, urlPath) {
           const _rot = _autoAgnesRot % _autoAgnesModels.length;
           _autoAgnesRot = _rot + 1;
           const _autoOrder = _autoAgnesModels.slice(_rot).concat(_autoAgnesModels.slice(0, _rot));
-          for (const _m of _autoOrder) {
+          // War Teacher BEST-OF-3 (2026-12-19, Oun: make it even
+          // better): one Create generates 3 variations in parallel
+          // (different Agnes model + composition each), the client
+          // scores sharpness/contrast/colour/text-space and picks
+          // the best; Oun can tap another variation. QUOTA: the
+          // guest/free slot was taken ONCE above, so 1 Create =
+          // 1 quota even though 3 variations are generated inside.
+          const _wtVarN = (body.brand === 'war-teacher' && body.isThumbnail === true)
+            ? Math.max(1, Math.min(3, Math.floor(Number(body.variations) || 1))) : 1;
+          if (_wtVarN > 1) {
+            const _wtVarSuffix = [
+              ' Variation A: hero close-up — focal face/subject very large on the right, intense expression, shallow depth of field, background softly blurred.',
+              ' Variation B: epic wide shot — monumental scale, dramatic sky dominating, subject silhouetted against glowing light, strong leading lines.',
+              ' Variation C: dramatic low angle — subject towering and powerful, sparks/dust/light rays in the air, maximum colour contrast and click appeal.'
+            ];
+            const _wtResults = await Promise.allSettled(_wtVarSuffix.slice(0, _wtVarN).map((_sfx, _i) =>
+              _tryAgnesAuto(_autoOrder[_i % _autoOrder.length], (prompt + _sfx).slice(0, 2000))
+                .then((_o) => ({ out: _o, model: _autoOrder[_i % _autoOrder.length] }))));
+            const _wtVars = _wtResults.filter((_r) => _r.status === 'fulfilled' && _r.value.out && _r.value.out.done && _r.value.out.imageUrl)
+              .map((_r) => ({ imageUrl: _r.value.out.imageUrl, model: _r.value.model }));
+            if (_wtVars.length) {
+              return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wtVars[0].imageUrl, variations: _wtVars, variationCount: _wtVars.length, quotaCharged: 1, provider: 'agnes', imgFree: _imgFree, imageCost: 0 });
+            }
+            const _wtFail = _wtResults.find((_r) => _r.status === 'rejected');
+            if (_wtFail) _autoErr = _wtFail.reason;
+            // All variations failed: fall through to Magic Hour /
+            // NovAI single-image fallback below (quota still once).
+          }
+          for (const _m of (_wtVarN > 1 ? [] : _autoOrder)) {
             try { _autoOut = await _tryAgnesAuto(_m); _autoProv = 'agnes'; _autoModel = _m; break; }
             catch (e) { _autoErr = e; if (e && e.noKey) break; }
           }
