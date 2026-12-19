@@ -10721,6 +10721,10 @@ async function apiRoute(req, res, urlPath) {
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
     const mcPremium = (u) => !!(u && Number(u.premiumUntil) > Date.now());
+    const MC_STORAGE_PLANS = { '10': { gb: 10, price: 1.99 }, '30': { gb: 30, price: 4.99 }, '50': { gb: 50, price: 6.99 }, '100': { gb: 100, price: 11.99 } };
+    const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
+    const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
+    const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
     const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && token && u.tokenHash === mcHash(token)) ? u : null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
@@ -10796,7 +10800,8 @@ async function apiRoute(req, res, urlPath) {
           messages: msgs, stories,
           myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length,
           storyLimit: mcPremium(me) ? null : 5,
-          premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 }
+          premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 },
+          storage: mcStorageInfo(data, me)
         });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
@@ -10988,6 +10993,68 @@ async function apiRoute(req, res, urlPath) {
         scheduleBackup('purchase-requests.json');
         await addNotification('purchase-request', email, '♛ សំណើទិញ MovChat Premium · MovChat Premium request', email + ' · MovChat ' + me.name + ' (' + me.code + ') សុំ Premium 30 ថ្ងៃ តម្លៃ $2.99 (KHQR — មានវិក្កយបត្រភ្ជាប់មក)', { extra: { pkg: 'movchat-premium', pkgName: 'MovChat Premium · 30 days', priceText: '$2.99', creditText: 'MovChat Premium 30 days · ' + me.name + ' ' + me.code, movchatPremium: true, movchatUserId: me.id } });
         return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status } });
+      }
+
+      // MovChat Storage vault: plans 10/30/50/100GB per 30 days, files
+      // stay permanently in the account (download always; upload needs
+      // an active plan + quota). KHQR receipt -> Admin approve.
+      if (req.method === 'GET' && urlPath === '/api/movchat/storage/status') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const reqs = await loadPurchaseRequests();
+        const pend = reqs.find((x) => x && x.kind === 'movchat-storage' && x.movchatUserId === me.id && x.status === 'pending');
+        const files = (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === me.id).sort((a,b)=>b.at-a.at);
+        return sendJSON(res, 200, { ok: true, storage: mcStorageInfo(data, me), files, pending: pend ? { gb: pend.storageGB, amount: pend.amount } : null });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/storage/request') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const plan = MC_STORAGE_PLANS[String(body && body.gb)];
+        if (!plan) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើស Storage plan' });
+        const email = normEmail(body && body.email);
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail របស់អ្នក' });
+        const receiptUrl = typeof (body && body.receiptUrl) === 'string' ? body.receiptUrl.trim().slice(0, 500) : '';
+        if (!receiptUrl) return sendJSON(res, 200, { ok: false, error: 'សូមផ្ទុករូបវិក្កយបត្រជាមុនសិន' });
+        const reqs = await loadPurchaseRequests();
+        if (reqs.some((x) => x && x.kind === 'movchat-storage' && x.movchatUserId === me.id && x.status === 'pending')) return sendJSON(res, 200, { ok: false, error: 'already_sent', alreadySent: true });
+        const nowIso = new Date().toISOString();
+        const r = { id: newPurchaseId(), email, packageId: 'movchat-storage-' + plan.gb, kind: 'movchat-storage', method: 'khqr', plan: 'MovChat Storage ' + plan.gb + 'GB · 30 days', amount: plan.price, credits: 0, songCredits: 0, days: 30, storageGB: plan.gb, movchatUserId: me.id, movchatCode: me.code, movchatName: me.name, receiptUrl, status: 'pending', createdAt: nowIso, updatedAt: nowIso };
+        r.dupReceipt = reqs.some((x) => x.receiptUrl && x.receiptUrl === receiptUrl);
+        reqs.push(r); await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-request', email, '🗄️ សំណើទិញ MovChat Storage ' + plan.gb + 'GB', email + ' · MovChat ' + me.name + ' (' + me.code + ') សុំ Storage ' + plan.gb + 'GB 30 ថ្ងៃ តម្លៃ $' + plan.price.toFixed(2) + ' (KHQR — មានវិក្កយបត្រ)', { extra: { pkg: r.packageId, pkgName: r.plan, priceText: '$' + plan.price.toFixed(2), creditText: r.plan + ' · ' + me.name + ' ' + me.code, movchatStorage: true, movchatUserId: me.id } });
+        return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status } });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/storage/upload') {
+        const body = await readJSONBody(req, 150 * 1024 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!mcStorageActive(me)) return sendJSON(res, 200, { ok: false, error: 'ត្រូវទិញ Storage plan សិន ទើបផ្ទុកឯកសារបាន', needStorage: true });
+        const name = mcClean(body && body.name, 180) || 'file';
+        const size = Math.floor(Number(body && body.size) || 0);
+        const b64 = String((body && body.data) || '').replace(/\s/g, '');
+        if (!size || size > 100 * 1024 * 1024 || !b64 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return sendJSON(res, 200, { ok: false, error: 'ឯកសារមួយអតិបរមា 100 MB' });
+        if (mcStorageUsed(data, me.id) + size > Number(me.storageGB) * 1024 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'Storage ពេញហើយ — សូមលុបឯកសារ ឬទិញ plan ធំជាង' });
+        const mime = mcClean(body && body.mime, 80) || 'application/octet-stream';
+        const safe = name.replace(/[^A-Za-z0-9._-]+/g, '_').slice(-80);
+        const pub = 'movchat/vault/' + me.id + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + '-' + safe;
+        const stored = await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub);
+        if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុកឯកសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
+        if (!Array.isArray(data.files)) data.files = [];
+        const file = { id: 'mf_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), userId: me.id, name, size, mime, url: stored.url, at: Date.now() };
+        data.files.push(file); me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, file, storage: mcStorageInfo(data, me) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/storage/delete') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!Array.isArray(data.files)) data.files = [];
+        const idx = data.files.findIndex((f) => f && f.id === String((body && body.fileId) || '') && f.userId === me.id);
+        if (idx < 0) return sendJSON(res, 200, { ok: false, error: 'រកឯកសារមិនឃើញទេ' });
+        data.files.splice(idx, 1); await mcSave();
+        return sendJSON(res, 200, { ok: true, storage: mcStorageInfo(data, me) });
       }
 
       // WebRTC call signaling (voice + video): in-memory only for speed
@@ -16875,6 +16942,23 @@ async function apiRoute(req, res, urlPath) {
         await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
         return sendJSON(res, 200, { ok: true, request: r, premiumUntil: mpUser.premiumUntil });
       }
+      if (r.kind === 'movchat-storage') {
+        const msNow = Date.now();
+        const msState = globalThis.__movchat;
+        const msDoc = (msState && msState.data) ? msState.data : await loadKvDoc('movchat', { users: {}, messages: [], stories: [] });
+        const msUser = msDoc && msDoc.users ? msDoc.users[String(r.movchatUserId || '')] : null;
+        const msGB = [10,30,50,100].includes(Number(r.storageGB)) ? Number(r.storageGB) : 0;
+        if (!msUser || !msGB) return sendJSON(res, 200, { ok: false, error: 'រកគណនី MovChat / Storage plan មិនឃើញទេ' });
+        msUser.storageGB = msGB;
+        msUser.storageUntil = Math.max(msNow, Number(msUser.storageUntil) || 0) + 30 * 86400000;
+        if (msState && !msState.data) msState.data = msDoc;
+        await saveKvDoc('movchat', msDoc, 'movchat.json');
+        r.status = 'approved'; r.decidedAt = new Date(msNow).toISOString(); r.updatedAt = r.decidedAt; r.storageUntil = msUser.storageUntil;
+        await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-approved', r.email, '🗄️ បានអនុម័ត · MovChat Storage approved', 'MovChat Storage ' + msGB + 'GB បានអនុម័ត — ' + (msUser.name || '') + ' ផ្ទុកឯកសារបាន 30 ថ្ងៃ ឯកសារនៅជាប់ក្នុង Account រហូត · Storage active 30 days, files stay in your account', { extra: { movchatStorage: true, movchatUserId: msUser.id, decision: 'approved' } });
+        await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
+        return sendJSON(res, 200, { ok: true, request: r, storageUntil: msUser.storageUntil });
+      }
       if (r.kind === 'player-upgrade') {
         // Player Vocal Remover approve: grant 15 days unlimited on the
         // DEVICE (no account/credits touched). Stacks from now or from
@@ -18465,6 +18549,16 @@ async function apiRoute(req, res, urlPath) {
     });
     _cloudQueue = run.catch(() => {});
     return run;
+  }
+  async function cloudinaryStoreRaw(dataUri, publicId) {
+    const candidates = await cloudinaryCandidates(); if (!candidates.length) return null;
+    const run = _cloudQueue.then(async () => {
+      for (const a of candidates) { try { const c = cloudinaryConfigFor(a); if (!c) continue;
+        const res = await Promise.race([c.uploader.upload(dataUri, { resource_type: 'raw', public_id: publicId, overwrite: false }), new Promise(function(_, rej) { setTimeout(function() { rej(new Error('cloudinary upload timeout')); }, 300000); })]);
+        if (res && res.secure_url) return { publicId: res.public_id, url: res.secure_url, accountId: a.id };
+      } catch (e) { console.error('[cloudinary] raw upload failed:', String((e && e.message) || e).slice(0,200)); } }
+      return null;
+    }); _cloudQueue = run.catch(() => {}); return run;
   }
   // ---- PERMANENT SONG URLs (owner order 2026-11-18): a song's canonical
   // audio URL must be a PERMANENT Cloudinary URL — never a Magic Hour
