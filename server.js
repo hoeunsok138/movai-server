@@ -11686,14 +11686,14 @@ async function apiRoute(req, res, urlPath) {
           r.hearts = (Number(r.hearts) || 0) + 1;
           r.botHearts = (Number(r.botHearts) || 0) + 1;
         }
-        /* some bots request a seat (host approves); seated bot mic muted */
+        /* some bots take a seat immediately (no approval, Oun rule); mic muted */
         const seatedBots = r.seats.filter((x) => x && r.members[x] && r.members[x].bot);
         const botReqs = r.requests.filter((x) => r.members[x] && r.members[x].bot);
         if (now >= (r.botNextSeat || 0)) {
           r.botNextSeat = now + 18000 + crypto.randomInt(22000);
           if (seatedBots.length + botReqs.length < 3 && r.seats.slice(1).includes(null)) {
             const cand = cur.filter((id) => !r.seats.includes(id) && !r.requests.includes(id));
-            if (cand.length) { const id = cand[crypto.randomInt(cand.length)]; r.requests.push(id); mcBotChat(r, '🎤 🤖 ' + r.members[id].botName + ' សុំឡើងកៅអី'); }
+            if (cand.length) { const id = cand[crypto.randomInt(cand.length)]; const ix = r.seats.indexOf(null, 1); if (ix > 0) { r.seats[ix] = id; r.members[id].mic = false; r.members[id].cam = false; r.members[id].botSeatUntil = now + 40000 + crypto.randomInt(60000); mcBotChat(r, '🎤 🤖 ' + r.members[id].botName + ' ឡើងកៅអីហើយ'); } }
           }
         }
         /* seated bots leave the seat after a while */
@@ -11842,10 +11842,17 @@ async function apiRoute(req, res, urlPath) {
           return sendJSON(res, 200, { ok: true, left: true });
         }
         if (act === 'seat-request') {
+          /* Oun rule: tap seat + = join immediately, NO host approval.
+             Host can still mute/kick/remove after. */
           if (mySeat >= 0) return sendJSON(res, 200, { ok: false, error: 'អ្នកអង្គុយលើកៅអីរួចហើយ' });
-          if (!r.seats.slice(1).includes(null)) return sendJSON(res, 200, { ok: false, error: 'កៅអីពេញអស់ហើយ' });
-          if (!r.requests.includes(me.id)) { r.requests.push(me.id); sysChat(r, '🎤 ' + me.name + ' សុំឡើងកៅអី'); }
-          return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
+          let ix = Number(body.seat);
+          if (!(ix >= 1 && ix < r.seats.length && r.seats[ix] === null)) ix = r.seats.indexOf(null, 1);
+          if (ix < 0) return sendJSON(res, 200, { ok: false, error: 'កៅអីពេញអស់ហើយ' });
+          r.seats[ix] = me.id;
+          r.members[me.id].mic = true; r.members[me.id].cam = r.mode === 'video';
+          r.requests = r.requests.filter((x) => x !== me.id);
+          sysChat(r, '🎤 ' + me.name + ' ឡើងកៅអីហើយ');
+          return sendJSON(res, 200, { ok: true, seat: ix, room: mcLivePub(r) });
         }
         if (act === 'seat-approve' || act === 'seat-decline' || act === 'seat-kick' || act === 'guest-mute') {
           if (me.id !== r.hostId) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ទើបធ្វើបាន' });
