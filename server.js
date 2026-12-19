@@ -7938,6 +7938,30 @@ async function apiRoute(req, res, urlPath) {
         // Quality suffix (v2.1.37): make the image vivid and detailed so
         // it matches the request (style-neutral, no subject change).
         if (!/highly detailed|sharp focus/i.test(prompt)) prompt = (prompt + ', highly detailed, sharp focus').slice(0, 2000);
+        // War Teacher Thumbnail quality (2026-12-19): Oun said the old
+        // result was not beautiful and felt like generic MovAi AI.
+        // Server-side cinematic prompt engineering, style-aware, with
+        // clean negative space where the client puts the big text.
+        // The AI image itself must contain NO text/logo/watermark.
+        if (body.brand === 'war-teacher' && body.isThumbnail === true) {
+          const _wtStyles = {
+            cinematic: 'cinematic film still, dramatic golden-hour rim lighting, volumetric light rays, atmospheric haze, rich teal-and-amber colour grade, shallow depth of field, anamorphic lens feel',
+            epic: 'epic war-history movie poster, monumental scale, stormy dramatic sky, sparks and dust in the air, powerful low-angle hero composition, intense orange-and-blue contrast, painterly realism',
+            bright: 'bright high-click YouTube thumbnail, vivid saturated colours, clean daylight, crystal-clear subject, cheerful energetic mood, crisp edges, maximum small-size readability'
+          };
+          const _wtStyle = _wtStyles[body.thumbStyle] ? body.thumbStyle : 'cinematic';
+          const _wtTopic = (typeof body.topic === 'string' && body.topic.trim()) ? body.topic.trim().slice(0, 300) : prompt.slice(0, 500);
+          const _wtW = Math.max(64, Math.min(2048, Number(body.width) || 1920));
+          const _wtH = Math.max(64, Math.min(2048, Number(body.height) || 1080));
+          const _wtComp = _wtH > _wtW
+            ? 'vertical composition, main subject in the upper two-thirds, calm darker negative space in the lower third reserved for title text'
+            : 'wide 16:9 composition, rule of thirds, one strong focal subject on the right third, calm darker negative space on the lower-left reserved for title text';
+          prompt = ('Award-winning professional YouTube thumbnail photograph about: ' + _wtTopic + '. '
+            + _wtStyles[_wtStyle] + '. ' + _wtComp + '. '
+            + 'Ultra detailed textures, photorealistic, sharp focus on the subject, deep depth, dramatic sky, '
+            + 'no text, no words, no letters, no numbers, no logo, no watermark, no signature, '
+            + 'no gore, no blood, no bodies, no cartoon, no blurry, no distorted faces').slice(0, 2000);
+        }
         const width = Math.max(64, Math.min(2048, Number(body.width) || 768));
         const height = Math.max(64, Math.min(2048, Number(body.height) || 768));
         // Server-side credit check (image): Magic Hour costs by model
