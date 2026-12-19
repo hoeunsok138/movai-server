@@ -11016,7 +11016,7 @@ async function apiRoute(req, res, urlPath) {
         const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
         if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'ត្រូវ Add Friend សិន ទើបឆាតបាន' });
         if (!mcRate('msg:' + me.id, mcSt.rate.msgPerMin, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
-        const kind = ['text', 'voice', 'image', 'video', 'sticker'].includes(body.kind) ? body.kind : 'text';
+        const kind = ['text', 'voice', 'image', 'video', 'sticker', 'music', 'file', 'location', 'contact'].includes(body.kind) ? body.kind : 'text';
         const text = mcClean(body.text, 4000);
         let url = '';
         if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
@@ -11032,21 +11032,33 @@ async function apiRoute(req, res, urlPath) {
             return sendJSON(res, 200, { ok: false, error: '🛡️ សារនេះត្រូវបាន Shield រារាំង · Blocked by protection shield', shield: true });
           }
         }
-        if (['voice', 'image', 'video'].includes(kind)) {
+        let fileName = '', fileSize = 0, fileMime = '', locLat = null, locLng = null, contactCode = '';
+        if (kind === 'location') {
+          locLat = Number(body.lat); locLng = Number(body.lng);
+          if (!isFinite(locLat) || !isFinite(locLng) || Math.abs(locLat) > 90 || Math.abs(locLng) > 180) return sendJSON(res, 200, { ok: false, error: 'ទីតាំងមិនត្រឹមត្រូវទេ' });
+        }
+        if (kind === 'contact') { fileName = mcClean(body.name, 80) || me.name; contactCode = mcClean(body.code, 20) || me.code; }
+        if (['voice', 'image', 'video', 'music', 'file'].includes(kind)) {
           const b64 = String(body.data || '').replace(/\s/g, '');
           const prem = mcPremium(me);
-          const maxMB = kind === 'video' ? (prem ? 50 : 25) : kind === 'image' ? (prem ? 20 : 10) : (prem ? 15 : 6);
+          const maxMB = kind === 'video' ? (prem ? 50 : 25) : kind === 'image' ? (prem ? 20 : 10) : kind === 'file' ? (prem ? 25 : 10) : (prem ? 15 : 6);
           const maxB64 = maxMB * 1024 * 1024 * 4 / 3;
           if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក (អតិបរមា ' + maxMB + ' MB' + (prem ? ' Premium ♛' : ' — Premium បានធំជាង') + ')' });
-          const mime = mcClean(body.mime, 60) || (kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : 'audio/webm');
-          const pub = 'movchat/' + kind + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+          const mime = mcClean(body.mime, 60) || (kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : kind === 'file' ? 'application/octet-stream' : 'audio/webm');
+          fileMime = mime;
+          fileName = mcClean(body.name, 160);
+          fileSize = Math.min(maxMB * 1024 * 1024, Math.max(0, Number(body.size) || Math.floor(b64.length * 3 / 4)));
+          const safeName = (fileName || kind).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60);
+          const pub = 'movchat/' + kind + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + (kind === 'file' || kind === 'music' ? '-' + safeName : '');
           const stored = kind === 'image'
             ? await cloudinaryStoreImage('data:' + mime + ';base64,' + b64, pub)
-            : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
+            : kind === 'file'
+              ? await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub)
+              : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
           url = stored.url;
         }
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: kind === 'voice' || kind === 'image' || kind === 'video' ? mcClean(body.caption, 500) : text, url, dur: Math.min(600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false };
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false };
         data.messages.push(msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
