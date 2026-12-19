@@ -10726,7 +10726,7 @@ async function apiRoute(req, res, urlPath) {
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
     const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
-    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && token && u.tokenHash === mcHash(token)) ? u : null; };
+    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && !u.banned && token && u.tokenHash === mcHash(token)) ? u : null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
@@ -10768,11 +10768,12 @@ async function apiRoute(req, res, urlPath) {
         if (!name || password.length < 4) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ និង Password ឲ្យត្រឹមត្រូវ' });
         const cands = Object.values(data.users).filter((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase());
         if (!cands.length) return sendJSON(res, 200, { ok: false, error: 'រកឈ្មោះនេះមិនឃើញទេ សូមចុច Sign Up' });
-        let me = cands.find((u) => mcPwOk(u, password));
+        if (cands.every((u) => u.banned)) return sendJSON(res, 200, { ok: false, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin · This account is banned by Admin', banned: true });
+        let me = cands.find((u) => !u.banned && mcPwOk(u, password));
         let setNow = false;
         if (!me) {
           // Existing account from before passwords: first Sign in sets it.
-          me = cands.find((u) => !u.pwHash);
+          me = cands.find((u) => !u.banned && !u.pwHash);
           if (!me) return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' });
           mcPwSet(me, password); setNow = true;
         }
@@ -11039,7 +11040,42 @@ async function apiRoute(req, res, urlPath) {
         const mime = mcClean(body && body.mime, 80) || 'application/octet-stream';
         const safe = name.replace(/[^A-Za-z0-9._-]+/g, '_').slice(-80);
         const pub = 'movchat/vault/' + me.id + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + '-' + safe;
-        const stored = await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub);
+        let stored = null;
+        // Enabled Cloudflare R2 storage accounts first (Admin-managed),
+        // then Cloudinary as the safety net.
+        try {
+          const r2arr = (await loadKvDoc('storage-accounts', [])).filter((x) => x && x.provider === 'cloudflare' && x.enabled !== false);
+          for (const ra of r2arr) {
+            try {
+              const buf = Buffer.from(b64, 'base64');
+              const host = ra.accountId + '.r2.cloudflarestorage.com';
+              const pathPart = '/' + ra.bucket + '/' + pub.split('/').map(encodeURIComponent).join('/');
+              const nowD = new Date();
+              const amzDate = nowD.toISOString().replace(/[:-]|\.\d{3}/g, '');
+              const dateStamp = amzDate.slice(0, 8);
+              const payloadHash = crypto.createHash('sha256').update(buf).digest('hex');
+              const canonicalHeaders = 'content-type:' + mime + '\nhost:' + host + '\nx-amz-content-sha256:' + payloadHash + '\nx-amz-date:' + amzDate + '\n';
+              const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
+              const canonicalRequest = ['PUT', pathPart, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+              const scope = dateStamp + '/auto/s3/aws4_request';
+              const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, crypto.createHash('sha256').update(canonicalRequest).digest('hex')].join('\n');
+              const hmac = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+              const kSigning = hmac(hmac(hmac(hmac('AWS4' + ra.secretAccessKey, dateStamp), 'auto'), 's3'), 'aws4_request');
+              const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+              const rr = await fetch('https://' + host + pathPart, { method: 'PUT', headers: { 'Content-Type': mime, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate, 'Authorization': 'AWS4-HMAC-SHA256 Credential=' + ra.accessKeyId + '/' + scope + ', SignedHeaders=' + signedHeaders + ', Signature=' + signature }, body: buf, signal: AbortSignal.timeout(180000) });
+              if (!rr.ok) throw new Error('R2 HTTP ' + rr.status);
+              stored = { url: String(ra.publicUrl || '').replace(/\/+$/, '') + '/' + pub.split('/').map(encodeURIComponent).join('/') };
+              ra.uploads = (Number(ra.uploads) || 0) + 1;
+              ra.uploadedBytes = (Number(ra.uploadedBytes) || 0) + size;
+              ra.lastError = ''; ra.lastErrorAt = null;
+              const allSa = await loadKvDoc('storage-accounts', []);
+              const ix = Array.isArray(allSa) ? allSa.findIndex((x) => x && x.id === ra.id) : -1;
+              if (ix >= 0) { allSa[ix] = ra; await saveKvDoc('storage-accounts', allSa, 'storage-accounts.json'); }
+              break;
+            } catch (e) { /* next R2 account, then Cloudinary */ }
+          }
+        } catch (e) {}
+        if (!stored) stored = await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub);
         if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុកឯកសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
         if (!Array.isArray(data.files)) data.files = [];
         const file = { id: 'mf_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), userId: me.id, name, size, mime, url: stored.url, at: Date.now() };
@@ -11085,6 +11121,217 @@ async function apiRoute(req, res, urlPath) {
         const since = Number(q.get('since') || 0);
         const mine = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since).slice(-60);
         return sendJSON(res, 200, { ok: true, seq: mcCalls.seq, signals: mine });
+      }
+
+
+      // ---- MovChat Admin (owner order 2026-12-19): panel inside the
+      // existing MovAi Admin. Admin-key protected (same key). Overview =
+      // stats + every user (no token/password hashes) + Premium/Storage
+      // orders. Order approve/reject reuses the existing key-protected
+      // /api/admin/purchase-request/approve|reject (grants premiumUntil /
+      // storageGB+storageUntil). User action: ban / unban / delete.
+      if (req.method === 'GET' && urlPath === '/api/movchat/admin/overview') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const now = Date.now();
+        const files = Array.isArray(data.files) ? data.files : [];
+        const users = Object.values(data.users).map((u) => {
+          const used = mcStorageUsed(data, u.id);
+          const quota = mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0;
+          return {
+            id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age,
+            avatar: u.avatar || '', bio: u.bio || '', createdAt: u.createdAt || 0,
+            lastSeen: u.lastSeen || 0, online: now - (u.lastSeen || 0) < 35000,
+            banned: !!u.banned, bannedAt: u.bannedAt || 0, hasPassword: !!u.pwHash,
+            friends: Array.isArray(u.friends) ? u.friends.length : 0,
+            requestsIn: Array.isArray(u.requestsIn) ? u.requestsIn.length : 0,
+            messages: data.messages.filter((m) => m && (m.from === u.id || m.to === u.id)).length,
+            stories: data.stories.filter((x) => x && x.userId === u.id).length,
+            premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0,
+            storageActive: mcStorageActive(u), storageGB: mcStorageActive(u) ? Number(u.storageGB) : 0,
+            storageUntil: mcStorageActive(u) ? Number(u.storageUntil) : 0,
+            storageUsedBytes: used, storageQuotaBytes: quota,
+            files: files.filter((f) => f && f.userId === u.id).length,
+          };
+        }).sort((x, y) => (y.lastSeen || 0) - (x.lastSeen || 0));
+        const reqs = await loadPurchaseRequests();
+        const orders = reqs
+          .filter((r) => r && (r.kind === 'movchat-premium' || r.kind === 'movchat-storage'))
+          .sort((x, y) => String(y.createdAt || '').localeCompare(String(x.createdAt || '')))
+          .map((r) => ({
+            id: r.id, kind: r.kind, email: r.email || '', plan: r.plan || '',
+            amount: Number(r.amount) || 0, status: r.status || 'pending',
+            method: r.method || 'khqr', createdAt: r.createdAt || '', decidedAt: r.decidedAt || '',
+            receiptUrl: r.receiptUrl || '', dupReceipt: !!r.dupReceipt,
+            movchatUserId: r.movchatUserId || '', movchatName: r.movchatName || '',
+            movchatCode: r.movchatCode || '', storageGB: Number(r.storageGB) || 0,
+          }));
+        const today = mcDay();
+        const stats = {
+          totalUsers: users.length,
+          onlineNow: users.filter((u) => u.online && !u.banned).length,
+          bannedUsers: users.filter((u) => u.banned).length,
+          newToday: users.filter((u) => u.createdAt && mcDay(u.createdAt) === today).length,
+          premiumActive: users.filter((u) => u.premium).length,
+          storageActive: users.filter((u) => u.storageActive).length,
+          pendingOrders: orders.filter((o) => o.status === 'pending').length,
+          approvedOrders: orders.filter((o) => o.status === 'approved').length,
+          revenueApproved: Math.round(orders.filter((o) => o.status === 'approved').reduce((a2, o) => a2 + o.amount, 0) * 100) / 100,
+          totalMessages: data.messages.length,
+          storiesActive: data.stories.filter((x) => x && now - x.at < 24 * 3600 * 1000).length,
+          totalFiles: files.length,
+          storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
+          storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
+        };
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        const target = data.users[String((body && body.userId) || '')];
+        const act = String((body && body.action) || '');
+        if (!target) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើ MovChat មិនឃើញទេ · MovChat user not found' });
+        if (act === 'ban') {
+          target.banned = true; target.bannedAt = Date.now();
+          target.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); // log the device out now
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, action: act, userId: target.id, banned: true });
+        }
+        if (act === 'unban') {
+          target.banned = false; target.bannedAt = 0;
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, action: act, userId: target.id, banned: false });
+        }
+        if (act === 'delete') {
+          const tid = target.id;
+          delete data.users[tid];
+          data.messages = data.messages.filter((m) => m && m.from !== tid && m.to !== tid);
+          data.stories = data.stories.filter((x) => x && x.userId !== tid);
+          if (Array.isArray(data.files)) data.files = data.files.filter((f) => f && f.userId !== tid);
+          Object.values(data.users).forEach((u) => {
+            if (Array.isArray(u.friends)) u.friends = u.friends.filter((x) => x !== tid);
+            if (Array.isArray(u.requestsIn)) u.requestsIn = u.requestsIn.filter((x) => x !== tid);
+            if (Array.isArray(u.requestsOut)) u.requestsOut = u.requestsOut.filter((x) => x !== tid);
+          });
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, action: act, userId: tid, deleted: true });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ · Unknown action' });
+      }
+
+
+      // ---- Storage Accounts manager (owner order 2026-12-19): many
+      // Cloudflare R2 + Cloudinary accounts, add/remove/toggle like the
+      // existing Cloudinary accounts panel. Cloudinary accounts are the
+      // SAME list as /api/admin/cloudinary-accounts (rotation uses them);
+      // Cloudflare R2 accounts live in kv_docs 'storage-accounts' and
+      // MovChat vault uploads use enabled R2 accounts first (SigV4 PUT),
+      // falling back to Cloudinary. Secrets are never returned (masked).
+      const mcLoadStorageAccounts = async () => {
+        const j = await loadKvDoc('storage-accounts', []);
+        return Array.isArray(j) ? j.filter((x) => x && typeof x === 'object' && x.provider === 'cloudflare') : [];
+      };
+      const mcSaveStorageAccounts = async (arr) => { await saveKvDoc('storage-accounts', arr, 'storage-accounts.json'); };
+      const mcMask = (v) => { const t = String(v || ''); return t.length <= 6 ? '••••' : t.slice(0, 2) + '••••' + t.slice(-2); };
+      const mcStoragePublic = (a) => ({
+        id: a.id, provider: 'cloudflare', label: a.label || a.bucket || 'Cloudflare R2',
+        accountId: a.accountId || '', bucket: a.bucket || '', publicUrl: a.publicUrl || '',
+        accessKeyMasked: mcMask(a.accessKeyId), enabled: a.enabled !== false,
+        readonly: false, createdAt: a.createdAt || null,
+        lastError: a.lastError || '', lastErrorAt: a.lastErrorAt || null,
+        uploads: Number(a.uploads) || 0, uploadedBytes: Number(a.uploadedBytes) || 0,
+      });
+      // AWS SigV4 PUT to Cloudflare R2 (S3-compatible), no SDK needed.
+      const mcR2Put = async (a, key, buf, mime) => {
+        const host = a.accountId + '.r2.cloudflarestorage.com';
+        const pathPart = '/' + a.bucket + '/' + key.split('/').map(encodeURIComponent).join('/');
+        const now = new Date();
+        const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+        const dateStamp = amzDate.slice(0, 8);
+        const payloadHash = crypto.createHash('sha256').update(buf).digest('hex');
+        const canonicalHeaders = 'content-type:' + mime + '\nhost:' + host + '\nx-amz-content-sha256:' + payloadHash + '\nx-amz-date:' + amzDate + '\n';
+        const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
+        const canonicalRequest = ['PUT', pathPart, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+        const scope = dateStamp + '/auto/s3/aws4_request';
+        const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, crypto.createHash('sha256').update(canonicalRequest).digest('hex')].join('\n');
+        const hmac = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+        const kSigning = hmac(hmac(hmac(hmac('AWS4' + a.secretAccessKey, dateStamp), 'auto'), 's3'), 'aws4_request');
+        const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+        const r = await fetch('https://' + host + pathPart, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': mime, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate,
+            'Authorization': 'AWS4-HMAC-SHA256 Credential=' + a.accessKeyId + '/' + scope + ', SignedHeaders=' + signedHeaders + ', Signature=' + signature,
+          },
+          body: buf, signal: AbortSignal.timeout(120000),
+        });
+        if (!r.ok) { const t = await r.text().catch(() => ''); throw new Error('R2 HTTP ' + r.status + ' ' + t.slice(0, 160)); }
+        return String(a.publicUrl || '').replace(/\/+$/, '') + '/' + key.split('/').map(encodeURIComponent).join('/');
+      };
+      if (req.method === 'GET' && urlPath === '/api/movchat/admin/storage-accounts') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const accounts = [];
+        const env = cloudinaryEnvAccount();
+        if (env) accounts.push(Object.assign(cloudinaryPublicAccount(env, null), { provider: 'cloudinary' }));
+        for (const x of await loadCloudinaryAccounts()) accounts.push(Object.assign(cloudinaryPublicAccount(x, null), { provider: 'cloudinary' }));
+        for (const x of await mcLoadStorageAccounts()) accounts.push(mcStoragePublic(x));
+        return sendJSON(res, 200, { ok: true, accounts });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/storage-accounts') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        if (String((body && body.provider) || '') !== 'cloudflare') return sendJSON(res, 200, { ok: false, error: 'Cloudinary សូមបន្ថែមតាម Cloudinary panel · Add Cloudinary via its panel' });
+        const accountId = mcClean(body.accountId, 80).replace(/[^A-Za-z0-9-]/g, '');
+        const bucket = mcClean(body.bucket, 80).replace(/[^A-Za-z0-9._-]/g, '');
+        const accessKeyId = mcClean(body.accessKeyId, 200);
+        const secretAccessKey = String((body && body.secretAccessKey) || '').trim().slice(0, 300);
+        const publicUrl = mcClean(body.publicUrl, 300).replace(/\/+$/, '');
+        if (!accountId || !bucket || !accessKeyId || !secretAccessKey) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Account ID, Bucket, Access Key និង Secret Key ទាំងអស់' });
+        if (!/^https:\/\//i.test(publicUrl)) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Public URL (https://… r2.dev ឬ domain របស់អ្នក) ដើម្បីទាញយកឯកសារបាន' });
+        const arr = await mcLoadStorageAccounts();
+        const dup = arr.find((x) => x.accountId === accountId && x.bucket === bucket);
+        const cand = {
+          id: dup ? dup.id : 'r2-' + crypto.randomBytes(6).toString('hex'),
+          provider: 'cloudflare', label: mcClean(body.label, 60) || ('R2 · ' + bucket),
+          accountId, bucket, accessKeyId, secretAccessKey, publicUrl,
+          enabled: dup ? dup.enabled !== false : true,
+          createdAt: dup ? (dup.createdAt || new Date().toISOString()) : new Date().toISOString(),
+          updatedAt: new Date().toISOString(), lastError: '', lastErrorAt: null,
+          uploads: dup ? (Number(dup.uploads) || 0) : 0, uploadedBytes: dup ? (Number(dup.uploadedBytes) || 0) : 0,
+        };
+        // Verify with a tiny real PUT before saving (wrong key reported now).
+        try { await mcR2Put(cand, 'movchat/.ping-' + Date.now().toString(36) + '.txt', Buffer.from('movchat'), 'text/plain'); }
+        catch (e) { return sendJSON(res, 200, { ok: false, error: 'Cloudflare R2 មិនទទួល key នេះទេ · ' + String((e && e.message) || e).slice(0, 180) }); }
+        if (dup) { const i = arr.findIndex((x) => x.id === dup.id); if (i >= 0) arr[i] = cand; }
+        else arr.push(cand);
+        await mcSaveStorageAccounts(arr);
+        return sendJSON(res, 200, { ok: true, account: mcStoragePublic(cand), updated: !!dup });
+      }
+      if (req.method === 'DELETE' && urlPath === '/api/movchat/admin/storage-accounts') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const id = String(new URL(req.url, 'http://localhost').searchParams.get('id') || '').trim();
+        const arr = await mcLoadStorageAccounts();
+        const i = arr.findIndex((x) => x.id === id);
+        if (i < 0) return sendJSON(res, 200, { ok: false, error: 'រកគណនី Storage នេះមិនឃើញទេ' });
+        arr.splice(i, 1);
+        await mcSaveStorageAccounts(arr);
+        return sendJSON(res, 200, { ok: true, deleted: id });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/storage-accounts/toggle') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        const arr = await mcLoadStorageAccounts();
+        const it = arr.find((x) => x.id === String((body && body.id) || ''));
+        if (!it) return sendJSON(res, 200, { ok: false, error: 'រកគណនី Storage នេះមិនឃើញទេ' });
+        it.enabled = !!(body && body.enabled);
+        it.updatedAt = new Date().toISOString();
+        await mcSaveStorageAccounts(arr);
+        return sendJSON(res, 200, { ok: true, account: mcStoragePublic(it) });
       }
 
       return sendJSON(res, 200, { ok: false, error: 'MovChat API: unknown endpoint' });
