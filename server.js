@@ -8033,7 +8033,7 @@ async function apiRoute(req, res, urlPath) {
           }
           if (_autoOut.done) {
             let _wmUrl = _autoOut.imageUrl;
-            if (_autoProv === 'agnes' || _autoProv === 'novai') { const _wm = await movaiWatermarkFreeImage(_autoOut.imageUrl); if (_wm) _wmUrl = _wm; }
+            if ((_autoProv === 'agnes' || _autoProv === 'novai') && !(body.brand === 'war-teacher' && body.isThumbnail === true)) { const _wm = await movaiWatermarkFreeImage(_autoOut.imageUrl); if (_wm) _wmUrl = _wm; }
             return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wmUrl, provider: _autoProv, model: _autoModel, imageModel: _autoModel, imgFree: _imgFree, imageCost: _autoCost, isTest: _autoProv === 'magichour' });
           }
           return sendJSON(res, 200, { ok: true, jobId: _autoOut.jobId, provider: _autoProv, model: _autoModel, imageModel: _autoModel, imgFree: _imgFree, imageCost: _autoCost, credits: _autoCredits, songCredits: _autoSongCredits, isTest: _autoProv === 'magichour' });
@@ -8083,7 +8083,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ NovAI Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'NovAI: request failed' });
           }
-          if (out.done) { const _wm2 = await movaiWatermarkFreeImage(out.imageUrl); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
+          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, imgFree: _imgFree });
         }
         if (provider === 'agnes') {
@@ -8122,7 +8122,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Agnes Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Agnes: request failed' });
           }
-          if (out.done) { const _wm2 = await movaiWatermarkFreeImage(out.imageUrl); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
+          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, imgFree: _imgFree });
         }
         if (provider === 'cloudflare') {
