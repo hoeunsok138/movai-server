@@ -10710,7 +10710,7 @@ async function apiRoute(req, res, urlPath) {
   // Auth: per-user secret token (sha256 hash stored), returned once at
   // signup and kept on the device.
   if (urlPath.startsWith('/api/movchat/')) {
-    const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve() });
+    const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
       if (!mcState.data) {
         const d = await loadKvDoc('movchat', { users: {}, messages: [], stories: [] });
@@ -10723,7 +10723,7 @@ async function apiRoute(req, res, urlPath) {
           const pres = await loadKvDoc('movchat-presence', {});
           if (pres && typeof pres === 'object') for (const uid of Object.keys(pres)) {
             const u = mcState.data.users[uid];
-            if (u && Number(pres[uid]) > (Number(u.lastSeen) || 0)) u.lastSeen = Number(pres[uid]);
+            mcState.presence[uid]=Math.max(Number(mcState.presence[uid])||0,Number(pres[uid])||0); if (u && Number(pres[uid]) > (Number(u.lastSeen) || 0)) u.lastSeen = Number(pres[uid]);
           }
         } catch (e) {}
       }
@@ -10734,7 +10734,7 @@ async function apiRoute(req, res, urlPath) {
       if (mcState.lastPresenceSave && now - mcState.lastPresenceSave < 15000) return;
       mcState.lastPresenceSave = now;
       const pres = {};
-      for (const u of Object.values(mcState.data.users || {})) if (u && u.id) pres[u.id] = Number(u.lastSeen) || 0;
+      for (const u of Object.values(mcState.data.users || {})) if (u && u.id) pres[u.id] = Math.max(Number(u.lastSeen)||0,Number(mcState.presence[u.id])||0);
       saveKvDoc('movchat-presence', pres).catch(() => {});
     };
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
@@ -10744,8 +10744,8 @@ async function apiRoute(req, res, urlPath) {
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
     const mcStorageInfo = (data, u) => ({ active: mcStorageActive(u), gb: mcStorageActive(u) ? Number(u.storageGB) : 0, until: mcStorageActive(u) ? Number(u.storageUntil) : 0, usedBytes: mcStorageUsed(data, u.id), quotaBytes: mcStorageActive(u) ? Number(u.storageGB) * 1024 * 1024 * 1024 : 0, plans: Object.values(MC_STORAGE_PLANS) });
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
-    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && !u.banned && token && u.tokenHash === mcHash(token)) ? u : null; };
+    const mcLastSeen=(u)=>Math.max(Number(u&&u.lastSeen)||0,Number(u&&mcState.presence[u.id])||0); const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, premium: mcPremium(u), premiumUntil: mcPremium(u) ? Number(u.premiumUntil) : 0, premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default' } : null;
+    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && !u.banned && token && u.tokenHash === mcHash(token)){u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
@@ -11294,7 +11294,9 @@ async function apiRoute(req, res, urlPath) {
 
       // WebRTC call signaling (voice + video): in-memory only for speed
       // (no kv writes -> smooth, no lag), signals expire after 2 minutes.
-      const mcCalls = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: Date.now(), signals: [] }); /* timestamp seq: survives restart, old clients never skip new invites */
+      const mcCalls = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: Date.now(), signals: [], loaded:false, loading:null });
+      const mcCallsLoad = async () => { if(mcCalls.loaded)return; if(!mcCalls.loading)mcCalls.loading=(async()=>{try{const d=await loadKvDoc('movchat-calls',{seq:0,signals:[]});const cut=Date.now()-180000;const saved=(Array.isArray(d.signals)?d.signals:[]).filter(x=>x&&x.at>cut);const seen=new Set(mcCalls.signals.map(x=>x.seq));for(const x of saved)if(!seen.has(x.seq))mcCalls.signals.push(x);mcCalls.signals.sort((a,b)=>a.seq-b.seq);mcCalls.seq=Math.max(mcCalls.seq,Number(d.seq)||0,...mcCalls.signals.map(x=>Number(x.seq)||0));}catch(e){} mcCalls.loaded=true;})(); await mcCalls.loading; };
+      const mcCallsSave = () => { saveKvDoc('movchat-calls',{seq:mcCalls.seq,signals:mcCalls.signals.slice(-300)}).catch(()=>{}); };
       const mcPruneCalls = () => { const cut = Date.now() - 180000; mcCalls.signals = mcCalls.signals.filter((x) => x.at > cut).slice(-800); };
       if (req.method === 'POST' && urlPath === '/api/movchat/call-signal') {
         const body = await readJSONBody(req, 256 * 1024);
@@ -11306,10 +11308,10 @@ async function apiRoute(req, res, urlPath) {
         const type = ['invite','answer','ice','reject','end','busy'].includes(body.type) ? body.type : '';
         const callId = mcClean(body.callId, 80);
         if (!type || !callId) return sendJSON(res, 200, { ok: false, error: 'Call មិនត្រឹមត្រូវទេ' });
-        mcPruneCalls();
+        await mcCallsLoad(); mcPruneCalls();
         mcCalls.seq = Math.max(Date.now(), mcCalls.seq + 1);
         const sig = { seq: mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
-        mcCalls.signals.push(sig);
+        mcCalls.signals.push(sig); mcCallsSave();
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq });
       }
@@ -11317,8 +11319,7 @@ async function apiRoute(req, res, urlPath) {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
         if (!me) return sendJSON(res, 200, { ok: false });
-        me.lastSeen = Date.now(); mcPresenceSave(); /* 1s call poll doubles as presence heartbeat */
-        mcPruneCalls();
+        me.lastSeen = Date.now(); mcPresenceSave(); await mcCallsLoad(); mcPruneCalls();
         let since = Number(q.get('since') || 0);
         if (!(since >= 0) || since > mcCalls.seq) since = 0; /* stale/future epoch: resync, don't skip invites */
         const all = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since);
