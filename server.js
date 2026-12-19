@@ -10697,6 +10697,206 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
+  // ---- MovChat (owner order 2026-12-19): Oun's own Messenger/Telegram-
+  // like chat app at /chat.html. Real users only (no seeded/fake people):
+  // signup name+gender+age, add friend by code/search, online presence
+  // (heartbeat + lastSeen), text/voice/image/video/animated-sticker
+  // messages between friends, stories max 5/day (Phnom Penh day).
+  // Data: kv_docs 'movchat' {users:{}, messages:[], stories:[]},
+  // in-memory cached + serialized writes. Media -> Cloudinary.
+  // Auth: per-user secret token (sha256 hash stored), returned once at
+  // signup and kept on the device.
+  if (urlPath.startsWith('/api/movchat/')) {
+    const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve() });
+    const mcLoad = async () => {
+      if (!mcState.data) {
+        const d = await loadKvDoc('movchat', { users: {}, messages: [], stories: [] });
+        mcState.data = (d && typeof d === 'object') ? d : { users: {}, messages: [], stories: [] };
+        if (!mcState.data.users || typeof mcState.data.users !== 'object') mcState.data.users = {};
+        if (!Array.isArray(mcState.data.messages)) mcState.data.messages = [];
+        if (!Array.isArray(mcState.data.stories)) mcState.data.stories = [];
+      }
+      return mcState.data;
+    };
+    const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
+    const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', lastSeen: u.lastSeen || 0, createdAt: u.createdAt || 0 } : null;
+    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; return (u && token && u.tokenHash === mcHash(token)) ? u : null; };
+    const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
+    const mcClean = (s, n) => String(s || '').trim().slice(0, n);
+    const mcFriends = (data, id) => Object.values(data.users).filter((u) => u.id !== id && Array.isArray(u.friends) && u.friends.includes(id) && Array.isArray(data.users[id].friends) && data.users[id].friends.includes(u.id));
+    try {
+      const data = await mcLoad();
+      if (req.method === 'POST' && urlPath === '/api/movchat/register') {
+        const body = await readJSONBody(req, 12 * 1024 * 1024);
+        const name = mcClean(body && body.name, 40);
+        const gender = ['male', 'female', 'other'].includes(body && body.gender) ? body.gender : '';
+        const age = Math.floor(Number(body && body.age));
+        if (!name || !gender || !(age >= 5 && age <= 120)) return sendJSON(res, 200, { ok: false, error: 'សូមបំពេញឈ្មោះ ភេទ និងអាយុឲ្យត្រឹមត្រូវ' });
+        let avatar = '';
+        const avB64 = String((body && body.avatarData) || '').replace(/\s/g, '');
+        if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
+          const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
+          if (stored && stored.url) avatar = stored.url;
+        }
+        const id = 'mc_' + crypto.randomBytes(8).toString('hex');
+        let code = '';
+        do { code = 'MC-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[crypto.randomInt(32)]).join(''); }
+        while (Object.values(data.users).some((u) => u.code === code));
+        const token = crypto.randomBytes(32).toString('hex');
+        const now = Date.now();
+        data.users[id] = { id, code, name, gender, age, avatar, bio: '', tokenHash: mcHash(token), friends: [], requestsIn: [], requestsOut: [], lastSeen: now, createdAt: now };
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, id, token, me: mcPub(data.users[id]) });
+      }
+      if (req.method === 'GET' && urlPath === '/api/movchat/state') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        me.lastSeen = Date.now();
+        const today = mcDay();
+        data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
+        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-600);
+        const stories = data.stories.map((s) => ({ id: s.id, userId: s.userId, kind: s.kind, url: s.url, caption: s.caption || '', at: s.at, user: mcPub(data.users[s.userId]) })).filter((s) => s.user);
+        mcSave();
+        return sendJSON(res, 200, {
+          ok: true, now: Date.now(), me: mcPub(me),
+          users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
+          friends: mcFriends(data, me.id).map((u) => u.id),
+          requestsIn: (me.requestsIn || []).map((rid) => mcPub(data.users[rid])).filter(Boolean),
+          requestsOut: me.requestsOut || [],
+          messages: msgs, stories,
+          myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length
+        });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        me.lastSeen = Date.now(); mcSave();
+        return sendJSON(res, 200, { ok: true, now: Date.now() });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/profile') {
+        const body = await readJSONBody(req, 12 * 1024 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const name = mcClean(body.name, 40); if (name) me.name = name;
+        if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
+        const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
+        me.bio = mcClean(body.bio, 160);
+        const avB64 = String(body.avatarData || '').replace(/\s/g, '');
+        if (avB64 && /^[A-Za-z0-9+/=]+$/.test(avB64) && avB64.length < 8 * 1024 * 1024) {
+          const stored = await cloudinaryStoreImage('data:image/jpeg;base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999));
+          if (stored && stored.url) me.avatar = stored.url;
+        }
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, me: mcPub(me) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/friend') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        const other = data.users[String((body && body.to) || '')];
+        if (!me || !other || other.id === me.id) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
+        me.friends = me.friends || []; other.friends = other.friends || [];
+        me.requestsIn = me.requestsIn || []; me.requestsOut = me.requestsOut || [];
+        other.requestsIn = other.requestsIn || []; other.requestsOut = other.requestsOut || [];
+        const act = String(body.action || '');
+        if (act === 'request') {
+          if (me.friends.includes(other.id)) return sendJSON(res, 200, { ok: true, status: 'friends' });
+          if (me.requestsIn.includes(other.id)) { // mutual -> accept
+            me.friends.push(other.id); other.friends.push(me.id);
+            me.requestsIn = me.requestsIn.filter((x) => x !== other.id);
+            other.requestsOut = other.requestsOut.filter((x) => x !== me.id);
+            await mcSave(); return sendJSON(res, 200, { ok: true, status: 'friends' });
+          }
+          if (!me.requestsOut.includes(other.id)) me.requestsOut.push(other.id);
+          if (!other.requestsIn.includes(me.id)) other.requestsIn.push(me.id);
+          await mcSave(); return sendJSON(res, 200, { ok: true, status: 'requested' });
+        }
+        if (act === 'accept') {
+          if (!me.friends.includes(other.id)) me.friends.push(other.id);
+          if (!other.friends.includes(me.id)) other.friends.push(me.id);
+          me.requestsIn = me.requestsIn.filter((x) => x !== other.id);
+          other.requestsOut = other.requestsOut.filter((x) => x !== me.id);
+          await mcSave(); return sendJSON(res, 200, { ok: true, status: 'friends' });
+        }
+        if (act === 'decline') {
+          me.requestsIn = me.requestsIn.filter((x) => x !== other.id);
+          other.requestsOut = other.requestsOut.filter((x) => x !== me.id);
+          await mcSave(); return sendJSON(res, 200, { ok: true, status: 'declined' });
+        }
+        if (act === 'remove') {
+          me.friends = me.friends.filter((x) => x !== other.id);
+          other.friends = other.friends.filter((x) => x !== me.id);
+          await mcSave(); return sendJSON(res, 200, { ok: true, status: 'removed' });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/message') {
+        const body = await readJSONBody(req, 40 * 1024 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        const other = data.users[String((body && body.to) || '')];
+        if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
+        const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
+        if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'ត្រូវ Add Friend សិន ទើបឆាតបាន' });
+        const kind = ['text', 'voice', 'image', 'video', 'sticker'].includes(body.kind) ? body.kind : 'text';
+        const text = mcClean(body.text, 4000);
+        let url = '';
+        if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
+        if (kind === 'sticker' && !text) return sendJSON(res, 200, { ok: false, error: 'Sticker មិនត្រឹមត្រូវទេ' });
+        if (['voice', 'image', 'video'].includes(kind)) {
+          const b64 = String(body.data || '').replace(/\s/g, '');
+          const maxB64 = (kind === 'video' ? 25 : kind === 'image' ? 10 : 6) * 1024 * 1024 * 4 / 3;
+          if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក ឬមិនត្រឹមត្រូវ' });
+          const mime = mcClean(body.mime, 60) || (kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : 'audio/webm');
+          const pub = 'movchat/' + kind + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+          const stored = kind === 'image'
+            ? await cloudinaryStoreImage('data:' + mime + ';base64,' + b64, pub)
+            : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
+          url = stored.url;
+        }
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: kind === 'voice' || kind === 'image' || kind === 'video' ? mcClean(body.caption, 500) : text, url, dur: Math.min(600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false };
+        data.messages.push(msg);
+        if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, message: msg });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/read') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        data.messages.forEach((m) => { if (m && m.to === me.id && m.from === String(body.with || '')) m.read = true; });
+        mcSave();
+        return sendJSON(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/story') {
+        const body = await readJSONBody(req, 40 * 1024 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const today = mcDay();
+        const mineToday = data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length;
+        if (mineToday >= 5) return sendJSON(res, 200, { ok: false, error: 'ថ្ងៃនេះផុស Story បាន 5 ហើយ — ស្អែកផុសទៀត' });
+        const kind = body.kind === 'video' ? 'video' : 'image';
+        const b64 = String(body.data || '').replace(/\s/g, '');
+        const maxB64 = (kind === 'video' ? 25 : 10) * 1024 * 1024 * 4 / 3;
+        if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក ឬមិនត្រឹមត្រូវ' });
+        const mime = mcClean(body.mime, 60) || (kind === 'video' ? 'video/mp4' : 'image/jpeg');
+        const pub = 'movchat/story/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999);
+        const stored = kind === 'image'
+          ? await cloudinaryStoreImage('data:' + mime + ';base64,' + b64, pub)
+          : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
+        if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផុស Story មិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
+        const story = { id: 'ms_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), userId: me.id, kind, url: stored.url, caption: mcClean(body.caption, 200), at: Date.now() };
+        data.stories.push(story);
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, story, leftToday: 5 - mineToday - 1 });
+      }
+      return sendJSON(res, 200, { ok: false, error: 'MovChat API: unknown endpoint' });
+    } catch (e) {
+      return sendJSON(res, 200, { ok: false, error: 'Server មានបញ្ហា — សូមព្យាយាមម្ដងទៀត' });
+    }
+  }
   // ---- OWNER CHAT (owner order 2026-12-06): visitors talk to the owner
   // in the chat itself — text or voice, never Telegram. A visitor's
   // message to the owner is stored in kv_docs 'owner-messages' (array,
