@@ -11767,10 +11767,16 @@ async function apiRoute(req, res, urlPath) {
         const mime = mcClean(body.mime, 60) || 'audio/mpeg';
         const title = (mcClean(body.title, 120) || 'បទចម្រៀង').replace(/\.(mp3|m4a|wav|ogg|aac|flac)$/i, '');
         const safeName = title.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60) || 'song';
-        const pub = 'movchat/live-music/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + '-' + safeName;
-        const stored = await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
+        const extM = /\.(mp3|m4a|wav|ogg|aac|flac)$/i.exec(String(body.title || '')) || /audio\/(mpeg|mp4|x-m4a|wav|x-wav|ogg|aac|flac)/i.exec(mime);
+        const ext = extM ? '.' + String(extM[1]).replace('mpeg', 'mp3').replace('mp4', 'm4a').replace('x-m4a', 'm4a').replace('x-wav', 'wav').toLowerCase() : '.mp3';
+        const pub = 'movchat/live-music/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + '-' + safeName.replace(/\.(mp3|m4a|wav|ogg|aac|flac)$/i, '') + ext;
+        /* Original file bytes, NO re-encode/compression: raw storage keeps
+           the exact uploaded file (full quality like Bigo). Fallback to
+           audio storage only if raw fails. */
+        let stored = await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub);
+        if (!stored || !stored.url) stored = await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub.replace(/\.[a-z0-9]+$/i, ''));
         if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុកបទមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
-        const track = { id: 't' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), title, url: stored.url, dur: Math.min(7200, Math.max(0, Number(body.dur) || 0)), by: me.name };
+        const track = { id: 't' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), title, url: stored.url, dur: Math.min(7200, Math.max(0, Number(body.dur) || 0)), by: me.name, original: true, mime, size: Math.floor(b64.length * 3 / 4) };
         r.music.queue.push(track);
         const sysChat2 = (text) => { r.chat.push({ id: 'c' + Date.now().toString(36), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
         if (r.music.index < 0) { r.music.index = r.music.queue.length - 1; r.music.pos = 0; r.music.playing = true; r.music.updatedAt = Date.now(); r.music.playId = (r.music.playId || 0) + 1; sysChat2('🎵 ' + me.name + ' ចាក់បទ៖ ' + title); }
