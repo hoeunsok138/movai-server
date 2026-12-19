@@ -10864,7 +10864,7 @@ async function apiRoute(req, res, urlPath) {
           }
           return out;
         }).filter((s) => s.user);
-        mcSave();
+        if (!mcState.lastPresenceSave || Date.now() - mcState.lastPresenceSave > 60000) { mcState.lastPresenceSave = Date.now(); mcSave(); }
         return sendJSON(res, 200, {
           ok: true, now: Date.now(), me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }),
           ringtones: mcRingsFor(data, me.id),
@@ -10885,8 +10885,12 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false });
-        me.lastSeen = Date.now(); mcSave();
-        return sendJSON(res, 200, { ok: true, now: Date.now() });
+        me.lastSeen = Date.now();
+        /* presence is in-memory authoritative; persist at most every 60s so
+           4s heartbeats don't queue full-doc kv writes behind real saves */
+        const hbNow = Date.now();
+        if (!mcState.lastPresenceSave || hbNow - mcState.lastPresenceSave > 60000) { mcState.lastPresenceSave = hbNow; mcSave(); }
+        return sendJSON(res, 200, { ok: true, now: hbNow });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/profile') {
         const body = await readJSONBody(req, 12 * 1024 * 1024);
@@ -11261,7 +11265,7 @@ async function apiRoute(req, res, urlPath) {
       // WebRTC call signaling (voice + video): in-memory only for speed
       // (no kv writes -> smooth, no lag), signals expire after 2 minutes.
       const mcCalls = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: 0, signals: [] });
-      const mcPruneCalls = () => { const cut = Date.now() - 120000; mcCalls.signals = mcCalls.signals.filter((x) => x.at > cut).slice(-800); };
+      const mcPruneCalls = () => { const cut = Date.now() - 180000; mcCalls.signals = mcCalls.signals.filter((x) => x.at > cut).slice(-800); };
       if (req.method === 'POST' && urlPath === '/api/movchat/call-signal') {
         const body = await readJSONBody(req, 256 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
@@ -11282,6 +11286,7 @@ async function apiRoute(req, res, urlPath) {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
         if (!me) return sendJSON(res, 200, { ok: false });
+        me.lastSeen = Date.now(); /* 1s call poll doubles as presence heartbeat; in-memory only, no kv write */
         mcPruneCalls();
         const since = Number(q.get('since') || 0);
         const mine = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since).slice(-60);
@@ -11306,7 +11311,7 @@ async function apiRoute(req, res, urlPath) {
           return {
             id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age,
             avatar: u.avatar || '', bio: u.bio || '', createdAt: u.createdAt || 0,
-            lastSeen: u.lastSeen || 0, online: now - (u.lastSeen || 0) < 35000,
+            lastSeen: u.lastSeen || 0, online: now - (u.lastSeen || 0) < 50000,
             banned: !!u.banned, bannedAt: u.bannedAt || 0, hasPassword: !!u.pwHash,
             friends: Array.isArray(u.friends) ? u.friends.length : 0,
             requestsIn: Array.isArray(u.requestsIn) ? u.requestsIn.length : 0,
