@@ -10950,13 +10950,13 @@ async function apiRoute(req, res, urlPath) {
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
     const mcClean = (s, n) => String(s || '').trim().slice(0, n);
     const mcFriends = (data, id) => Object.values(data.users).filter((u) => u.id !== id && Array.isArray(u.friends) && u.friends.includes(id) && Array.isArray(data.users[id].friends) && data.users[id].friends.includes(u.id));
-    /* Invite rewards (Oun 2026-12-20): invite friends, 100 riel per
+    /* Invite rewards (Oun 2026-12-20): invite friends, 1000 riel per
        invitee, more invites = more money, count 1-99999, invitee must
-       play daily. Rule shown in UI: 100៛ credited ONCE per invitee
+       play daily. Rule shown in UI: 1,000៛ credited ONCE per invitee
        when they first play/active after registering via the invite
        link/code; daily play keeps their status Active. Anti-fake:
        same device or same IP as inviter = blocked, no reward. */
-    const MC_INVITE_REWARD = 100;
+    const MC_INVITE_REWARD = 1000;
     const mcInviteRefs = (data) => { if (!Array.isArray(data.referrals)) data.referrals = []; return data.referrals; };
     const mcInviteWds = (data) => { if (!Array.isArray(data.inviteWithdrawals)) data.inviteWithdrawals = []; return data.inviteWithdrawals; };
     const mcInviteBalance = (u) => Math.max(0, Math.floor(Number(u && u.inviteBalanceRiel) || 0));
@@ -10998,7 +10998,7 @@ async function apiRoute(req, res, urlPath) {
           ref.status = 'credited'; ref.creditedAt = Date.now();
           inviter.inviteBalanceRiel = mcInviteBalance(inviter) + MC_INVITE_REWARD;
           inviter.inviteEarnedRiel = mcInviteEarned(inviter) + MC_INVITE_REWARD;
-          mcAudit(data, 'invite-reward', inviter.name + ' (' + inviter.code + ') +100៛ from ' + u.name + ' (' + u.code + ')');
+          mcAudit(data, 'invite-reward', inviter.name + ' (' + inviter.code + ') +1,000៛ from ' + u.name + ' (' + u.code + ')');
           changed = true;
         }
       }
@@ -11688,7 +11688,7 @@ async function apiRoute(req, res, urlPath) {
           top: rows.slice(0, 50), me: mine });
       }
 
-      // ---- MovChat Invite rewards: 100៛ per invitee, daily play ----
+      // ---- MovChat Invite rewards: 1,000៛ per invitee, daily play ----
       if (req.method === 'GET' && urlPath === '/api/movchat/invite') {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
@@ -11702,7 +11702,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         const amountRiel = Math.floor(Number(body && body.amountRiel));
-        if (!(amountRiel >= 100)) return sendJSON(res, 200, { ok: false, error: 'ដកយ៉ាងតិច 100៛' });
+        if (!(amountRiel >= 1000)) return sendJSON(res, 200, { ok: false, error: 'ដកយ៉ាងតិច 1,000៛' });
         const khqrName = mcClean(body && body.khqrName, 80);
         if (!khqrName) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ KHQR / លេខទូរស័ព្ទទទួលលុយ' });
         const sum = mcInviteSummary(data, me);
