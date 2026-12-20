@@ -7,6 +7,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 let WebSocketLib = null;
 try { WebSocketLib = require('ws'); } catch (e) { WebSocketLib = null; }
 let NodemailerLib = null;
@@ -84,6 +85,19 @@ function sendJSON(res, code, obj, opts) {
     headers['Access-Control-Allow-Origin'] = '*';
     headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
+  }
+  /* Speed (Oun): gzip large JSON (MovChat state poll) on weak 4G */
+  const ae = String((res.req && res.req.headers && res.req.headers['accept-encoding']) || '');
+  if (body.length > 4096 && /gzip/.test(ae)) {
+    try {
+      const gz = zlib.gzipSync(body);
+      headers['Content-Encoding'] = 'gzip';
+      headers['Content-Length'] = gz.length;
+      headers['Vary'] = 'Accept-Encoding';
+      res.writeHead(code, headers);
+      res.end(gz);
+      return;
+    } catch (e) {}
   }
   res.writeHead(code, headers);
   res.end(body);
