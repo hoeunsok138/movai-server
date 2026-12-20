@@ -10782,7 +10782,7 @@ async function apiRoute(req, res, urlPath) {
        video, so f_mp3 transformation transcodes to mp3 playable on
        iPhone+Android. Applied on upload AND on serve (old messages). */
     const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
-    const mcMsgOut=(m)=>{if(!m||(m.kind!=='voice'&&m.kind!=='music')||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
+    const mcMsgOut=(m)=>{if(!m||m.kind!=='voice'||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
     const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
@@ -11348,8 +11348,7 @@ async function apiRoute(req, res, urlPath) {
         /* Voice fast, no wait (Oun 2026-12-20): voice messages exempt
            from the normal message rate — send many in a row fast.
            Only a very high abuse ceiling (600/min) remains. */
-        if (kind === 'voice') { if (!mcRate('voice:' + me.id, 600, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true }); }
-        else if (!mcRate('msg:' + me.id, Math.max(120, mcSt.rate.msgPerMin || 0), 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
+        /* NO wait/rate limit on messages/voice/Live (Oun 2026-12-20) */
         const text = mcClean(body.text, 4000);
         let url = '';
         if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
@@ -11394,8 +11393,8 @@ async function apiRoute(req, res, urlPath) {
           const pub = 'movchat/' + kind + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + (kind === 'file' || kind === 'music' ? '-' + safeName : '');
           let stored = kind === 'image'
             ? await cloudinaryStoreImage('data:' + mime + ';base64,' + b64, pub)
-            : kind === 'file'
-              ? await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub)
+            : kind === 'file' || kind === 'music'
+              ? await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub) /* music = original file bytes, no transcode */
               : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
           /* Fallback: some Android formats (amr/3gp/webm voice, odd
              files) are rejected as video/image by Cloudinary but
@@ -11405,7 +11404,7 @@ async function apiRoute(req, res, urlPath) {
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ (' + kind + ' ' + mime + ') — Internet/Server ផ្ទុកមិនបាន សូមព្យាយាមម្ដងទៀត' });
           url = stored.url;
           /* Voice/music webm-opus -> mp3 URL so iPhone can play it. */
-          if (kind === 'voice' || kind === 'music') { const u2 = mcPlayableAudioUrl(url); if (u2 !== url) { url = u2; fileMime = 'audio/mpeg'; } }
+          if (kind === 'voice') { const u2 = mcPlayableAudioUrl(url); if (u2 !== url) { url = u2; fileMime = 'audio/mpeg'; } }
         }
         let replyTo = null;
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
@@ -11986,8 +11985,8 @@ async function apiRoute(req, res, urlPath) {
         const now = Date.now();
         for (const r of Object.values(mcLive.rooms)) {
           mcBotsTick(r);
-          for (const [uid, m] of Object.entries(r.members)) if (!m.bot && now - m.lastSeen > 25000) { delete r.members[uid]; r.seats = r.seats.map((s) => s === uid ? null : s); r.requests = r.requests.filter((x) => x !== uid); }
-          if (!r.members[r.hostId] && now - r.hostSeen > 30000) delete mcLive.rooms[r.id];
+          for (const [uid, m] of Object.entries(r.members)) if (!m.bot && now - m.lastSeen > 90000) { delete r.members[uid]; r.seats = r.seats.map((s) => s === uid ? null : s); r.requests = r.requests.filter((x) => x !== uid); }
+          if (!r.members[r.hostId] && now - r.hostSeen > 120000) delete mcLive.rooms[r.id];
           else if (r.pk && r.pk.active && now > r.pk.endsAt) { r.pk.active = false; r.chat.push({ id: 'c' + now.toString(36), from: '', name: 'PK', text: '🏆 PK ចប់! ' + (r.pk.scoreA === r.pk.scoreB ? 'ស្មើគ្នា' : ((r.pk.scoreA > r.pk.scoreB ? r.pk.nameA : r.pk.nameB) + ' ឈ្នះ')) + ' (' + r.pk.scoreA + ' : ' + r.pk.scoreB + ')', at: now, sys: 1 }); }
         }
         mcLive.signals = mcLive.signals.filter((x) => now - x.at < 90000).slice(-600);
@@ -12107,13 +12106,13 @@ async function apiRoute(req, res, urlPath) {
         mcLivePrune();
         const r = mcLive.rooms[String((body && body.roomId) || '')];
         if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
-        if (me.id !== r.hostId && r.seats.indexOf(me.id) < 0) return sendJSON(res, 200, { ok: false, error: 'មានតែ Host ឬអ្នកលើកៅអី ទើប Add បទបាន 🎵' });
+        /* any real member can Add song (Oun: Add song in Live cannot) */
         if (!r.music) r.music = { queue: [], index: -1, playing: false, pos: 0, updatedAt: Date.now(), repeat: 'all', playId: 0 };
         if (r.music.queue.length >= 50) return sendJSON(res, 200, { ok: false, error: 'Playlist ពេញហើយ (50 បទ)' });
         const b64 = String((body && body.data) || '').replace(/\s/g, '');
         const maxMB = 25;
         if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxMB * 1024 * 1024 * 4 / 3) return sendJSON(res, 200, { ok: false, error: 'បទធំពេក (អតិបរមា ' + maxMB + ' MB)' });
-        const mime = mcClean(body.mime, 60) || 'audio/mpeg';
+        let mime = mcClean(body.mime, 60).split(';')[0].trim().toLowerCase(); if (!/^audio\//.test(mime)) { const _e = String(body.title||'').toLowerCase().match(/\.(mp3|m4a|wav|ogg|aac|flac|opus|amr)$/); mime = _e ? ({mp3:'audio/mpeg',m4a:'audio/mp4',wav:'audio/wav',ogg:'audio/ogg',aac:'audio/aac',flac:'audio/flac',opus:'audio/ogg',amr:'audio/amr'}[_e[1]]) : 'audio/mpeg'; }
         const title = (mcClean(body.title, 120) || 'បទចម្រៀង').replace(/\.(mp3|m4a|wav|ogg|aac|flac)$/i, '');
         const safeName = title.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60) || 'song';
         const extM = /\.(mp3|m4a|wav|ogg|aac|flac)$/i.exec(String(body.title || '')) || /audio\/(mpeg|mp4|x-m4a|wav|x-wav|ogg|aac|flac)/i.exec(mime);
