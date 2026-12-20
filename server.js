@@ -11722,7 +11722,19 @@ async function apiRoute(req, res, urlPath) {
         const all = mcCalls.signals.filter((x) => x.to === me.id && x.seq > since);
         const mine = all.slice(0, 300); /* in order; never drop the invite behind ICE */
         const nextSeq = mine.length ? mine[mine.length - 1].seq : mcCalls.seq;
-        return sendJSON(res, 200, { ok: true, now: Date.now(), seq: mcCalls.seq, nextSeq, signals: mine });
+        /* Pending invite (Oun 2026-12-20: chat appears, call popup does
+           not): always surface the latest live invite even if the
+           client's seq already passed it, so the popup cannot be lost
+           behind ICE backlog / throttled timers / app reopen. */
+        let pendingInvite = null;
+        for (let i = mcCalls.signals.length - 1; i >= 0; i--) {
+          const x = mcCalls.signals[i];
+          if (!x || x.to !== me.id || x.type !== 'invite' || Date.now() - x.at > 65000) continue;
+          const dead = mcCalls.signals.some((y) => y && y.callId === x.callId && y.seq > x.seq && ['end','reject','busy'].includes(y.type));
+          const answered = mcCalls.signals.some((y) => y && y.callId === x.callId && y.from === me.id && y.type === 'answer');
+          if (!dead && !answered) { pendingInvite = Object.assign({}, x, { fromName: (data.users[x.from] || {}).name || 'MovChat' }); break; }
+        }
+        return sendJSON(res, 200, { ok: true, now: Date.now(), seq: mcCalls.seq, nextSeq, signals: mine, pendingInvite });
       }
 
 
