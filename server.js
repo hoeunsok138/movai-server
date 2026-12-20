@@ -11059,6 +11059,10 @@ async function apiRoute(req, res, urlPath) {
       url: String(process.env.LIVEKIT_URL || st.sfu.url || '').trim(),
       apiKey: String(process.env.LIVEKIT_API_KEY || st.sfu.apiKey || '').trim(),
       apiSecret: String(process.env.LIVEKIT_API_SECRET || st.sfu.apiSecret || '').trim() }; };
+    /* One-time SFU setup (Oun 2026-12-20: no Admin Key mess): code hash
+       only in code, expires 2h, single use persisted in settings. */
+    const MC_SFU_SETUP_HASH = '8b9483f7c085264da8db0d644b74eb553b93929569652eca090689a4f9f997cf';
+    const MC_SFU_SETUP_EXP = 1797745378134;
     const mcSfuPub = (data) => { const c = mcSfuCfg(data); return { configured: !!(c.url && c.apiKey && c.apiSecret), url: c.url, apiKey: c.apiKey ? c.apiKey.slice(0,4) + '…' : '', hasSecret: !!c.apiSecret, fromEnv: !!process.env.LIVEKIT_API_SECRET }; };
     const mcSettingsPub = (data) => { const st = mcSettings(data); const out = Object.assign({}, st); out.sfu = mcSfuPub(data); return out; };
     const mcLiveKitToken = (cfg, room, identity, name, canPublish) => {
@@ -12063,6 +12067,24 @@ async function apiRoute(req, res, urlPath) {
         if(process.env.TURN_URLS&&process.env.TURN_USERNAME&&process.env.TURN_CREDENTIAL)iceServers.push({urls:process.env.TURN_URLS.split(','),username:process.env.TURN_USERNAME,credential:process.env.TURN_CREDENTIAL});
         else iceServers.push({urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'});
         return sendJSON(res,200,{ok:true,iceServers,now:Date.now()});
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/live/sfu-setup') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const st = mcSettings(data);
+        if (st.sfuSetupUsed) return sendJSON(res, 200, { ok: false, error: 'កូដប្រើរួចហើយ · Setup code already used' });
+        if (Date.now() > MC_SFU_SETUP_EXP) return sendJSON(res, 200, { ok: false, error: 'កូដផុតកំណត់ · Setup code expired' });
+        const given = crypto.createHash('sha256').update(String((body && body.code) || '').trim().toUpperCase()).digest();
+        const want = Buffer.from(MC_SFU_SETUP_HASH, 'hex');
+        if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return sendJSON(res, 200, { ok: false, error: 'កូដមិនត្រឹមត្រូវ · Wrong setup code' });
+        const u = String((body && body.url) || '').trim().slice(0, 300);
+        const k = String((body && body.apiKey) || '').trim().slice(0, 200);
+        const sec = String((body && body.apiSecret) || '').trim().slice(0, 300);
+        if (!/^wss:\/\//.test(u) || !k || !sec) return sendJSON(res, 200, { ok: false, error: 'ដាក់ URL (wss://) + API Key + API Secret ឲ្យគ្រប់' });
+        st.sfu = { url: u, apiKey: k, apiSecret: sec };
+        st.sfuSetupUsed = true;
+        mcAudit(data, 'sfu-setup', 'Live SFU configured via one-time setup code');
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, configured: true, sfu: mcSfuPub(data) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/live/sfu-token') {
         const body = await readJSONBody(req, 64 * 1024);
