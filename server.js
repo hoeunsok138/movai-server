@@ -11991,6 +11991,7 @@ async function apiRoute(req, res, urlPath) {
           else if (r.pk && r.pk.active && now > r.pk.endsAt) { r.pk.active = false; r.chat.push({ id: 'c' + now.toString(36), from: '', name: 'PK', text: '🏆 PK ចប់! ' + (r.pk.scoreA === r.pk.scoreB ? 'ស្មើគ្នា' : ((r.pk.scoreA > r.pk.scoreB ? r.pk.nameA : r.pk.nameB) + ' ឈ្នះ')) + ' (' + r.pk.scoreA + ' : ' + r.pk.scoreB + ')', at: now, sys: 1 }); }
         }
         mcLive.signals = mcLive.signals.filter((x) => now - x.at < 90000).slice(-600);
+        for (const r of Object.values(mcLive.rooms)) if (Array.isArray(r.voice)) r.voice = r.voice.filter((x) => now - x.at < 30000).slice(-80);
       };
       const mcLivePub = (r) => ({
         id: r.id, hostId: r.hostId, title: r.title, mode: r.mode, startedAt: r.startedAt,
@@ -12047,6 +12048,42 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, seq: mcLive.seq });
       }
 
+      /* ---- Relay Voice fallback (Oun 2026-12-20: Live talking still
+         not heard on his phones; WebRTC mesh failing). Seated mic sends
+         short complete audio chunks (~1.2s) through this server; other
+         members poll and play sequentially. ~1-2s latency, works on
+         any NAT/4G where peer-to-peer cannot connect. ---- */
+      if (req.method === 'POST' && urlPath === '/api/movchat/live/voice') {
+        const body = await readJSONBody(req, 512 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីផុតកំណត់ — Sign In ម្តងទៀត' });
+        mcLivePrune();
+        const r = mcLive.rooms[String((body && body.roomId) || '')];
+        if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
+        if (r.seats.indexOf(me.id) < 0 || !r.members[me.id].mic) return sendJSON(res, 200, { ok: false, error: 'Mic បិទ ឬមិននៅលើកៅអី' });
+        const b64 = String((body && body.data) || '').replace(/\s/g, '');
+        if (!b64 || b64.length > 360000 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return sendJSON(res, 200, { ok: false, error: 'សំឡេង Relay មិនត្រឹមត្រូវ' });
+        const mime = ['audio/webm','audio/ogg','audio/mp4','audio/mpeg','audio/aac','audio/wav'].includes(String(body.mime||'').split(';')[0]) ? String(body.mime).split(';')[0] : 'audio/webm';
+        if (!Array.isArray(r.voice)) r.voice = [];
+        mcLive.seq = Math.max(Date.now(), mcLive.seq + 1);
+        const chunk = { seq: mcLive.seq, from: me.id, name: me.name, mime, data: b64, at: Date.now() };
+        r.voice.push(chunk); r.voice = r.voice.filter((x) => Date.now() - x.at < 30000).slice(-80);
+        r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
+        return sendJSON(res, 200, { ok: true, seq: chunk.seq });
+      }
+      if (req.method === 'GET' && urlPath === '/api/movchat/live/voice') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីផុតកំណត់ — Sign In ម្តងទៀត' });
+        mcLivePrune();
+        const r = mcLive.rooms[String(q.get('roomId') || '')];
+        if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
+        r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
+        let since = Number(q.get('since') || 0); if (!(since >= 0) || since > mcLive.seq) since = 0;
+        const chunks = (Array.isArray(r.voice) ? r.voice : []).filter((x) => x.seq > since && x.from !== me.id).slice(0, 12);
+        return sendJSON(res, 200, { ok: true, now: Date.now(), chunks, nextSeq: chunks.length ? chunks[chunks.length - 1].seq : Math.max(since, mcLive.seq) });
+      }
+
       const mcMusicLibSave = async (me, track) => { /* Oun: Add once = saved permanently to account */
         if (!Array.isArray(me.liveMusicLib)) me.liveMusicLib = [];
         if (!me.liveMusicLib.some((x) => x && x.url === track.url)) {
@@ -12098,7 +12135,7 @@ async function apiRoute(req, res, urlPath) {
       if (req.method === 'POST' && urlPath === '/api/movchat/live') {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
-        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!me) return sendJSON(res, 200, { ok: false, authExpired: true, error: 'គណនីផុតកំណត់ — ចាកចេញ Sign In ម្តងទៀត ទើប GO LIVE បាន' });
         mcLivePrune();
         const act = String((body && body.action) || '');
         const sysChat = (r, text) => { r.chat.push({ id: 'c' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'), from: '', name: 'Live', text, at: Date.now(), sys: 1 }); if (r.chat.length > 120) r.chat = r.chat.slice(-120); };
