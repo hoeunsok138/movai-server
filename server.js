@@ -12011,6 +12011,12 @@ async function apiRoute(req, res, urlPath) {
         const sigs = mcLive.signals.filter((x) => x.roomId === r.id && x.to === me.id && x.seq > since).slice(0, 200);
         return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), signals: sigs, nextSeq: sigs.length ? sigs[sigs.length - 1].seq : mcLive.seq, coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me) });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/ice') {
+        const iceServers=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}];
+        if(process.env.TURN_URLS&&process.env.TURN_USERNAME&&process.env.TURN_CREDENTIAL)iceServers.push({urls:process.env.TURN_URLS.split(','),username:process.env.TURN_USERNAME,credential:process.env.TURN_CREDENTIAL});
+        else iceServers.push({urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'});
+        return sendJSON(res,200,{ok:true,iceServers,now:Date.now()});
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/live/signal') {
         const body = await readJSONBody(req, 256 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
