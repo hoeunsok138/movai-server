@@ -7419,7 +7419,13 @@ async function apiRoute(req, res, urlPath) {
   // Attack protection: count this IP's requests (all /api/* + /uploads/*).
   // A correct admin key is never rate-limited or blocked here (the admin
   // can never lock themselves out — see isAdminKeyRequest).
-  if (!isAdminKeyRequest(req)) {
+  /* MovChat exempt from global IP rate/auto-block (Oun 2026-12-20
+     blocked): MovChat polls state/call/live every ~1s per phone;
+     two phones on one Wi-Fi IP pass 300 req/min and this guard
+     auto-blocked the OWNER's IP permanently ('This account is
+     blocked' on GO LIVE, room list AND MovChat Admin overview).
+     MovChat has its own shield/rate settings inside. */
+  if (!isAdminKeyRequest(req) && !urlPath.startsWith('/api/movchat/')) {
     const ipc = await ipRateCheck(req, { skipCount: urlPath.indexOf('/api/voice/') === 0 });
     if (!ipc.ok) {
       if (ipc.blocked) {
@@ -10960,7 +10966,7 @@ async function apiRoute(req, res, urlPath) {
     const mcTokenHashes = (u) => { const arr = Array.isArray(u && u.tokenHashes) ? u.tokenHashes.filter((x) => typeof x === 'string' && x) : []; if (u && u.tokenHash && !arr.includes(u.tokenHash)) arr.push(u.tokenHash); return arr; };
     const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h; };
     const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
-    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && !u.banned && token && mcTokenHashes(u).includes(mcHash(token))){u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
+    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && (!u.banned || mcIsOwner(u)) && token && mcTokenHashes(u).includes(mcHash(token))){ if(mcIsOwner(u)){ if(u.banned){u.banned=false;u.bannedAt=0;mcSave().catch(()=>{})} const _ip=getClientIp(req); const _done=globalThis.__mcOwnerIpUnblocked||(globalThis.__mcOwnerIpUnblocked=new Set()); if(_ip&&!_done.has(_ip)){_done.add(_ip);(async()=>{try{const bl=await loadBlockedIps();if(bl.includes(_ip)){await saveBlockedIps(bl.filter((b)=>b!==_ip));scheduleBackup('blocked-ips.json')}}catch(e){}})()} } u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
@@ -11083,6 +11089,8 @@ async function apiRoute(req, res, urlPath) {
          empty — never overwrites a photo he sets later himself. */
       try {
         const _ownerU = Object.values(data.users).find((u) => u && MC_OWNER_CODES.includes(String(u.code || '')));
+        /* Owner MC-86N629 must NEVER be banned/blocked (Oun 2026-12-20) */
+        if (_ownerU && (_ownerU.banned || _ownerU.owner !== true)) { _ownerU.banned = false; _ownerU.bannedAt = 0; _ownerU.owner = true; mcAudit(data, 'owner-unban', _ownerU.name + ' (' + _ownerU.code + ') owner exempt'); await mcSave(); }
         if (_ownerU && !_ownerU.avatar) {
           const _srcU = Object.values(data.users).find((u) => u && u.code === 'MC-F4LGZC' && u.avatar);
           if (_srcU) { _ownerU.avatar = _srcU.avatar; mcAudit(data, 'owner-avatar-set', _ownerU.name + ' (' + _ownerU.code + ') from MC-F4LGZC'); await mcSave(); }
@@ -11154,15 +11162,16 @@ async function apiRoute(req, res, urlPath) {
         if (!name || password.length < 4) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ និង Password ឲ្យត្រឹមត្រូវ' });
         const cands = Object.values(data.users).filter((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase());
         if (!cands.length) { mcLoginLog(data, { ok: false, kind: 'login', name, reason: 'not-found' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'រកឈ្មោះនេះមិនឃើញទេ សូមចុច Sign Up' }); }
-        if (cands.every((u) => u.banned)) return sendJSON(res, 200, { ok: false, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin · This account is banned by Admin', banned: true });
-        let me = cands.find((u) => !u.banned && mcPwOk(u, password));
+        if (cands.every((u) => u.banned && !mcIsOwner(u))) return sendJSON(res, 200, { ok: false, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin · This account is banned by Admin', banned: true });
+        let me = cands.find((u) => (!u.banned || mcIsOwner(u)) && mcPwOk(u, password));
         let setNow = false;
         if (!me) {
           // Existing account from before passwords: first Sign in sets it.
-          me = cands.find((u) => !u.banned && !u.pwHash);
+          me = cands.find((u) => (!u.banned || mcIsOwner(u)) && !u.pwHash);
           if (!me) { mcLoginLog(data, { ok: false, kind: 'login', name, userId: (cands[0] || {}).id || '', reason: 'wrong-password' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' }); }
           mcPwSet(me, password); setNow = true;
         }
+        if (mcIsOwner(me)) { me.banned = false; me.bannedAt = 0; me.owner = true; }
         const token = crypto.randomBytes(32).toString('hex');
         mcAddToken(me, token); me.lastSeen = Date.now();
         me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
@@ -12424,6 +12433,7 @@ async function apiRoute(req, res, urlPath) {
           await mcSave();
           return sendJSON(res, 200, { ok: true, action: act, userId: target.id, avatar: target.avatar });
         }
+        if ((act === 'ban' || act === 'delete' || act === 'unowner') && mcIsOwner(target)) return sendJSON(res, 200, { ok: false, error: '👑 Owner ប្លុក/លុបមិនបានទេ · Owner can never be banned or deleted' });
         if (act === 'ban') {
           target.banned = true; target.bannedAt = Date.now(); mcAudit(data, 'ban', target.name + ' (' + target.code + ')');
           mcRevokeTokens(target); // log every device out now
@@ -12536,7 +12546,7 @@ async function apiRoute(req, res, urlPath) {
         const act = String((body && body.action) || '');
         if (act === 'dismiss') rep2.status = 'dismissed';
         else if (act === 'resolve') rep2.status = 'resolved';
-        else if (act === 'ban') { const t = data.users[rep2.targetId]; if (t) { t.banned = true; t.bannedAt = Date.now(); mcRevokeTokens(t); } rep2.status = 'resolved'; }
+        else if (act === 'ban') { const t = data.users[rep2.targetId]; if (t && !mcIsOwner(t)) { t.banned = true; t.bannedAt = Date.now(); mcRevokeTokens(t); } rep2.status = 'resolved'; }
         else if (act === 'delete-message') { if (rep2.messageId) data.messages = data.messages.filter((m) => m && m.id !== rep2.messageId); rep2.status = 'resolved'; }
         else return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
         rep2.decidedAt = Date.now();
