@@ -10721,6 +10721,8 @@ async function apiRoute(req, res, urlPath) {
         if (!Array.isArray(mcState.data.messages)) mcState.data.messages = [];
         if (!Array.isArray(mcState.data.stories)) mcState.data.stories = [];
         if (!Array.isArray(mcState.data.withdrawals)) mcState.data.withdrawals = [];
+        if (!Array.isArray(mcState.data.referrals)) mcState.data.referrals = [];
+        if (!Array.isArray(mcState.data.inviteWithdrawals)) mcState.data.inviteWithdrawals = [];
         /* presence survives restart/redeploy: merge newest lastSeen */
         try {
           const pres = await loadKvDoc('movchat-presence', {});
@@ -10910,7 +10912,7 @@ async function apiRoute(req, res, urlPath) {
     const mcCards = (u) => { if (!u) return 0; if (!Number.isFinite(Number(u.liveCoins))) u.liveCoins = 500; return Number(u.liveCoins); };
     const mcReceived = (u) => u ? (Number(u.liveDiamonds) || 0) : 0;
     const mcWallet = (data, u) => ({
-      cards: mcCards(u), receivedCards: mcReceived(u), coins: mcCards(u), diamonds: mcReceived(u),
+      cards: mcCards(u), receivedCards: mcReceived(u), inviteCount: mcInviteRefs(data).filter((r) => r && r.inviterId === u.id).length, inviteBalanceRiel: mcInviteBalance(u), inviteEarnedRiel: mcInviteEarned(u), invitedByCode: u.invitedByCode || '', coins: mcCards(u), diamonds: mcReceived(u),
       heartsReceived: Number(u && u.heartsReceived) || 0,
       buyRate: '45 កាត = $1', sellRate: '65 កាត = $0.50',
       packages: MC_CARD_PACKAGES,
@@ -10948,6 +10950,60 @@ async function apiRoute(req, res, urlPath) {
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
     const mcClean = (s, n) => String(s || '').trim().slice(0, n);
     const mcFriends = (data, id) => Object.values(data.users).filter((u) => u.id !== id && Array.isArray(u.friends) && u.friends.includes(id) && Array.isArray(data.users[id].friends) && data.users[id].friends.includes(u.id));
+    /* Invite rewards (Oun 2026-12-20): invite friends, 100 riel per
+       invitee, more invites = more money, count 1-99999, invitee must
+       play daily. Rule shown in UI: 100៛ credited ONCE per invitee
+       when they first play/active after registering via the invite
+       link/code; daily play keeps their status Active. Anti-fake:
+       same device or same IP as inviter = blocked, no reward. */
+    const MC_INVITE_REWARD = 100;
+    const mcInviteRefs = (data) => { if (!Array.isArray(data.referrals)) data.referrals = []; return data.referrals; };
+    const mcInviteWds = (data) => { if (!Array.isArray(data.inviteWithdrawals)) data.inviteWithdrawals = []; return data.inviteWithdrawals; };
+    const mcInviteBalance = (u) => Math.max(0, Math.floor(Number(u && u.inviteBalanceRiel) || 0));
+    const mcInviteEarned = (u) => Math.max(0, Math.floor(Number(u && u.inviteEarnedRiel) || 0));
+    const mcActiveToday = (u) => !!(u && Array.isArray(u.activeDays) && u.activeDays.includes(mcDay()));
+    const mcInviteSummary = (data, me) => {
+      const refs = mcInviteRefs(data).filter((r) => r && r.inviterId === me.id).slice().sort((a, b) => (b.at || 0) - (a.at || 0));
+      const today = mcDay();
+      const reserved = mcInviteWds(data).filter((w) => w && w.userId === me.id && w.status === 'pending').reduce((a, w) => a + (Number(w.amountRiel) || 0), 0);
+      return {
+        code: me.code, rewardRiel: MC_INVITE_REWARD,
+        total: Math.min(99999, refs.length),
+        today: refs.filter((r) => mcDay(r.at) === today).length,
+        activeToday: refs.filter((r) => mcActiveToday(data.users[r.inviteeId])).length,
+        credited: refs.filter((r) => r.status === 'credited').length,
+        pending: refs.filter((r) => r.status === 'pending').length,
+        blocked: refs.filter((r) => r.status === 'blocked').length,
+        earnedRiel: mcInviteEarned(me), balanceRiel: mcInviteBalance(me),
+        reservedRiel: reserved, availableRiel: Math.max(0, mcInviteBalance(me) - reserved),
+        list: refs.slice(0, 99999).map((r, i) => { const u = data.users[r.inviteeId];
+          return { no: refs.length - i, at: r.at || 0, status: r.status || 'pending',
+            reason: r.reason || '', rewardRiel: r.status === 'credited' ? MC_INVITE_REWARD : 0,
+            creditedAt: r.creditedAt || 0, activeToday: mcActiveToday(u),
+            lastActiveDay: u && Array.isArray(u.activeDays) && u.activeDays.length ? u.activeDays[u.activeDays.length - 1] : '',
+            user: u ? mcPub(u) : null }; }).filter((x) => x.user),
+        withdrawals: mcInviteWds(data).filter((w) => w && w.userId === me.id).slice(-30).reverse(),
+      };
+    };
+    /* Mark daily play + credit pending referral once. Returns changed. */
+    const mcInviteActivity = (data, u) => {
+      if (!u) return false; let changed = false;
+      if (!Array.isArray(u.activeDays)) u.activeDays = [];
+      const today = mcDay();
+      if (!u.activeDays.includes(today)) { u.activeDays.push(today); if (u.activeDays.length > 90) u.activeDays = u.activeDays.slice(-90); changed = true; }
+      const ref = mcInviteRefs(data).find((r) => r && r.inviteeId === u.id && r.status === 'pending');
+      if (ref) {
+        const inviter = data.users[ref.inviterId];
+        if (inviter && !inviter.banned) {
+          ref.status = 'credited'; ref.creditedAt = Date.now();
+          inviter.inviteBalanceRiel = mcInviteBalance(inviter) + MC_INVITE_REWARD;
+          inviter.inviteEarnedRiel = mcInviteEarned(inviter) + MC_INVITE_REWARD;
+          mcAudit(data, 'invite-reward', inviter.name + ' (' + inviter.code + ') +100៛ from ' + u.name + ' (' + u.code + ')');
+          changed = true;
+        }
+      }
+      return changed;
+    };
     // ---- Protection system (owner order 2026-12-19): shield settings,
     // spam/abuse reports, login/device/IP log, rate limits, backups,
     // audit log, maintenance mode. All stored in the movchat doc.
@@ -11049,6 +11105,26 @@ async function apiRoute(req, res, urlPath) {
         const now = Date.now();
         data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
+        /* Invite referral: register via ?add=CODE / ?invite=CODE */
+        try {
+          const invCode = mcClean(body && (body.inviteCode || body.add || ''), 20).toUpperCase();
+          const devId = mcClean(body && body.deviceId, 80);
+          if (devId) data.users[id].deviceIdHash = mcHash(devId);
+          data.users[id].registerIpHash = mcHash(mcIp());
+          data.users[id].activeDays = [];
+          const inviter = invCode ? Object.values(data.users).find((u) => u && u.id !== id && String(u.code || '').toUpperCase() === invCode) : null;
+          if (inviter) {
+            data.users[id].invitedBy = inviter.id; data.users[id].invitedByCode = inviter.code;
+            const sameDevice = !!(devId && inviter.deviceIdHash && inviter.deviceIdHash === mcHash(devId));
+            const sameIp = !!(inviter.lastIp && inviter.lastIp === mcIp());
+            const already = mcInviteRefs(data).some((r) => r && r.inviteeId === id);
+            if (!already) mcInviteRefs(data).push({ id: 'inv_' + crypto.randomBytes(6).toString('hex'),
+              inviterId: inviter.id, inviteeId: id, code: inviter.code, at: now,
+              status: (sameDevice || sameIp) ? 'blocked' : 'pending',
+              reason: sameDevice ? 'ឧបករណ៍តែមួយ (same device)' : sameIp ? 'IP តែមួយ (same IP)' : '',
+              creditedAt: 0 });
+          }
+        } catch (e) {}
         Object.assign(data.users[id], { lastIp: mcIp(), loginCount: 1 }, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'register', userId: id, name });
         await mcSave();
@@ -11075,6 +11151,8 @@ async function apiRoute(req, res, urlPath) {
         mcAddToken(me, token); me.lastSeen = Date.now();
         me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'login', userId: me.id, name: me.name });
+        const _devId = mcClean(body && body.deviceId, 80); if (_devId) me.deviceIdHash = mcHash(_devId);
+        mcInviteActivity(data, me);
         await mcSave();
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), passwordSetNow: setNow });
       }
@@ -11083,6 +11161,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, q.get('id'), q.get('token'));
         if (!me) { const rawU = data.users[String(q.get('id') || '')]; return sendJSON(res, 200, { ok: false, authInvalid: true, banned: !!(rawU && rawU.banned), error: rawU && rawU.banned ? 'គណនីនេះត្រូវបានប្លុកដោយ Admin' : 'សូម Sign In ម្តងទៀត' }); }
         me.lastSeen = Date.now();
+        if (mcInviteActivity(data, me)) mcSave();
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
         const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-600).map(mcMsgOut);
@@ -11120,7 +11199,7 @@ async function apiRoute(req, res, urlPath) {
         me.lastSeen = Date.now();
         /* presence in-memory authoritative; small presence doc saved
            at most every 15s (not the full movchat doc) */
-        const hbNow = Date.now(); mcPresenceSave();
+        const hbNow = Date.now(); if (mcInviteActivity(data, me)) mcSave(); mcPresenceSave();
         return sendJSON(res, 200, { ok: true, now: hbNow });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/profile') {
@@ -11609,6 +11688,33 @@ async function apiRoute(req, res, urlPath) {
           top: rows.slice(0, 50), me: mine });
       }
 
+      // ---- MovChat Invite rewards: 100៛ per invitee, daily play ----
+      if (req.method === 'GET' && urlPath === '/api/movchat/invite') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const _devId2 = mcClean(q.get('deviceId'), 80); if (_devId2) me.deviceIdHash = mcHash(_devId2);
+        if (mcInviteActivity(data, me) || _devId2) await mcSave();
+        return sendJSON(res, 200, { ok: true, invite: mcInviteSummary(data, me) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/invite/withdraw') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const amountRiel = Math.floor(Number(body && body.amountRiel));
+        if (!(amountRiel >= 100)) return sendJSON(res, 200, { ok: false, error: 'ដកយ៉ាងតិច 100៛' });
+        const khqrName = mcClean(body && body.khqrName, 80);
+        if (!khqrName) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ KHQR / លេខទូរស័ព្ទទទួលលុយ' });
+        const sum = mcInviteSummary(data, me);
+        if (amountRiel > sum.availableRiel) return sendJSON(res, 200, { ok: false, error: 'លុយ Invite មិនគ្រប់ទេ (ដកបាន ' + sum.availableRiel.toLocaleString() + '៛' + (sum.reservedRiel ? ', កំពុងរង់ចាំដក ' + sum.reservedRiel.toLocaleString() + '៛' : '') + ')' });
+        const w = { id: 'iwd_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+          userId: me.id, name: me.name, code: me.code, amountRiel, khqrName,
+          note: mcClean(body && body.note, 200), status: 'pending', at: Date.now() };
+        mcInviteWds(data).push(w);
+        mcAudit(data, 'invite-withdraw-request', me.name + ' (' + me.code + ') ' + amountRiel + '៛');
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, withdrawal: w, invite: mcInviteSummary(data, me) });
+      }
       // ---- MovChat Cards wallet: buy / withdraw / avatar frames ----
       if (req.method === 'GET' && urlPath === '/api/movchat/wallet/status') {
         const q = new URL(req.url, 'http://localhost').searchParams;
@@ -12225,6 +12331,8 @@ async function apiRoute(req, res, urlPath) {
           storageActive: users.filter((u) => u.storageActive).length,
           pendingOrders: orders.filter((o) => o.status === 'pending').length,
           pendingWithdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).filter((w) => w && w.status === 'pending').length,
+          pendingInviteWithdrawals: mcInviteWds(data).filter((w) => w && w.status === 'pending').length,
+          inviteTotal: mcInviteRefs(data).length, inviteCredited: mcInviteRefs(data).filter((r) => r && r.status === 'credited').length,
           approvedOrders: orders.filter((o) => o.status === 'approved').length,
           revenueApproved: Math.round(orders.filter((o) => o.status === 'approved').reduce((a2, o) => a2 + o.amount, 0) * 100) / 100,
           totalMessages: data.messages.length,
@@ -12234,7 +12342,7 @@ async function apiRoute(req, res, urlPath) {
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders, withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), shield: mcShield(data), settings: mcSt, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders, withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSt, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await adminKeyOk(req);
@@ -12289,6 +12397,29 @@ async function apiRoute(req, res, urlPath) {
 
       // ---- Protection / Security admin (owner order 2026-12-19) ----
 
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/invite-withdraw-action') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        const w = mcInviteWds(data).find((x) => x && x.id === String((body && body.id) || ''));
+        const act = String((body && body.action) || '');
+        if (!w) return sendJSON(res, 200, { ok: false, error: 'រកសំណើដកលុយ Invite មិនឃើញទេ' });
+        if (w.status !== 'pending') return sendJSON(res, 200, { ok: false, error: 'សំណើនេះបានសម្រេចរួចហើយ' });
+        if (act === 'approve') {
+          const target = data.users[w.userId];
+          if (!target) return sendJSON(res, 200, { ok: false, error: 'រកគណនី MovChat មិនឃើញទេ' });
+          if (mcInviteBalance(target) < w.amountRiel) return sendJSON(res, 200, { ok: false, error: 'លុយ Invite របស់គេមិនគ្រប់ទៀតទេ (មាន ' + mcInviteBalance(target).toLocaleString() + '៛, សុំដក ' + Number(w.amountRiel).toLocaleString() + '៛)' });
+          target.inviteBalanceRiel = mcInviteBalance(target) - w.amountRiel;
+          w.status = 'approved'; w.decidedAt = Date.now(); w.paidAt = Date.now();
+          w.adminNote = 'Admin បង់តាម KHQR ដោយដៃ ' + Number(w.amountRiel).toLocaleString() + '៛';
+          mcAudit(data, 'invite-withdraw-approve', w.name + ' (' + w.code + ') ' + w.amountRiel + '៛');
+        } else if (act === 'reject') {
+          w.status = 'rejected'; w.decidedAt = Date.now();
+          mcAudit(data, 'invite-withdraw-reject', w.name + ' (' + w.code + ') ' + w.amountRiel + '៛');
+        } else return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, withdrawal: w });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/withdraw-action') {
         const a = await adminKeyOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
