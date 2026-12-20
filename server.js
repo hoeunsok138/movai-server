@@ -11811,6 +11811,65 @@ async function apiRoute(req, res, urlPath) {
       }
 
 
+      // ---- MovChat Movies: owner adds own movies by YouTube link ----
+      // Oun adds himself: link (video/playlist) + title + category +
+      // episodes. Saved on server (data.movies, newest first) so every
+      // phone sees them on top. Only owner can add/delete own movies.
+      if (urlPath === '/api/movchat/movies' && (req.method === 'GET' || req.method === 'POST')) {
+        const MC_MV_CATS = ['khmerdub','series','chinese','hollywood','romance','comedy','drama','action','fantasy','horror','anim','scifi','classic'];
+        const mvList = () => { if (!Array.isArray(data.movies)) data.movies = []; return data.movies; };
+        const mvParse = (raw) => {
+          const t = String(raw || '').trim();
+          let vid = '', pl = '';
+          const lm = t.match(/[?&]list=([A-Za-z0-9_-]{10,})/); if (lm) pl = lm[1];
+          const vm = t.match(/(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+          if (vm) vid = vm[1];
+          if (!vid && !pl && /^[A-Za-z0-9_-]{11}$/.test(t)) vid = t;
+          if (!vid && !pl && /^(PL|UU|OL|RD)[A-Za-z0-9_-]{10,}$/.test(t)) pl = t;
+          return { vid, pl };
+        };
+        if (req.method === 'GET') {
+          const q = new URL(req.url, 'http://localhost').searchParams;
+          const me = mcAuth(data, q.get('id'), q.get('token'));
+          if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+          return sendJSON(res, 200, { ok: true, owner: mcIsOwner(me), movies: mvList().slice(0, 500) });
+        }
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        if (!mcIsOwner(me)) return sendJSON(res, 200, { ok: false, error: 'មានតែម្ចាស់ទេ ទើបដាក់រឿងបាន' });
+        const action = String((body && body.action) || 'add');
+        if (action === 'delete') {
+          const mid = mcClean(body && body.movieId, 80);
+          const before = mvList().length;
+          data.movies = mvList().filter((m) => !(m && m.id === mid && m.by === me.id));
+          if (data.movies.length === before) return sendJSON(res, 200, { ok: false, error: 'រករឿងនេះមិនឃើញទេ' });
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, movies: data.movies.slice(0, 500) });
+        }
+        const title = mcClean(body && body.title, 140);
+        if (!title) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះរឿង' });
+        const { vid, pl } = mvParse(body && body.link);
+        if (!vid && !pl) return sendJSON(res, 200, { ok: false, error: 'Link YouTube មិនត្រឹមត្រូវទេ សូម Copy Link វីដេអូ ឬ Playlist មកដាក់' });
+        let cats = (Array.isArray(body && body.cats) ? body.cats : [body && body.cat]).filter((c) => MC_MV_CATS.includes(c));
+        const eps = Math.max(1, Math.min(999, Math.floor(Number(body && body.episodes)) || 1));
+        if ((pl || eps > 1) && !cats.includes('series')) cats.push('series');
+        if (!cats.length) cats = ['drama'];
+        const movie = {
+          id: 'own-' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+          t: title, y: 'ម្ចាស់ដាក់', d: pl ? ('ភាគ 1–' + eps) : 'ភាពយន្តពេញ',
+          c: [...new Set(cats)], src: 'ម្ចាស់ MovChat ដាក់ខ្លួនឯង',
+          desc: mcClean(body && body.desc, 500) || title,
+          by: me.id, at: Date.now(), own: true,
+        };
+        if (pl) { movie.pl = pl; movie.eps = eps; if (vid) movie.thumb = vid; }
+        else movie.vid = vid;
+        mvList().unshift(movie);
+        data.movies = mvList().slice(0, 500);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, movie, movies: data.movies.slice(0, 500) });
+      }
+
       // ---- MovChat Rank leaderboard (Oun 2026-12-20: Rank Top 1,
       // big Lv, many cards, numbered order). Real users only (Live bots
       // are ephemeral room members, never in data.users). Tabs:
