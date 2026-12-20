@@ -11046,7 +11046,29 @@ async function apiRoute(req, res, urlPath) {
       if (!Array.isArray(data.ringtones)) data.ringtones = [];
       if (typeof st.ringtoneDefaultIn !== 'string') st.ringtoneDefaultIn = 'builtin:movchat';
       if (typeof st.ringtoneDefaultOut !== 'string') st.ringtoneDefaultOut = 'builtin:classic';
+      if (!st.sfu || typeof st.sfu !== 'object') st.sfu = { url: '', apiKey: '', apiSecret: '' };
+      for (const k of ['url','apiKey','apiSecret']) if (typeof st.sfu[k] !== 'string') st.sfu[k] = '';
       return st;
+    };
+    /* Live SFU (Bigo-like, Oun 2026-12-20): LiveKit Cloud free tier.
+       Render blocks inbound UDP + no public IP, so self-hosted mediasoup
+       cannot work there — hosted SFU is the honest route. Keys from env
+       (LIVEKIT_URL/API_KEY/API_SECRET) or MovChat Admin paste; secret
+       never returned to any client. */
+    const mcSfuCfg = (data) => { const st = mcSettings(data); return {
+      url: String(process.env.LIVEKIT_URL || st.sfu.url || '').trim(),
+      apiKey: String(process.env.LIVEKIT_API_KEY || st.sfu.apiKey || '').trim(),
+      apiSecret: String(process.env.LIVEKIT_API_SECRET || st.sfu.apiSecret || '').trim() }; };
+    const mcSfuPub = (data) => { const c = mcSfuCfg(data); return { configured: !!(c.url && c.apiKey && c.apiSecret), url: c.url, apiKey: c.apiKey ? c.apiKey.slice(0,4) + '…' : '', hasSecret: !!c.apiSecret, fromEnv: !!process.env.LIVEKIT_API_SECRET }; };
+    const mcSettingsPub = (data) => { const st = mcSettings(data); const out = Object.assign({}, st); out.sfu = mcSfuPub(data); return out; };
+    const mcLiveKitToken = (cfg, room, identity, name, canPublish) => {
+      const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+      const now = Math.floor(Date.now()/1000);
+      const head = b64({ alg: 'HS256', typ: 'JWT' });
+      const body = b64({ iss: cfg.apiKey, sub: identity, name: name || identity, nbf: now - 10, exp: now + 6*3600,
+        video: { room, roomJoin: true, canPublish: !!canPublish, canSubscribe: true, canPublishData: true } });
+      const sig = crypto.createHmac('sha256', cfg.apiSecret).update(head + '.' + body).digest('base64url');
+      return head + '.' + body + '.' + sig;
     };
     const MC_BUILTIN_RINGS = ['builtin:movchat', 'builtin:classic', 'builtin:soft', 'builtin:party', 'builtin:bell', 'builtin:sunrise', 'builtin:ocean', 'builtin:galaxy', 'builtin:love', 'builtin:drum', 'builtin:silent'];
     const mcRingPub = (r) => r ? { id: r.id, name: r.name || 'Ringtone', url: r.url || '', size: Number(r.size) || 0, enabled: r.enabled !== false, mine: !!r.ownerId, createdAt: r.createdAt || 0 } : null;
@@ -12042,6 +12064,19 @@ async function apiRoute(req, res, urlPath) {
         else iceServers.push({urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'});
         return sendJSON(res,200,{ok:true,iceServers,now:Date.now()});
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/live/sfu-token') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'សូម Sign In ម្តងទៀត' });
+        const cfg = mcSfuCfg(data);
+        if (!(cfg.url && cfg.apiKey && cfg.apiSecret)) return sendJSON(res, 200, { ok: true, configured: false });
+        mcLivePrune();
+        const r = mcLive.rooms[String((body && body.roomId) || '')];
+        if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, configured: true, error: 'មិននៅក្នុងបន្ទប់ Live នេះទេ' });
+        const seated = r.hostId === me.id || (Array.isArray(r.seats) && r.seats.includes(me.id));
+        return sendJSON(res, 200, { ok: true, configured: true, url: cfg.url,
+          token: mcLiveKitToken(cfg, 'movchat-' + r.id, me.id, me.name, seated), canPublish: seated });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/live/signal') {
         const body = await readJSONBody(req, 256 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
@@ -12410,7 +12445,7 @@ async function apiRoute(req, res, urlPath) {
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders, withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSt, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders, withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await adminKeyOk(req);
@@ -12518,7 +12553,7 @@ async function apiRoute(req, res, urlPath) {
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const ipMap = {};
         for (const l of data.logins) { if (!l || !l.ip) continue; const r = ipMap[l.ip] || (ipMap[l.ip] = { ip: l.ip, total: 0, failed: 0, lastAt: 0, device: '', model: '', names: [] }); r.total++; if (!l.ok) r.failed++; if (l.at > r.lastAt) { r.lastAt = l.at; r.device = l.device || ''; r.model = l.model || ''; } if (l.name && !r.names.includes(l.name)) r.names.push(l.name); }
-        return sendJSON(res, 200, { ok: true, shield: mcShield(data), settings: mcSt,
+        return sendJSON(res, 200, { ok: true, shield: mcShield(data), settings: mcSettingsPub(data),
           reports: data.reports.slice(-200).reverse(),
           logins: data.logins.slice(-200).reverse(),
           audit: data.audit.slice(-200).reverse(),
@@ -12534,9 +12569,15 @@ async function apiRoute(req, res, urlPath) {
         if (typeof body.blockLinks === 'boolean') mcSt.blockLinks = body.blockLinks;
         if (Array.isArray(body.spamWords)) mcSt.spamWords = body.spamWords.map((w) => mcClean(w, 40)).filter(Boolean).slice(0, 100);
         if (body.rate && typeof body.rate === 'object') for (const k of ['msgPerMin', 'loginPerHour', 'registerPerHour', 'reportPerDay']) { const v = Math.floor(Number(body.rate[k])); if (v >= 1 && v <= 10000) mcSt.rate[k] = v; }
+        if (body.sfu && typeof body.sfu === 'object') {
+          if (typeof body.sfu.url === 'string') { const u = body.sfu.url.trim().slice(0,300); if (!u || /^wss:\/\//.test(u)) mcSt.sfu.url = u; }
+          if (typeof body.sfu.apiKey === 'string' && body.sfu.apiKey.trim()) mcSt.sfu.apiKey = body.sfu.apiKey.trim().slice(0,200);
+          if (typeof body.sfu.apiSecret === 'string' && body.sfu.apiSecret.trim()) mcSt.sfu.apiSecret = body.sfu.apiSecret.trim() === 'CLEAR' ? '' : body.sfu.apiSecret.trim().slice(0,300);
+          if (body.sfu.clear === true) mcSt.sfu = { url: '', apiKey: '', apiSecret: '' };
+        }
         mcAudit(data, 'settings', 'maintenance=' + mcSt.maintenance + ' blockLinks=' + mcSt.blockLinks + ' spamWords=' + mcSt.spamWords.length + ' rate=' + JSON.stringify(mcSt.rate));
         await mcSave();
-        return sendJSON(res, 200, { ok: true, settings: mcSt, shield: mcShield(data) });
+        return sendJSON(res, 200, { ok: true, settings: mcSettingsPub(data), shield: mcShield(data) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/report-action') {
         const a = await adminKeyOk(req);
