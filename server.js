@@ -11816,7 +11816,7 @@ async function apiRoute(req, res, urlPath) {
       // episodes. Saved on server (data.movies, newest first) so every
       // phone sees them on top. Only owner can add/delete own movies.
       if (urlPath === '/api/movchat/movies' && (req.method === 'GET' || req.method === 'POST')) {
-        const MC_MV_CATS = ['khmerdub','series','chinese','hollywood','romance','comedy','drama','action','fantasy','horror','anim','scifi','classic'];
+        const MC_MV_CATS = ['chinaai','khmerdub','series','chinese','hollywood','romance','comedy','drama','action','fantasy','horror','anim','scifi','classic'];
         const mvList = () => { if (!Array.isArray(data.movies)) data.movies = []; return data.movies; };
         const mvParse = (raw) => {
           const t = String(raw || '').trim();
