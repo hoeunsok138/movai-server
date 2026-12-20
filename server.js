@@ -11250,7 +11250,11 @@ async function apiRoute(req, res, urlPath) {
           if (!['text','image','sticker'].includes(kind)) return sendJSON(res, 200, { ok: false, error: '👋 មុនជាមិត្តផ្ញើបានតែអក្សរ រូបភាព Sticker — ទទួល Add Friend សិនទើបផ្ញើបានទាំងអស់', needFriend: true, helloSent, helloLimit: 2 });
           if (helloSent >= 2) return sendJSON(res, 200, { ok: false, error: '👋 ផ្ញើ Hi បាន 2 ដងហើយ — រង់ចាំគេទទួល Add Friend សិន ទើបឆាតបានពេញលេញ', needFriend: true, helloSent, helloLimit: 2 });
         }
-        if (!mcRate('msg:' + me.id, mcSt.rate.msgPerMin, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
+        /* Voice fast, no wait (Oun 2026-12-20): voice messages exempt
+           from the normal message rate — send many in a row fast.
+           Only a very high abuse ceiling (600/min) remains. */
+        if (kind === 'voice') { if (!mcRate('voice:' + me.id, 600, 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true }); }
+        else if (!mcRate('msg:' + me.id, Math.max(120, mcSt.rate.msgPerMin || 0), 60000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើលឿនពេក សូមរង់ចាំបន្តិច · Sending too fast', rateLimited: true });
         const text = mcClean(body.text, 4000);
         let url = '';
         if (kind === 'text' && !text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
