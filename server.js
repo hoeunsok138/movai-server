@@ -10967,6 +10967,22 @@ async function apiRoute(req, res, urlPath) {
     const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h; };
     const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && (!u.banned || mcIsOwner(u)) && token && mcTokenHashes(u).includes(mcHash(token))){ if(mcIsOwner(u)){ if(u.banned){u.banned=false;u.bannedAt=0;mcSave().catch(()=>{})} const _ip=getClientIp(req); const _done=globalThis.__mcOwnerIpUnblocked||(globalThis.__mcOwnerIpUnblocked=new Set()); if(_ip&&!_done.has(_ip)){_done.add(_ip);(async()=>{try{const bl=await loadBlockedIps();if(bl.includes(_ip)){await saveBlockedIps(bl.filter((b)=>b!==_ip));scheduleBackup('blocked-ips.json')}}catch(e){}})()} } u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
+    /* Pending call invite on the CHAT channel (Oun 2026-12-20 video:
+       chat pops up, call does not): state+heartbeat already reach the
+       phone every ~1s, so carry the live invite there too — popup no
+       longer depends on the separate call-poll timer surviving. */
+    const mcPendingInviteFor = (data, meId) => {
+      const C = globalThis.__movchatCalls || (globalThis.__movchatCalls = { seq: Date.now(), signals: [], loaded: false, loading: null });
+      if (!C.loaded && !C.loading) { C.loading = (async () => { try { const d = await loadKvDoc('movchat-calls', { seq: 0, signals: [] }); const cut = Date.now() - 180000; const seen = new Set(C.signals.map((x) => x.seq)); for (const x of (Array.isArray(d.signals) ? d.signals : [])) if (x && x.at > cut && !seen.has(x.seq)) C.signals.push(x); C.signals.sort((a, b) => a.seq - b.seq); C.seq = Math.max(C.seq, Number(d.seq) || 0); } catch (e) {} C.loaded = true; })(); }
+      for (let i = C.signals.length - 1; i >= 0; i--) {
+        const x = C.signals[i];
+        if (!x || x.to !== meId || x.type !== 'invite' || Date.now() - x.at > 75000) continue;
+        const dead = C.signals.some((y) => y && y.callId === x.callId && y.seq > x.seq && ['end','reject','busy'].includes(y.type));
+        const answered = C.signals.some((y) => y && y.callId === x.callId && y.from === meId && y.type === 'answer');
+        if (!dead && !answered) return Object.assign({}, x, { fromName: (data.users[x.from] || {}).name || 'MovChat' });
+      }
+      return null;
+    };
     const mcPwSet = (u, pw) => { u.pwSalt = crypto.randomBytes(16).toString('hex'); u.pwHash = crypto.scryptSync(String(pw), u.pwSalt, 32).toString('hex'); };
     const mcPwOk = (u, pw) => { if (!u || !u.pwHash || !u.pwSalt || !pw) return false; const h = crypto.scryptSync(String(pw), u.pwSalt, 32); const e = Buffer.from(u.pwHash, 'hex'); return e.length === h.length && crypto.timingSafeEqual(e, h); };
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
@@ -11240,7 +11256,8 @@ async function apiRoute(req, res, urlPath) {
           storyLimit: mcPremium(me) ? null : 5,
           maintenance: { on: mcSt.maintenance, msg: mcSt.maintenanceMsg },
           premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 },
-          storage: mcStorageInfo(data, me)
+          storage: mcStorageInfo(data, me),
+          pendingInvite: mcPendingInviteFor(data, me.id)
         });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
@@ -11251,7 +11268,7 @@ async function apiRoute(req, res, urlPath) {
         /* presence in-memory authoritative; small presence doc saved
            at most every 15s (not the full movchat doc) */
         const hbNow = Date.now(); if (mcInviteActivity(data, me)) mcSave(); mcPresenceSave();
-        return sendJSON(res, 200, { ok: true, now: hbNow });
+        return sendJSON(res, 200, { ok: true, now: hbNow, pendingInvite: mcPendingInviteFor(data, me.id) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/profile') {
         const body = await readJSONBody(req, 12 * 1024 * 1024);
@@ -11881,7 +11898,7 @@ async function apiRoute(req, res, urlPath) {
         const sig = { seq: mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
         mcCalls.signals.push(sig); mcCallsSave();
         me.lastSeen = Date.now();
-        return sendJSON(res, 200, { ok: true, seq: sig.seq });
+        return sendJSON(res, 200, { ok: true, seq: sig.seq, calleeOnline: Date.now() - mcLastSeen(other) < 90000, calleeLastSeen: mcLastSeen(other) });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/call-poll') {
         const q = new URL(req.url, 'http://localhost').searchParams;
@@ -11897,14 +11914,7 @@ async function apiRoute(req, res, urlPath) {
            not): always surface the latest live invite even if the
            client's seq already passed it, so the popup cannot be lost
            behind ICE backlog / throttled timers / app reopen. */
-        let pendingInvite = null;
-        for (let i = mcCalls.signals.length - 1; i >= 0; i--) {
-          const x = mcCalls.signals[i];
-          if (!x || x.to !== me.id || x.type !== 'invite' || Date.now() - x.at > 65000) continue;
-          const dead = mcCalls.signals.some((y) => y && y.callId === x.callId && y.seq > x.seq && ['end','reject','busy'].includes(y.type));
-          const answered = mcCalls.signals.some((y) => y && y.callId === x.callId && y.from === me.id && y.type === 'answer');
-          if (!dead && !answered) { pendingInvite = Object.assign({}, x, { fromName: (data.users[x.from] || {}).name || 'MovChat' }); break; }
-        }
+        const pendingInvite = mcPendingInviteFor(data, me.id);
         return sendJSON(res, 200, { ok: true, now: Date.now(), seq: mcCalls.seq, nextSeq, signals: mine, pendingInvite });
       }
 
