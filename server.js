@@ -10709,7 +10709,9 @@ async function apiRoute(req, res, urlPath) {
   // in-memory cached + serialized writes. Media -> Cloudinary.
   // Auth: per-user secret token (sha256 hash stored), returned once at
   // signup and kept on the device.
-  if (urlPath.startsWith('/api/movchat/')) {
+  // GET /api/movchat/apk is handled by the public APK handler below —
+  // exclude it here or this router returns "unknown endpoint" first.
+  if (urlPath.startsWith('/api/movchat/') && !(req.method === 'GET' && urlPath === '/api/movchat/apk')) {
     const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
       if (!mcState.data) {
@@ -10756,6 +10758,13 @@ async function apiRoute(req, res, urlPath) {
        room right now -> liveRoomId+liveRole in mcPub so every name in
        the app shows a small LIVE badge; cleared on leave/end/prune. */
     const mcLiveOf=(uid)=>{const L=globalThis.__movchatLive;if(!L||!uid)return null;const now=Date.now();for(const r of Object.values(L.rooms||{})){const m=r.members&&r.members[uid];if(!m||m.bot)continue;if(now-(Number(m.lastSeen)||0)>25000)continue;const role=r.hostId===uid?'host':(Array.isArray(r.seats)&&r.seats.includes(uid)?'seat':'');if(role)return{roomId:r.id,role}}return null};
+    /* Voice playable everywhere (Oun 2026-12-20): Android records
+       webm/opus (also ogg/amr/3gp) which iPhone Safari cannot play
+       ('ចាក់សំឡេងមិនបានទេ'). Cloudinary stored it as resource_type
+       video, so f_mp3 transformation transcodes to mp3 playable on
+       iPhone+Android. Applied on upload AND on serve (old messages). */
+    const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
+    const mcMsgOut=(m)=>{if(!m||(m.kind!=='voice'&&m.kind!=='music')||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
     const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
@@ -11076,7 +11085,7 @@ async function apiRoute(req, res, urlPath) {
         me.lastSeen = Date.now();
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
-        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-600);
+        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-600).map(mcMsgOut);
         const stories = data.stories.map((s) => {
           const views = Array.isArray(s.views) ? s.views : [];
           const likes = Array.isArray(s.likes) ? s.likes : [];
@@ -11296,6 +11305,8 @@ async function apiRoute(req, res, urlPath) {
           if ((!stored || !stored.url) && kind === 'file') stored = await cloudinaryStoreRaw('data:application/octet-stream;base64,' + b64, pub + '-bin');
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ (' + kind + ' ' + mime + ') — Internet/Server ផ្ទុកមិនបាន សូមព្យាយាមម្ដងទៀត' });
           url = stored.url;
+          /* Voice/music webm-opus -> mp3 URL so iPhone can play it. */
+          if (kind === 'voice' || kind === 'music') { const u2 = mcPlayableAudioUrl(url); if (u2 !== url) { url = u2; fileMime = 'audio/mpeg'; } }
         }
         let replyTo = null;
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
