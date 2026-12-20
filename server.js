@@ -11269,21 +11269,37 @@ async function apiRoute(req, res, urlPath) {
           const maxMB = kind === 'video' ? (prem ? 50 : 25) : kind === 'image' ? (prem ? 20 : 10) : kind === 'file' ? (prem ? 25 : 10) : (prem ? 15 : 6);
           const maxB64 = maxMB * 1024 * 1024 * 4 / 3;
           if (!b64 || !/^[A-Za-z0-9+/=]+$/.test(b64) || b64.length > maxB64) return sendJSON(res, 200, { ok: false, error: 'ឯកសារធំពេក (អតិបរមា ' + maxMB + ' MB' + (prem ? ' Premium ♛' : ' — Premium បានធំជាង') + ')' });
-          const mime = mcClean(body.mime, 60) || (kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : kind === 'file' ? 'application/octet-stream' : 'audio/webm');
+          /* Android/Oppo fix 2026-12-20: Android Chrome often sends
+             empty mime or 'audio/webm;codecs=opus' / 'video/3gpp' /
+             'audio/amr' — Cloudinary rejects data URIs with params or
+             empty mime ('ផ្ញើឯកសារមិនបានទេ' on Oppo, iPhone fine).
+             Normalize: strip params, guess from filename extension. */
+          const extMime = { mp3:'audio/mpeg', m4a:'audio/mp4', aac:'audio/aac', wav:'audio/wav', ogg:'audio/ogg', oga:'audio/ogg', opus:'audio/ogg', webm: kind==='video'?'video/webm':'audio/webm', amr:'audio/amr', '3gp':'video/3gpp', '3gpp':'video/3gpp', mp4: kind==='voice'||kind==='music'?'audio/mp4':'video/mp4', mov:'video/quicktime', mkv:'video/x-matroska', jpg:'image/jpeg', jpeg:'image/jpeg', png:'image/png', gif:'image/gif', webp:'image/webp', heic:'image/heic', heif:'image/heif', pdf:'application/pdf', zip:'application/zip', apk:'application/vnd.android.package-archive', txt:'text/plain', doc:'application/msword', docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls:'application/vnd.ms-excel', xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
+          let mime = mcClean(body.mime, 80).split(';')[0].trim().toLowerCase();
+          const ext = String(body.name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+          if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(mime) || mime === 'application/octet-stream') mime = (ext && extMime[ext[1]]) || mime;
+          if (!/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(mime)) mime = kind === 'image' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : kind === 'file' ? 'application/octet-stream' : 'audio/webm';
           fileMime = mime;
           fileName = mcClean(body.name, 160);
           fileSize = Math.min(maxMB * 1024 * 1024, Math.max(0, Number(body.size) || Math.floor(b64.length * 3 / 4)));
           const safeName = (fileName || kind).replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 60);
           const pub = 'movchat/' + kind + '/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999) + (kind === 'file' || kind === 'music' ? '-' + safeName : '');
-          const stored = kind === 'image'
+          let stored = kind === 'image'
             ? await cloudinaryStoreImage('data:' + mime + ';base64,' + b64, pub)
             : kind === 'file'
               ? await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub)
               : await cloudinaryStoreAudio('data:' + mime + ';base64,' + b64, pub);
-          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ — សូមព្យាយាមម្ដងទៀត' });
+          /* Fallback: some Android formats (amr/3gp/webm voice, odd
+             files) are rejected as video/image by Cloudinary but
+             store fine as raw — never fail the send for that. */
+          if ((!stored || !stored.url) && kind !== 'file') stored = await cloudinaryStoreRaw('data:' + mime + ';base64,' + b64, pub + '-raw');
+          if ((!stored || !stored.url) && kind === 'file') stored = await cloudinaryStoreRaw('data:application/octet-stream;base64,' + b64, pub + '-bin');
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើឯកសារមិនបានទេ (' + kind + ' ' + mime + ') — Internet/Server ផ្ទុកមិនបាន សូមព្យាយាមម្ដងទៀត' });
           url = stored.url;
         }
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false };
+        let replyTo = null;
+        if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false, reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
@@ -11317,6 +11333,36 @@ async function apiRoute(req, res, urlPath) {
         data.messages.splice(idx, 1);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/react') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
+        if (!m || (m.from !== me.id && m.to !== me.id)) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
+        const emoji = ['❤️','👍','😂','😮','😢','🙏'].includes(body.emoji) ? body.emoji : '❤️';
+        if (!Array.isArray(m.reactions)) m.reactions = [];
+        const ix = m.reactions.findIndex((r) => r && r.userId === me.id);
+        if (ix >= 0 && m.reactions[ix].emoji === emoji) m.reactions.splice(ix, 1);
+        else if (ix >= 0) m.reactions[ix] = { userId: me.id, emoji, at: Date.now() };
+        else m.reactions.push({ userId: me.id, emoji, at: Date.now() });
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, reactions: m.reactions });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/forward') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        const other = data.users[String((body && body.to) || '')];
+        if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
+        const src = data.messages.find((x) => x && x.id === String((body && body.messageId) || '') && (x.from === me.id || x.to === me.id));
+        if (!src) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
+        const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
+        if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'Forward បានតែទៅមិត្តភក្តិទេ' });
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind: src.kind, text: src.text || '', url: src.url || '', name: src.name || '', size: src.size || 0, mime: src.mime || '', lat: src.lat != null ? src.lat : null, lng: src.lng != null ? src.lng : null, code: src.code || '', dur: src.dur || 0, at: Date.now(), read: false, listened: false, reactions: [], replyTo: null, forwarded: true };
+        data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
+        if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, message: msg });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/story') {
         const body = await readJSONBody(req, 76 * 1024 * 1024);
