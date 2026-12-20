@@ -10743,6 +10743,7 @@ async function apiRoute(req, res, urlPath) {
         if (!Array.isArray(mcState.data.withdrawals)) mcState.data.withdrawals = [];
         if (!Array.isArray(mcState.data.referrals)) mcState.data.referrals = [];
         if (!Array.isArray(mcState.data.inviteWithdrawals)) mcState.data.inviteWithdrawals = [];
+        if (!Array.isArray(mcState.data.groups)) mcState.data.groups = [];
         /* presence survives restart/redeploy: merge newest lastSeen */
         try {
           const pres = await loadKvDoc('movchat-presence', {});
@@ -10988,6 +10989,30 @@ async function apiRoute(req, res, urlPath) {
     const mcDay = (ts) => new Date(ts || Date.now()).toLocaleDateString('en-CA', { timeZone: 'Asia/Phnom_Penh' });
     const mcClean = (s, n) => String(s || '').trim().slice(0, n);
     const mcFriends = (data, id) => Object.values(data.users).filter((u) => u.id !== id && Array.isArray(u.friends) && u.friends.includes(id) && Array.isArray(data.users[id].friends) && data.users[id].friends.includes(u.id));
+    /* Groups (Oun 2026-12-20): create group, pull friends in, group
+       chat + group video call face together. Group messages carry
+       groupId and to=groupId so the existing thread renders them. */
+    const mcGroups = (data) => { if (!Array.isArray(data.groups)) data.groups = []; return data.groups; };
+    const mcGroupById = (data, gid) => mcGroups(data).find((g) => g && g.id === String(gid || '')) || null;
+    const mcInGroup = (g, uid) => !!(g && Array.isArray(g.members) && g.members.includes(uid));
+    const mcGroupPub = (data, g) => g ? { id: g.id, name: g.name || 'ក្រុម MovChat', ownerId: g.ownerId || '', members: (g.members || []).filter((id) => data.users[id]), createdAt: g.createdAt || 0 } : null;
+    const mcMyGroups = (data, uid) => mcGroups(data).filter((g) => mcInGroup(g, uid)).map((g) => mcGroupPub(data, g));
+    const mcIsFriendPair = (data, a, b) => { const ua = data.users[a], ub = data.users[b]; return !!(ua && ub && (ua.friends || []).includes(b) && (ub.friends || []).includes(a)); };
+    /* Active group calls (ephemeral): ringing members via state/heartbeat
+       like 1-1 call popup, media via SFU room movchat-group-<id>. */
+    const mcGroupCalls = globalThis.__movchatGroupCalls || (globalThis.__movchatGroupCalls = {});
+    const mcPendingGroupCallFor = (data, meId) => {
+      const now = Date.now();
+      for (const gid of Object.keys(mcGroupCalls)) {
+        const c = mcGroupCalls[gid];
+        if (!c || now - c.at > 90000) { delete mcGroupCalls[gid]; continue; }
+        const g = mcGroupById(data, gid);
+        if (!g || !mcInGroup(g, meId) || c.hostId === meId) continue;
+        if ((c.declined || []).includes(meId) || (c.joined || []).includes(meId)) continue;
+        return { groupId: gid, groupName: g.name || 'ក្រុម MovChat', hostId: c.hostId, hostName: (data.users[c.hostId] || {}).name || 'MovChat', kind: c.kind || 'video', at: c.at };
+      }
+      return null;
+    };
     /* Invite rewards (Oun 2026-12-20): invite friends, 1000 riel per
        invitee, more invites = more money, count 1-99999, invitee must
        play daily. Rule shown in UI: 1,000៛ credited ONCE per invitee
@@ -11231,7 +11256,8 @@ async function apiRoute(req, res, urlPath) {
         if (mcInviteActivity(data, me)) mcSave();
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
-        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-400).map(mcMsgOut);
+        const _myGids = new Set(mcGroups(data).filter((g) => mcInGroup(g, me.id)).map((g) => g.id));
+        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id || (m.groupId && _myGids.has(m.groupId)))).slice(-600).map(mcMsgOut);
         const stories = data.stories.map((s) => {
           const views = Array.isArray(s.views) ? s.views : [];
           const likes = Array.isArray(s.likes) ? s.likes : [];
@@ -11257,7 +11283,8 @@ async function apiRoute(req, res, urlPath) {
           maintenance: { on: mcSt.maintenance, msg: mcSt.maintenanceMsg },
           premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 },
           storage: mcStorageInfo(data, me),
-          pendingInvite: mcPendingInviteFor(data, me.id)
+          pendingInvite: mcPendingInviteFor(data, me.id),
+          groups: mcMyGroups(data, me.id), pendingGroupCall: mcPendingGroupCallFor(data, me.id)
         });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
@@ -11268,7 +11295,7 @@ async function apiRoute(req, res, urlPath) {
         /* presence in-memory authoritative; small presence doc saved
            at most every 15s (not the full movchat doc) */
         const hbNow = Date.now(); if (mcInviteActivity(data, me)) mcSave(); mcPresenceSave();
-        return sendJSON(res, 200, { ok: true, now: hbNow, pendingInvite: mcPendingInviteFor(data, me.id) });
+        return sendJSON(res, 200, { ok: true, now: hbNow, pendingInvite: mcPendingInviteFor(data, me.id), pendingGroupCall: mcPendingGroupCallFor(data, me.id) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/profile') {
         const body = await readJSONBody(req, 12 * 1024 * 1024);
@@ -11383,12 +11410,71 @@ async function apiRoute(req, res, urlPath) {
         }
         return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/group') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const act = String(body.action || '');
+        const pickFriends = (ids) => [...new Set((Array.isArray(ids) ? ids : []).map(String))].filter((id) => id !== me.id && data.users[id] && !data.users[id].banned && mcIsFriendPair(data, me.id, id)).slice(0, 99);
+        if (act === 'create') {
+          const name = mcClean(body.name, 60) || 'ក្រុម MovChat';
+          const members = [me.id, ...pickFriends(body.memberIds)];
+          if (members.length < 2) return sendJSON(res, 200, { ok: false, error: 'ជ្រើសមិត្តយ៉ាងតិច 1 នាក់ចូលក្រុមសិន 👥' });
+          const g = { id: 'grp_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), name, ownerId: me.id, members, createdAt: Date.now() };
+          mcGroups(data).push(g);
+          data.messages.push({ id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: g.id, groupId: g.id, kind: 'text', text: '👥 បង្កើតក្រុម «' + name + '» ហើយ — សួស្តីទាំងអស់គ្នា!', url: '', name: '', size: 0, mime: '', lat: null, lng: null, code: '', dur: 0, at: Date.now(), read: false, readBy: [me.id], listened: false, reactions: [], replyTo: null });
+          me.lastSeen = Date.now(); await mcSave();
+          return sendJSON(res, 200, { ok: true, group: mcGroupPub(data, g), groups: mcMyGroups(data, me.id) });
+        }
+        const g = mcGroupById(data, body.groupId);
+        if (!g || !mcInGroup(g, me.id)) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញ ឬអ្នកមិននៅក្នុងក្រុមនេះទេ' });
+        if (act === 'add') {
+          const add = pickFriends(body.memberIds).filter((id) => !g.members.includes(id));
+          if (!add.length) return sendJSON(res, 200, { ok: false, error: 'ជ្រើសមិត្តដែលមិនទាន់នៅក្នុងក្រុមសិន 👥' });
+          g.members.push(...add);
+          data.messages.push({ id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: g.id, groupId: g.id, kind: 'text', text: '➕ ទាញ ' + add.map((id) => data.users[id].name).join(', ') + ' ចូលក្រុមហើយ 👥', url: '', name: '', size: 0, mime: '', lat: null, lng: null, code: '', dur: 0, at: Date.now(), read: false, readBy: [me.id], listened: false, reactions: [], replyTo: null });
+          await mcSave(); return sendJSON(res, 200, { ok: true, group: mcGroupPub(data, g), groups: mcMyGroups(data, me.id) });
+        }
+        if (act === 'leave') {
+          g.members = g.members.filter((id) => id !== me.id);
+          if (g.ownerId === me.id) g.ownerId = g.members[0] || '';
+          if (!g.members.length) data.groups = mcGroups(data).filter((x) => x.id !== g.id);
+          await mcSave(); return sendJSON(res, 200, { ok: true, groups: mcMyGroups(data, me.id) });
+        }
+        if (act === 'rename') {
+          const name = mcClean(body.name, 60); if (!name) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះក្រុម' });
+          g.name = name; await mcSave(); return sendJSON(res, 200, { ok: true, group: mcGroupPub(data, g), groups: mcMyGroups(data, me.id) });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពក្រុមមិនត្រឹមត្រូវទេ' });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/group/call') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        const g = mcGroupById(data, body && body.groupId);
+        if (!me || !g || !mcInGroup(g, me.id)) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញ ឬអ្នកមិននៅក្នុងក្រុមនេះទេ' });
+        const act = String(body.action || '');
+        if (act === 'start') {
+          mcGroupCalls[g.id] = { hostId: me.id, kind: body.kind === 'voice' ? 'voice' : 'video', at: Date.now(), declined: [], joined: [me.id] };
+          return sendJSON(res, 200, { ok: true });
+        }
+        if (act === 'join') { const c = mcGroupCalls[g.id]; if (c && !(c.joined || []).includes(me.id)) c.joined.push(me.id); return sendJSON(res, 200, { ok: true }); }
+        if (act === 'decline') { const c = mcGroupCalls[g.id]; if (c && !(c.declined || []).includes(me.id)) c.declined.push(me.id); return sendJSON(res, 200, { ok: true }); }
+        if (act === 'end') { const c = mcGroupCalls[g.id]; if (c && c.hostId === me.id) delete mcGroupCalls[g.id]; return sendJSON(res, 200, { ok: true }); }
+        if (act === 'token') {
+          const cfg = mcSfuCfg(data);
+          if (!cfg.url || !cfg.apiKey || !cfg.apiSecret) return sendJSON(res, 200, { ok: false, configured: false, error: 'SFU មិនទាន់រៀបចំទេ' });
+          return sendJSON(res, 200, { ok: true, configured: true, url: cfg.url, token: mcLiveKitToken(cfg, 'movchat-group-' + g.id, me.id, me.name, true), canPublish: true });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពខលក្រុមមិនត្រឹមត្រូវទេ' });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/message') {
         const body = await readJSONBody(req, 76 * 1024 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
-        const other = data.users[String((body && body.to) || '')];
+        const grp = body && body.groupId ? mcGroupById(data, body.groupId) : null;
+        if (body && body.groupId && (!me || !grp || !mcInGroup(grp, me.id))) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញ ឬអ្នកមិននៅក្នុងក្រុមនេះទេ' });
+        const other = grp ? { id: grp.id, name: grp.name, friends: [me && me.id] } : data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
-        const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
+        const isFriend = grp ? true : ((me.friends || []).includes(other.id) && (other.friends || []).includes(me.id));
         const kind = ['text', 'voice', 'image', 'video', 'sticker', 'music', 'file', 'location', 'contact'].includes(body.kind) ? body.kind : 'text';
         if (!isFriend) {
           /* Hello before friend (owner 2026-12-19): only 2 messages
@@ -11459,8 +11545,8 @@ async function apiRoute(req, res, urlPath) {
           if (kind === 'voice') { const u2 = mcPlayableAudioUrl(url); if (u2 !== url) { url = u2; fileMime = 'audio/mpeg'; } }
         }
         let replyTo = null;
-        if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, listened: false, reactions: [], replyTo };
+        if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (grp ? x.groupId === grp.id : ((x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)))); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
@@ -11470,7 +11556,7 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false });
-        data.messages.forEach((m) => { if (m && m.to === me.id && m.from === String(body.with || '')) m.read = true; });
+        data.messages.forEach((m) => { if (!m) return; if (m.groupId && m.groupId === String(body.with || '')) { if (!Array.isArray(m.readBy)) m.readBy = []; if (!m.readBy.includes(me.id)) m.readBy.push(me.id); } else if (m.to === me.id && m.from === String(body.with || '')) m.read = true; });
         mcSave();
         return sendJSON(res, 200, { ok: true });
       }
@@ -11479,8 +11565,8 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false });
         const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
-        if (!m || m.kind !== 'voice' || m.to !== me.id) return sendJSON(res, 200, { ok: false });
-        if (!m.listened) { m.listened = true; m.listenedAt = Date.now(); m.read = true; await mcSave(); }
+        if (!m || m.kind !== 'voice' || (m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false });
+        if (!Array.isArray(m.listenedBy)) m.listenedBy = []; if (!m.listenedBy.includes(me.id)) m.listenedBy.push(me.id); if (!m.listened) { m.listened = true; m.listenedAt = Date.now(); } if (m.to === me.id) m.read = true; await mcSave();
         return sendJSON(res, 200, { ok: true, listened: true });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/delete-message') {
@@ -11500,7 +11586,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
-        if (!m || (m.from !== me.id && m.to !== me.id)) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
+        if (!m || (m.from !== me.id && m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
         const emoji = ['❤️','👍','😂','😮','😢','🙏'].includes(body.emoji) ? body.emoji : '❤️';
         if (!Array.isArray(m.reactions)) m.reactions = [];
         const ix = m.reactions.findIndex((r) => r && r.userId === me.id);
@@ -11515,7 +11601,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, body && body.id, body && body.token);
         const other = data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
-        const src = data.messages.find((x) => x && x.id === String((body && body.messageId) || '') && (x.from === me.id || x.to === me.id));
+        const src = data.messages.find((x) => x && x.id === String((body && body.messageId) || '') && (x.from === me.id || x.to === me.id || (x.groupId && mcInGroup(mcGroupById(data, x.groupId), me.id))));
         if (!src) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
         const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
         if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'Forward បានតែទៅមិត្តភក្តិទេ' });
