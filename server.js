@@ -10756,6 +10756,8 @@ async function apiRoute(req, res, urlPath) {
       for (const u of Object.values(mcState.data.users || {})) if (u && u.id) pres[u.id] = Math.max(Number(u.lastSeen)||0,Number(mcState.presence[u.id])||0);
       saveKvDoc('movchat-presence', pres).catch(() => {});
     };
+    const _helloCache={len:-1,map:null};
+    const mcHelloCounts=(data,myId)=>{if(_helloCache.len!==data.messages.length){const map={};for(const m of data.messages){if(m&&m.from){(map[m.from]=map[m.from]||{});map[m.from][m.to]=(map[m.from][m.to]||0)+1}}_helloCache.len=data.messages.length;_helloCache.map=map}return (_helloCache.map&&_helloCache.map[myId])||{}};
     const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
     /* Owner account above all (Oun 2026-12-20: his account, Lv above
@@ -11178,7 +11180,7 @@ async function apiRoute(req, res, urlPath) {
         if (mcInviteActivity(data, me)) mcSave();
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
-        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-600).map(mcMsgOut);
+        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id)).slice(-400).map(mcMsgOut);
         const stories = data.stories.map((s) => {
           const views = Array.isArray(s.views) ? s.views : [];
           const likes = Array.isArray(s.likes) ? s.likes : [];
@@ -11197,7 +11199,7 @@ async function apiRoute(req, res, urlPath) {
           users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
           friends: mcFriends(data, me.id).map((u) => u.id),
           requestsIn: (me.requestsIn || []).map((rid) => mcPub(data.users[rid])).filter(Boolean),
-          requestsOut: me.requestsOut || [], helloCounts: (()=>{const h={};for(const m of data.messages){if(m&&m.from===me.id)h[m.to]=(h[m.to]||0)+1}return h})(),
+          requestsOut: me.requestsOut || [], helloCounts: mcHelloCounts(data, me.id),
           messages: msgs, stories,
           myStoriesToday: data.stories.filter((s) => s.userId === me.id && mcDay(s.at) === today).length,
           storyLimit: mcPremium(me) ? null : 5,
