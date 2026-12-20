@@ -11999,7 +11999,7 @@ async function apiRoute(req, res, urlPath) {
           else if (r.pk && r.pk.active && now > r.pk.endsAt) { r.pk.active = false; r.chat.push({ id: 'c' + now.toString(36), from: '', name: 'PK', text: '🏆 PK ចប់! ' + (r.pk.scoreA === r.pk.scoreB ? 'ស្មើគ្នា' : ((r.pk.scoreA > r.pk.scoreB ? r.pk.nameA : r.pk.nameB) + ' ឈ្នះ')) + ' (' + r.pk.scoreA + ' : ' + r.pk.scoreB + ')', at: now, sys: 1 }); }
         }
         mcLive.signals = mcLive.signals.filter((x) => now - x.at < 90000).slice(-600);
-        for (const r of Object.values(mcLive.rooms)) if (Array.isArray(r.voice)) r.voice = r.voice.filter((x) => now - x.at < 30000).slice(-80);
+        for (const r of Object.values(mcLive.rooms)) if (Array.isArray(r.voice)) r.voice = r.voice.filter((x) => now - x.at < 15000).slice(-240);
       };
       const mcLivePub = (r) => ({
         id: r.id, hostId: r.hostId, title: r.title, mode: r.mode, startedAt: r.startedAt,
@@ -12007,8 +12007,8 @@ async function apiRoute(req, res, urlPath) {
         botsOn: r.botsOn !== false, botTarget: [5, 10, 15, 20].includes(Number(r.botTarget)) ? Number(r.botTarget) : 10,
         botCount: mcBotIds(r).length, botHearts: Number(r.botHearts) || 0, viewers: Object.keys(r.members).length,
         yt: r.yt || null, music: r.music || null, members: Object.entries(r.members).map(([uid, m]) => {
-          if (m.bot) return { id: uid, name: m.botName, avatar: '', gender: m.botGender, age: m.botAge, botSeed: m.botSeed || 1, premium: false, avatarFrame: m.botFrame || '', level: m.botLevel || 1, mic: false, cam: false, seat: r.seats.indexOf(uid), host: false, bot: true };
-          const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), owner: mcIsOwner(u), avatarFrame: u ? mcFrameOf(u) : '', level: u ? mcLevelInfo(u).level : 1, mic: !!m.mic, cam: !!m.cam, seat: r.seats.indexOf(uid), host: uid === r.hostId, bot: false, liveRoomId: (uid === r.hostId || r.seats.indexOf(uid) >= 0) ? r.id : '', liveRole: uid === r.hostId ? 'host' : (r.seats.indexOf(uid) >= 0 ? 'seat' : '') };
+          if (m.bot) return { id: uid, name: m.botName, avatar: '', gender: m.botGender, age: m.botAge, botSeed: m.botSeed || 1, premium: false, avatarFrame: m.botFrame || '', level: m.botLevel || 1, mic: false, cam: false, media: 'voice', seat: r.seats.indexOf(uid), host: false, bot: true };
+          const u = data.users[uid]; return { id: uid, name: u ? u.name : 'MovChat', avatar: u ? (u.avatar || '') : '', premium: mcPremium(u), owner: mcIsOwner(u), avatarFrame: u ? mcFrameOf(u) : '', level: u ? mcLevelInfo(u).level : 1, mic: !!m.mic, cam: !!m.cam, media: m.media === 'video' ? 'video' : 'voice', seat: r.seats.indexOf(uid), host: uid === r.hostId, bot: false, liveRoomId: (uid === r.hostId || r.seats.indexOf(uid) >= 0) ? r.id : '', liveRole: uid === r.hostId ? 'host' : (r.seats.indexOf(uid) >= 0 ? 'seat' : '') };
         }),
         chat: r.chat.slice(-60),
       });
@@ -12074,8 +12074,8 @@ async function apiRoute(req, res, urlPath) {
         const mime = ['audio/webm','audio/ogg','audio/mp4','audio/mpeg','audio/aac','audio/wav'].includes(String(body.mime||'').split(';')[0]) ? String(body.mime).split(';')[0] : 'audio/webm';
         if (!Array.isArray(r.voice)) r.voice = [];
         mcLive.seq = Math.max(Date.now(), mcLive.seq + 1);
-        const chunk = { seq: mcLive.seq, from: me.id, name: me.name, mime, data: b64, at: Date.now() };
-        r.voice.push(chunk); r.voice = r.voice.filter((x) => Date.now() - x.at < 30000).slice(-80);
+        const chunk = { seq: mcLive.seq, clientSeq: Math.max(0, Math.floor(Number(body.clientSeq) || 0)), dur: Math.min(2000, Math.max(0, Math.floor(Number(body.dur) || 0))), from: me.id, name: me.name, mime, data: b64, at: Date.now() };
+        r.voice.push(chunk); r.voice = r.voice.filter((x) => Date.now() - x.at < 15000).slice(-240);
         r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: chunk.seq });
       }
@@ -12088,7 +12088,7 @@ async function apiRoute(req, res, urlPath) {
         if (!r || !r.members[me.id]) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
         r.members[me.id].lastSeen = Date.now(); if (me.id === r.hostId) r.hostSeen = Date.now();
         let since = Number(q.get('since') || 0); if (!(since >= 0) || since > mcLive.seq) since = 0;
-        const chunks = (Array.isArray(r.voice) ? r.voice : []).filter((x) => x.seq > since && x.from !== me.id).slice(0, 12);
+        const chunks = (Array.isArray(r.voice) ? r.voice : []).filter((x) => x.seq > since && x.from !== me.id).slice(0, 40);
         return sendJSON(res, 200, { ok: true, now: Date.now(), chunks, nextSeq: chunks.length ? chunks[chunks.length - 1].seq : Math.max(since, mcLive.seq) });
       }
 
@@ -12150,14 +12150,14 @@ async function apiRoute(req, res, urlPath) {
         if (act === 'create') {
           const old = mcLiveRoomOf(me.id); if (old) { delete old.members[me.id]; old.seats = old.seats.map((s) => s === me.id ? null : s); if (old.hostId === me.id) delete mcLive.rooms[old.id]; }
           const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'), hostId: me.id, title: mcClean(body.title, 80) || ('Live របស់ ' + me.name), mode: body.mode === 'audio' ? 'audio' : 'video', startedAt: Date.now(), hostSeen: Date.now(), seats: [me.id].concat(Array(11).fill(null)), requests: [], members: {}, chat: [], giftsTotal: 0, hearts: 0, botHearts: 0, botsOn: body.botsOn !== false, botTarget: [5, 10, 15, 20].includes(Number(body.botTarget)) ? Number(body.botTarget) : 10, botNextJoin: Date.now() + 800, pk: null, music: { queue: (Array.isArray(me.liveMusicLib) ? me.liveMusicLib.slice(-50).map((x) => ({ id: x.id, title: x.title, url: x.url, dur: x.dur || 0, by: x.by || me.name, original: !!x.original, mime: x.mime || '', size: x.size || 0, saved: true })) : []), index: (Array.isArray(me.liveMusicLib) && me.liveMusicLib.length ? 0 : -1), playing: false, pos: 0, updatedAt: Date.now(), repeat: 'all', playId: 0 } };
-          r.members[me.id] = { lastSeen: Date.now(), mic: true, cam: r.mode === 'video' };
+          r.members[me.id] = { lastSeen: Date.now(), mic: true, cam: r.mode === 'video', media: r.mode === 'video' ? 'video' : 'voice' };
           mcLive.rooms[r.id] = r; sysChat(r, '🔴 ' + me.name + ' ចាប់ផ្តើម Live ហើយ!');
           return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me), gifts: MC_GIFTS });
         }
         const r = mcLive.rooms[String((body && body.roomId) || '')];
         if (!r) return sendJSON(res, 200, { ok: false, ended: true, error: 'បន្ទប់ Live ចប់ហើយ' });
         if (act === 'join') {
-          if (!r.members[me.id]) { r.members[me.id] = { lastSeen: Date.now(), mic: false, cam: false }; sysChat(r, '👋 ' + me.name + ' ចូលបន្ទប់'); }
+          if (!r.members[me.id]) { r.members[me.id] = { lastSeen: Date.now(), mic: false, cam: false, media: 'voice' }; sysChat(r, '👋 ' + me.name + ' ចូលបន្ទប់'); }
           else r.members[me.id].lastSeen = Date.now();
           return sendJSON(res, 200, { ok: true, now: Date.now(), room: mcLivePub(r), coins: mcCards(me), diamonds: mcReceived(me), cards: mcCards(me), receivedCards: mcReceived(me), gifts: MC_GIFTS });
         }
@@ -12177,12 +12177,13 @@ async function apiRoute(req, res, urlPath) {
         if (act === 'seat-request') {
           /* Oun rule: tap seat + = join immediately, NO host approval.
              Host can still mute/kick/remove after. */
-          if (mySeat >= 0) return sendJSON(res, 200, { ok: false, error: 'អ្នកអង្គុយលើកៅអីរួចហើយ' });
+          const wantMedia = body.media === 'video' ? 'video' : 'voice';
+          if (mySeat >= 0) { r.members[me.id].media = wantMedia; r.members[me.id].mic = true; r.members[me.id].cam = wantMedia === 'video'; return sendJSON(res, 200, { ok: true, seat: mySeat, room: mcLivePub(r) }); }
           let ix = Number(body.seat);
           if (!(ix >= 1 && ix < r.seats.length && r.seats[ix] === null)) ix = r.seats.indexOf(null, 1);
           if (ix < 0) return sendJSON(res, 200, { ok: false, error: 'កៅអីពេញអស់ហើយ' });
           r.seats[ix] = me.id;
-          r.members[me.id].mic = true; r.members[me.id].cam = r.mode === 'video';
+          r.members[me.id].mic = true; r.members[me.id].media = wantMedia; r.members[me.id].cam = wantMedia === 'video';
           r.requests = r.requests.filter((x) => x !== me.id);
           sysChat(r, '🎤 ' + me.name + ' ឡើងកៅអីហើយ');
           return sendJSON(res, 200, { ok: true, seat: ix, room: mcLivePub(r) });
@@ -12196,7 +12197,7 @@ async function apiRoute(req, res, urlPath) {
             if (ix < 0 || !r.members[target]) return sendJSON(res, 200, { ok: false, error: 'កៅអីពេញ ឬភ្ញៀវចេញហើយ' });
             r.seats[ix] = target;
             if (r.members[target].bot) { r.members[target].mic = false; r.members[target].cam = false; r.members[target].botSeatUntil = Date.now() + 40000 + crypto.randomInt(60000); }
-            else { r.members[target].mic = true; r.members[target].cam = r.mode === 'video'; }
+            else { r.members[target].mic = true; r.members[target].media = r.members[target].media === 'video' ? 'video' : 'voice'; r.members[target].cam = r.members[target].media === 'video'; }
             sysChat(r, '🎤 ' + (r.members[target].bot ? '🤖 ' + r.members[target].botName : (data.users[target] ? data.users[target].name : '')) + ' ឡើងកៅអីហើយ');
           }
           if (act === 'seat-kick') { r.seats = r.seats.map((s, i) => i > 0 && s === target ? null : s); if (r.members[target]) { r.members[target].mic = false; r.members[target].cam = false; } }
@@ -12220,7 +12221,7 @@ async function apiRoute(req, res, urlPath) {
         }
         if (act === 'mic' || act === 'cam') {
           if (mySeat < 0) return sendJSON(res, 200, { ok: false, error: 'ត្រូវអង្គុយលើកៅអីសិន ទើបបើក Mic/Camera បាន' });
-          r.members[me.id][act] = !!body.on;
+          r.members[me.id][act] = !!body.on; if (act === 'cam') r.members[me.id].media = body.on ? 'video' : 'voice';
           return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
         }
         if (act === 'chat') {
