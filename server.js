@@ -11609,7 +11609,7 @@ async function apiRoute(req, res, urlPath) {
          REST status/admin polling also processes due transitions,
          so a restart/spin-down cannot strand a request. */
       const mcVerifyPush = (kind, payload) => { try { (globalThis.__mcVerifyPush || (() => {}))(kind, payload); } catch (e) {} };
-      const MC_VERIFY_AUTO_MIN_MS = 5000, MC_VERIFY_AUTO_MAX_MS = 10000, MC_VERIFY_CODE_TTL_MS = 60000;
+      const MC_VERIFY_AUTO_MIN_MS = 10000, MC_VERIFY_AUTO_MAX_MS = 17000, MC_VERIFY_CODE_TTL_MS = 60000;
       const mcVerifyDelay = () => MC_VERIFY_AUTO_MIN_MS + crypto.randomInt(MC_VERIFY_AUTO_MAX_MS - MC_VERIFY_AUTO_MIN_MS + 1);
       const mcVerifyAllocId = (except) => {
         let uid = '', ucode = '';
@@ -11694,7 +11694,7 @@ async function apiRoute(req, res, urlPath) {
             }
           } else if (!r.autoSendAt) {
             /* Legacy Pending (waiting for an Admin tap): auto-send in 5s. */
-            r.autoSendAt = now + MC_VERIFY_AUTO_MIN_MS;
+            r.autoSendAt = now + mcVerifyDelay();
             r.expires_at = r.autoSendAt + MC_VERIFY_CODE_TTL_MS;
             if (!r.generation) r.generation = 1;
             changed = true;
