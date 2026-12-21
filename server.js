@@ -11100,8 +11100,17 @@ async function apiRoute(req, res, urlPath) {
        single tokenHash and log every other place out. Keep up to 12
        session token hashes per account; legacy tokenHash still works. */
     const mcTokenHashes = (u) => { const arr = Array.isArray(u && u.tokenHashes) ? u.tokenHashes.filter((x) => typeof x === 'string' && x) : []; if (u && u.tokenHash && !arr.includes(u.tokenHash)) arr.push(u.tokenHash); return arr; };
-    const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h; };
-    const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
+    /* Device sessions (Oun 2026-12-21: Settings > Devices — ឈ្មោះ Device
+       បង្ហាញក្នុង Settings, ឆែកមើលអ្នកណា Login គណនីយើង; បើគ្មានអ្នកផ្សេង
+       បង្ហាញតែ Device មួយ): every session token now carries device/model/
+       IP/time so Settings can list real logged-in devices and revoke them. */
+    const mcSessions = (u) => (Array.isArray(u && u.sessions) ? u.sessions.filter((x) => x && x.h) : []);
+    const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h;
+      const ua = String((req.headers && req.headers['user-agent']) || '');
+      u.sessions = mcSessions(u).filter((x) => x.h !== h && u.tokenHashes.includes(x.h));
+      u.sessions.push({ sid: 'ds_' + crypto.randomBytes(6).toString('hex'), h, device: deviceFromUA(ua), model: modelFromUA(ua) || '', ip: getClientIp(req) || '', createdAt: Date.now(), lastSeen: Date.now() });
+      if (u.sessions.length > 12) u.sessions = u.sessions.slice(-12); };
+    const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.sessions = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
 
     /* ===== Web Push Notifications (Oun 2026-12-21: ដំណឹងដល់ទូរស័ព្ទ
        iPhone / Oppo / Samsung / Android ពេល App បិទ) =====
@@ -11182,7 +11191,7 @@ async function apiRoute(req, res, urlPath) {
         tag: 'movchat-' + (grp ? grp.id : me.id)
       }));
     };
-    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && (!u.banned || mcIsOwner(u)) && token && mcTokenHashes(u).includes(mcHash(token))){ if(mcIsOwner(u)){ if(u.banned){u.banned=false;u.bannedAt=0;mcSave().catch(()=>{})} const _ip=getClientIp(req); const _done=globalThis.__mcOwnerIpUnblocked||(globalThis.__mcOwnerIpUnblocked=new Set()); if(_ip&&!_done.has(_ip)){_done.add(_ip);(async()=>{try{const bl=await loadBlockedIps();if(bl.includes(_ip)){await saveBlockedIps(bl.filter((b)=>b!==_ip));scheduleBackup('blocked-ips.json')}}catch(e){}})()} } u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
+    const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && (!u.banned || mcIsOwner(u)) && token && mcTokenHashes(u).includes(mcHash(token))){ if(mcIsOwner(u)){ if(u.banned){u.banned=false;u.bannedAt=0;mcSave().catch(()=>{})} const _ip=getClientIp(req); const _done=globalThis.__mcOwnerIpUnblocked||(globalThis.__mcOwnerIpUnblocked=new Set()); if(_ip&&!_done.has(_ip)){_done.add(_ip);(async()=>{try{const bl=await loadBlockedIps();if(bl.includes(_ip)){await saveBlockedIps(bl.filter((b)=>b!==_ip));scheduleBackup('blocked-ips.json')}}catch(e){}})()} } u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;try{const _h=mcHash(token);const _ss=mcSessions(u).find((x)=>x.h===_h);if(_ss&&Date.now()-Number(_ss.lastSeen||0)>60000){_ss.lastSeen=Date.now();_ss.ip=getClientIp(req)||_ss.ip}}catch(e){}return u} return null; };
     /* Pending call invite on the CHAT channel (Oun 2026-12-20 video:
        chat pops up, call does not): state+heartbeat already reach the
        phone every ~1s, so carry the live invite there too — popup no
@@ -12028,6 +12037,50 @@ async function apiRoute(req, res, urlPath) {
           groups: mcMyGroups(data, me.id), pendingGroupCall: mcPendingGroupCallFor(data, me.id),
           chatBgs: (() => { const all = (data.chatBgs && typeof data.chatBgs === 'object') ? data.chatBgs : {}; const out = {}; for (const k of Object.keys(all)) { if (k.startsWith('g:')) { if (_myGids.has(k.slice(2))) out[k] = all[k]; } else if (k.startsWith('u:') && k.slice(2).split(':').includes(me.id)) out[k] = all[k]; } return out; })()
         });
+      }
+      /* Settings: Data/Storage + Devices/Login check (Oun 2026-12-21) */
+      if (req.method === 'POST' && urlPath === '/api/movchat/devices') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const curH = mcHash(String(body.token || ''));
+        me.sessions = mcSessions(me).filter((x) => mcTokenHashes(me).includes(x.h));
+        let cur = me.sessions.find((x) => x.h === curH);
+        if (!cur) { const ua = String((req.headers && req.headers['user-agent']) || '');
+          cur = { sid: 'ds_' + crypto.randomBytes(6).toString('hex'), h: curH, device: deviceFromUA(ua), model: modelFromUA(ua) || '', ip: getClientIp(req) || '', createdAt: Date.now(), lastSeen: Date.now() };
+          me.sessions.push(cur); }
+        const dn = mcClean(body && body.deviceName, 60); if (dn) cur.name = dn;
+        cur.lastSeen = Date.now(); cur.ip = getClientIp(req) || cur.ip;
+        const action = String((body && body.action) || 'list');
+        if (action === 'revoke-others') {
+          me.tokenHashes = [curH]; me.tokenHash = curH; me.sessions = [cur];
+          mcLoginLog(data, { ok: true, kind: 'revoke-others', userId: me.id, name: me.name });
+        } else if (action === 'revoke') {
+          const sid = String((body && body.sid) || '');
+          const target = me.sessions.find((x) => x.sid === sid);
+          const legacyH = sid.startsWith('legacy_') ? sid.slice(7) : '';
+          const dropH = target ? target.h : (mcTokenHashes(me).includes(legacyH) ? legacyH : '');
+          if (!dropH || dropH === curH) return sendJSON(res, 200, { ok: false, error: 'បិទ Device នេះមិនបានទេ (ជា Device បច្ចុប្បន្ន)' });
+          me.tokenHashes = mcTokenHashes(me).filter((x) => x !== dropH);
+          me.sessions = me.sessions.filter((x) => x.h !== dropH);
+          if (me.tokenHash === dropH) me.tokenHash = curH;
+          mcLoginLog(data, { ok: true, kind: 'revoke-device', userId: me.id, name: me.name });
+        }
+        await mcSave();
+        const known = new Set(me.sessions.map((x) => x.h));
+        const devices = me.sessions.map((x) => ({ sid: x.sid, name: x.name || '', device: x.device || '', model: x.model || '', ip: x.ip || '', createdAt: Number(x.createdAt) || 0, lastSeen: Number(x.lastSeen) || 0, current: x.h === curH }));
+        for (const h of mcTokenHashes(me)) if (!known.has(h)) devices.push({ sid: 'legacy_' + h, name: '', device: 'ឧបករណ៍ចាស់', model: '', ip: '', createdAt: 0, lastSeen: 0, current: h === curH });
+        devices.sort((a, b) => (b.current - a.current) || (b.lastSeen - a.lastSeen));
+        const logins = (Array.isArray(data.logins) ? data.logins : []).filter((l) => l && (l.userId === me.id || (!l.userId && String(l.name || '').toLowerCase() === String(me.name || '').toLowerCase()))).slice(-20).reverse()
+          .map((l) => ({ at: Number(l.at) || 0, ok: !!l.ok, kind: l.kind || '', device: l.device || '', model: l.model || '', ip: l.ip || '', reason: l.reason || '' }));
+        const media = { image: 0, video: 0, voice: 0, music: 0, file: 0, sent: 0, received: 0 };
+        for (const m of (data.messages || [])) { if (!m || !(m.from === me.id || m.to === me.id || m.groupId)) continue;
+          if (media[m.kind] !== undefined && (m.from === me.id || m.to === me.id)) { media[m.kind]++; if (m.from === me.id) media.sent++; else media.received++; } }
+        const vault = (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === me.id);
+        return sendJSON(res, 200, { ok: true, devices, logins,
+          storage: { media, vaultCount: vault.length, vaultBytes: vault.reduce((a, f) => a + (Number(f.size) || 0), 0),
+            stories: (data.stories || []).filter((x) => x && x.userId === me.id).length,
+            messages: (data.messages || []).filter((m) => m && (m.from === me.id || m.to === me.id)).length } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
         const body = await readJSONBody(req, 64 * 1024);
@@ -13721,7 +13774,7 @@ async function apiRoute(req, res, urlPath) {
         const snap = id ? await loadKvDoc('movchat-backup-' + id, null) : JSON.parse(JSON.stringify(data));
         if (!snap) return sendJSON(res, 200, { ok: false, error: 'រក Backup មិនឃើញទេ' });
         const clean = JSON.parse(JSON.stringify(snap));
-        for (const u of Object.values(clean.users || {})) { delete u.tokenHash; delete u.tokenHashes; delete u.pwHash; delete u.pwSalt; }
+        for (const u of Object.values(clean.users || {})) { delete u.tokenHash; delete u.tokenHashes; delete u.sessions; delete u.pwHash; delete u.pwSalt; }
         mcAudit(data, 'backup-download', id || 'current'); mcSave();
         return sendJSON(res, 200, { ok: true, id: id || 'current', exportedAt: Date.now(), data: clean });
       }
