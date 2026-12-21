@@ -13745,6 +13745,152 @@ async function apiRoute(req, res, urlPath) {
       }
 
 
+      // ---- MovChet Ad tracking (owner order 2026-12-22 03:18 ICT) ----
+      // Per-account ad views/clicks are counted by MovChet itself.
+      // Google AdSense reports earnings only as an aggregate for the
+      // publisher account, never per MovChet account, so earnings are
+      // entered/imported as one honest aggregate total. Any per-account
+      // dollar figure derived from it is labelled an estimate (share of
+      // valid clicks, or views when there are no clicks yet), never a
+      // real per-account AdSense payment. Owner events are recorded but
+      // excluded from the estimate: the owner must not click own ads.
+      const mcAdState = globalThis.__movchetAdTracking || (globalThis.__movchetAdTracking = { data: null, queue: Promise.resolve() });
+      const mcAdDay = (at) => { try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Phnom_Penh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(at)); } catch (e) { return new Date(at).toISOString().slice(0, 10); } };
+      const mcAdLoad = async () => {
+        if (!mcAdState.data) {
+          const d = await loadKvDoc('movchet-ad-tracking', null);
+          mcAdState.data = (d && typeof d === 'object') ? d : {};
+          if (!mcAdState.data.accounts || typeof mcAdState.data.accounts !== 'object') mcAdState.data.accounts = {};
+          if (!Array.isArray(mcAdState.data.events)) mcAdState.data.events = [];
+          if (!mcAdState.data.earnings || typeof mcAdState.data.earnings !== 'object')
+            mcAdState.data.earnings = { totalUsd: null, currency: 'USD', periodStart: '', periodEnd: '', source: 'Google AdSense', note: '', updatedAt: 0, updatedBy: '' };
+        }
+        return mcAdState.data;
+      };
+      const mcAdSave = () => { const run = mcAdState.queue.then(() => saveKvDoc('movchet-ad-tracking', mcAdState.data)); mcAdState.queue = run.catch(() => {}); return run; };
+      const mcAdAccount = (doc, me) => {
+        let a = doc.accounts[me.id];
+        if (!a || typeof a !== 'object') a = doc.accounts[me.id] = { views: 0, clicks: 0, lastViewAt: 0, lastClickAt: 0, daily: {}, placements: {} };
+        if (!a.daily || typeof a.daily !== 'object') a.daily = {};
+        if (!a.placements || typeof a.placements !== 'object') a.placements = {};
+        return a;
+      };
+      const mcAdPeriodTotals = (a, start, end) => {
+        let views = 0, clicks = 0;
+        for (const [day, v] of Object.entries(a.daily || {})) {
+          if (start && day < start) continue;
+          if (end && day > end) continue;
+          views += Number(v && v.views) || 0; clicks += Number(v && v.clicks) || 0;
+        }
+        return { views, clicks };
+      };
+      const mcAdSummary = (doc) => {
+        const earn = doc.earnings || {};
+        const hasEarnings = earn.totalUsd !== null && earn.totalUsd !== undefined && Number.isFinite(Number(earn.totalUsd));
+        const rows = [];
+        let totalViews = 0, totalClicks = 0, validViews = 0, validClicks = 0, periodValidViews = 0, periodValidClicks = 0;
+        for (const [uid, a] of Object.entries(doc.accounts || {})) {
+          const u = data.users[uid] || {};
+          const owner = mcIsOwner(u);
+          const views = Number(a.views) || 0, clicks = Number(a.clicks) || 0;
+          const per = mcAdPeriodTotals(a, earn.periodStart || '', earn.periodEnd || '');
+          totalViews += views; totalClicks += clicks;
+          if (!owner) { validViews += views; validClicks += clicks; periodValidViews += per.views; periodValidClicks += per.clicks; }
+          rows.push({ id: uid, name: u.name || a.name || 'គណនីដែលបានលុប', code: u.code || a.code || '', avatar: u.avatar || '', owner,
+            views, clicks, ctr: views ? Math.round(clicks * 10000 / views) / 100 : 0,
+            lastViewAt: Number(a.lastViewAt) || 0, lastClickAt: Number(a.lastClickAt) || 0,
+            lastAt: Math.max(Number(a.lastViewAt) || 0, Number(a.lastClickAt) || 0),
+            periodViews: per.views, periodClicks: per.clicks, estimatedUsd: null, sharePercent: null });
+        }
+        const basis = periodValidClicks > 0 ? 'clicks' : 'views';
+        const denom = basis === 'clicks' ? periodValidClicks : periodValidViews;
+        for (const r of rows) {
+          if (hasEarnings && !r.owner && denom > 0) {
+            const n = basis === 'clicks' ? r.periodClicks : r.periodViews;
+            r.sharePercent = Math.round(n * 10000 / denom) / 100;
+            r.estimatedUsd = Math.round(Number(earn.totalUsd) * n / denom * 10000) / 10000;
+          } else if (hasEarnings && !r.owner) { r.sharePercent = 0; r.estimatedUsd = 0; }
+        }
+        rows.sort((x, y) => (y.clicks - x.clicks) || (y.views - x.views) || (y.lastAt - x.lastAt));
+        return { ok: true, publisherId: 'pub-2054594080044398',
+          totals: { views: totalViews, clicks: totalClicks, validViews, validClicks,
+            ctr: totalViews ? Math.round(totalClicks * 10000 / totalViews) / 100 : 0,
+            accountsWithActivity: rows.length, totalAccounts: Object.keys(data.users || {}).length },
+          earnings: { totalUsd: hasEarnings ? Number(earn.totalUsd) : null, currency: 'USD',
+            periodStart: earn.periodStart || '', periodEnd: earn.periodEnd || '',
+            source: earn.source || 'Google AdSense', note: earn.note || '',
+            updatedAt: Number(earn.updatedAt) || 0, updatedBy: earn.updatedBy || '',
+            estimateBasis: basis, periodValidViews, periodValidClicks,
+            honestNote: 'AdSense ផ្ដល់លុយសរុបសម្រាប់គណនីម្ចាស់តែមួយ មិនផ្ដល់លុយតាមគណនី MovChet ទេ។ លុយតាមគណនីខាងក្រោមជាការប៉ាន់ស្មានតាមចំណែក ' + (basis === 'clicks' ? 'Click' : 'View') + ' ប៉ុណ្ណោះ។' },
+          accounts: rows,
+          recentEvents: (doc.events || []).slice(-100).reverse() };
+      };
+      if (req.method === 'POST' && urlPath === '/api/movchat/ad-event') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const type = String((body && body.type) || '');
+        if (type !== 'view' && type !== 'click') return sendJSON(res, 200, { ok: false, error: 'ប្រភេទ Ad event មិនត្រឹមត្រូវទេ' });
+        if (!mcRate('ad-event:' + me.id + ':' + type, type === 'click' ? 20 : 60, 60000))
+          return sendJSON(res, 200, { ok: false, error: 'ផ្ញើ Ad event ច្រើនពេក សូមរង់ចាំបន្តិច' });
+        const doc = await mcAdLoad();
+        const now = Date.now();
+        const eventId = mcClean(body && body.eventId, 80);
+        if (eventId && doc.events.some((e) => e && e.id === eventId && e.uid === me.id))
+          return sendJSON(res, 200, { ok: true, duplicate: true });
+        const placement = mcClean(body && body.placement, 60) || 'movie';
+        const movieId = mcClean(body && body.movieId, 80);
+        const movieTitle = mcClean(body && body.movieTitle, 160);
+        const slot = mcClean(body && body.slot, 80);
+        const a = mcAdAccount(doc, me);
+        const lastAt = type === 'click' ? Number(a.lastClickAt) || 0 : Number(a.lastViewAt) || 0;
+        const recentSame = doc.events.slice(-30).reverse().find((e) => e && e.uid === me.id && e.type === type && e.placement === placement && e.movieId === movieId);
+        const dedupeMs = type === 'click' ? 30000 : 5000;
+        if (recentSame && now - Number(recentSame.at) < dedupeMs && now - lastAt < dedupeMs)
+          return sendJSON(res, 200, { ok: true, duplicate: true, views: a.views, clicks: a.clicks });
+        const day = mcAdDay(now);
+        if (!a.daily[day]) a.daily[day] = { views: 0, clicks: 0 };
+        const dayKeys = Object.keys(a.daily).sort();
+        while (dayKeys.length > 400) delete a.daily[dayKeys.shift()];
+        if (!a.placements[placement]) a.placements[placement] = { views: 0, clicks: 0 };
+        if (type === 'view') { a.views += 1; a.daily[day].views += 1; a.placements[placement].views += 1; a.lastViewAt = now; }
+        else { a.clicks += 1; a.daily[day].clicks += 1; a.placements[placement].clicks += 1; a.lastClickAt = now; }
+        a.name = me.name || ''; a.code = me.code || '';
+        doc.events.push({ id: eventId || ('ad_' + now.toString(36) + crypto.randomBytes(4).toString('hex')),
+          uid: me.id, name: me.name || '', code: me.code || '', type, placement, movieId, movieTitle, slot,
+          at: now, day, owner: mcIsOwner(me), validForEstimate: !mcIsOwner(me) });
+        doc.events = doc.events.slice(-5000);
+        doc.updatedAt = now;
+        await mcAdSave();
+        return sendJSON(res, 200, { ok: true, duplicate: false, views: a.views, clicks: a.clicks });
+      }
+      if (urlPath.startsWith('/api/movchat/admin/ad-tracking') || urlPath.startsWith('/api/movchat/admin/ad-earnings')) {
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
+        if (!a.ok) return sendJSON(res, 401, { ok: false, error: a.error });
+        const doc = await mcAdLoad();
+        if (req.method === 'GET' && urlPath === '/api/movchat/admin/ad-tracking')
+          return sendJSON(res, 200, mcAdSummary(doc));
+        if (req.method === 'POST' && urlPath === '/api/movchat/admin/ad-earnings') {
+          const body = await readJSONBody(req, 16 * 1024);
+          const totalUsd = Number(body && body.totalUsd);
+          if (!Number.isFinite(totalUsd) || totalUsd < 0 || totalUsd > 1000000000)
+            return sendJSON(res, 200, { ok: false, error: 'សូមដាក់លុយ AdSense សរុបជាលេខត្រឹមត្រូវ' });
+          const periodStart = mcClean(body && body.periodStart, 10);
+          const periodEnd = mcClean(body && body.periodEnd, 10);
+          const dateOk = (v) => !v || /^\d{4}-\d{2}-\d{2}$/.test(v);
+          if (!dateOk(periodStart) || !dateOk(periodEnd) || (periodStart && periodEnd && periodEnd < periodStart))
+            return sendJSON(res, 200, { ok: false, error: 'ថ្ងៃចាប់ផ្ដើម/បញ្ចប់មិនត្រឹមត្រូវទេ' });
+          doc.earnings = { totalUsd: Math.round(totalUsd * 10000) / 10000, currency: 'USD', periodStart, periodEnd,
+            source: 'Google AdSense', note: mcClean(body && body.note, 240), updatedAt: Date.now(), updatedBy: a.ownerCode || '' };
+          doc.updatedAt = Date.now();
+          await mcAdSave();
+          mcAudit(data, 'ad-earnings-update', 'AdSense total $' + doc.earnings.totalUsd + ' ' + periodStart + '..' + periodEnd);
+          await mcSave();
+          return sendJSON(res, 200, mcAdSummary(doc));
+        }
+        return sendJSON(res, 404, { ok: false, error: 'unknown endpoint' });
+      }
+
       // ---- MovChet Website API Keys (owner order 2026-12-22) ----
       // Separate from Admin login: these keys NEVER open Admin. Admin
       // (Owner MovChet session only) creates/revokes them; other websites use them only
