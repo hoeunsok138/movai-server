@@ -11186,28 +11186,32 @@ async function apiRoute(req, res, urlPath) {
       const rs = Buffer.alloc(4); rs.writeUInt32BE(4096, 0);
       return Buffer.concat([salt, rs, Buffer.from([asPub.length]), asPub, ct]);
     };
-    const mcPushSend = (data, userId, payload) => {
+    const mcPushSendSub = (data, sub, payload, onGone) => {
       try {
-        const subs = (data.pushSubs && data.pushSubs[userId]) || [];
-        if (!subs.length) return;
+        if (!sub || !sub.endpoint || !sub.keys) return;
         const v = mcVapid(data);
-        const body = JSON.stringify(payload);
-        subs.slice().forEach((sub) => {
-          (async () => {
-            try {
-              const r = await fetch(sub.endpoint, { method: 'POST', headers: {
-                'Authorization': 'vapid t=' + mcVapidJwt(data, sub.endpoint) + ', k=' + v.publicKey,
-                'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
-                'TTL': String(payload.ttl || 86400), 'Urgency': payload.urgency || 'normal'
-              }, body: mcPushEncrypt(sub, body) });
-              if (r.status === 404 || r.status === 410) {
-                data.pushSubs[userId] = (data.pushSubs[userId] || []).filter((x) => x.endpoint !== sub.endpoint);
-                mcSave().catch(() => {});
-              }
-            } catch (e) { /* push is best-effort; in-app bell still works */ }
-          })();
-        });
+        (async () => {
+          try {
+            const r = await fetch(sub.endpoint, { method: 'POST', headers: {
+              'Authorization': 'vapid t=' + mcVapidJwt(data, sub.endpoint) + ', k=' + v.publicKey,
+              'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
+              'TTL': String(payload.ttl || 86400), 'Urgency': payload.urgency || 'normal'
+            }, body: mcPushEncrypt(sub, JSON.stringify(payload)) });
+            if ((r.status === 404 || r.status === 410) && onGone) onGone(sub);
+          } catch (e) { /* push is best-effort; in-app bell still works */ }
+        })();
       } catch (e) {}
+    };
+    const mcPushSend = (data, userId, payload) => {
+      const subs = (data.pushSubs && data.pushSubs[userId]) || [];
+      subs.slice().forEach((sub) => mcPushSendSub(data, sub, payload, () => {
+        data.pushSubs[userId] = (data.pushSubs[userId] || []).filter((x) => x.endpoint !== sub.endpoint);
+        mcSave().catch(() => {});
+      }));
+    };
+    const mcCleanPushSub = (sub) => {
+      if (!sub || !/^https:\/\//.test(String(sub.endpoint || '')) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) return null;
+      return { endpoint: String(sub.endpoint).slice(0, 1000), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 100) } };
     };
     const mcPushMsg = (data, me, other, grp, msg) => {
       const kindTxt = { voice: '🎤 សំឡេង', image: '🖼️ រូបភាព', video: '🎬 វីដេអូ', music: '🎵 បទចម្រៀង', file: '📎 ឯកសារ', location: '📍 ទីតាំង', contact: '👤 Contact', sticker: '🌸 Sticker' }[msg.kind] || '';
@@ -11625,6 +11629,22 @@ async function apiRoute(req, res, urlPath) {
         r.codeSentAt = now; r.codeExpiresAt = now + MC_VERIFY_CODE_TTL_MS;
         r.expires_at = r.codeExpiresAt; r.autoSendAt = 0; r.tries = 0; r.status = 'CodeSent';
         mcAudit(data, 'verify-code-auto-sent', r.name + ' (' + r.userCode + ') gen ' + (Number(r.generation) || 1));
+        /* Oun 2026-12-21: the Admin code must pop as a small banner
+           from the top of the screen (like the test notification),
+           showing only the name and the code — even while waiting
+           outside the app. Bell in-app keeps its red dot too.
+           Target: this device's subscription sent with the request;
+           for Sign In, fall back to the account's enabled phone(s),
+           preferring the same device. TTL = code life (60s). */
+        try {
+          const payload = { title: r.name + ' 🔔', body: code, url: '/movchat-app.html', tag: 'movchat-verify', kind: 'verify', ttl: 60, urgency: 'high' };
+          if (r.pushSub) mcPushSendSub(data, r.pushSub, payload, () => { r.pushSub = null; });
+          else if (r.kind === 'login') {
+            const subs = ((data.pushSubs || {})[r.user_id] || []).slice();
+            const same = subs.filter((x) => x.deviceId && r.deviceId && x.deviceId === r.deviceId);
+            (same.length ? same : subs).forEach((sub) => mcPushSendSub(data, sub, payload));
+          }
+        } catch (e) {}
       };
       const mcVerifyRotate = (r, now) => {
         if (r.kind === 'login') {
@@ -11726,7 +11746,7 @@ async function apiRoute(req, res, urlPath) {
           country: mcClean(body && body.country, 60) || 'Cambodia', countryCode: mcClean(body && body.countryCode, 3).toUpperCase() || 'KH',
           status: 'Pending', generation: 1, autoSendAt: now + mcVerifyDelay(), secretHash: mcHash(secret), codeHash: '', codePlain: '', codeSentAt: 0, codeExpiresAt: 0, tries: 0,
           inviteCode: mcClean(body && (body.inviteCode || body.add || ''), 20).toUpperCase(),
-          deviceId: mcClean(body && body.deviceId, 80), created_at: now, expires_at: now + MC_VERIFY_AUTO_MAX_MS + MC_VERIFY_CODE_TTL_MS, completed_at: 0 };
+          deviceId: mcClean(body && body.deviceId, 80), pushSub: mcCleanPushSub(body && body.pushSubscription), created_at: now, expires_at: now + MC_VERIFY_AUTO_MAX_MS + MC_VERIFY_CODE_TTL_MS, completed_at: 0 };
         rq.expires_at = rq.autoSendAt + MC_VERIFY_CODE_TTL_MS;
         mcPwSet(rq, password);
         data.verifyRequests.push(rq);
@@ -11790,7 +11810,7 @@ async function apiRoute(req, res, urlPath) {
           gender: me.gender || 'other', age: Number(me.age) || 0, dob: me.dob || '',
           country: me.country || 'Cambodia', countryCode: me.countryCode || 'KH',
           status: 'Pending', generation: 1, autoSendAt: now + mcVerifyDelay(), secretHash: mcHash(secret), codeHash: '', codePlain: '', codeSentAt: 0, codeExpiresAt: 0, tries: 0,
-          setPw, inviteCode: '', deviceId: mcClean(body && body.deviceId, 80), created_at: now, expires_at: 0, completed_at: 0 };
+          setPw, inviteCode: '', deviceId: mcClean(body && body.deviceId, 80), pushSub: mcCleanPushSub(body && body.pushSubscription), created_at: now, expires_at: 0, completed_at: 0 };
         rq.expires_at = rq.autoSendAt + MC_VERIFY_CODE_TTL_MS;
         if (setPw) mcPwSet(rq, password);
         data.verifyRequests.push(rq);
@@ -11802,7 +11822,12 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, requestId: rq.id, kind: 'login', user_id: me.id, code: me.code, secret, status: 'Pending', generation: 1, autoSendAt: rq.autoSendAt, codeTtlSeconds: 60, serverNow: Date.now(), expires_at: rq.expires_at });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/verify/status') {
-        const body = await readJSONBody(req, 16 * 1024);
+        const body = await readJSONBody(req, 64 * 1024);
+        const r0 = mcVerifyBySecret(body);
+        /* Attach this phone's push subscription late (permission
+           granted after Sign In) so the code banner can still pop
+           from the top of the screen on the next send. */
+        if (r0 && body && body.pushSubscription) { const ps = mcCleanPushSub(body.pushSubscription); if (ps) r0.pushSub = ps; }
         await mcVerifyProcess();
         const r = mcVerifyBySecret(body);
         if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
