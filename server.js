@@ -11117,7 +11117,12 @@ async function apiRoute(req, res, urlPath) {
       if (found) found.lastSeen = Date.now(); else list.push({ dh, at: Date.now(), lastSeen: Date.now() });
       u.trustedDevices = list.slice(-20); };
     const mcIsTrustedDevice = (u, deviceId) => { const d = String(deviceId || '').slice(0, 80);
-      return !!(u && d && Array.isArray(u.trustedDevices) && u.trustedDevices.some((x) => x && x.dh === mcHash(d))); };
+      if (!u || !d) return false;
+      /* deviceIdHash was already stored on every past bell-code
+         verify, so phones verified before this update are trusted
+         at once — no one more code needed after deploy. */
+      if (u.deviceIdHash && u.deviceIdHash === mcHash(d)) return true;
+      return !!(Array.isArray(u.trustedDevices) && u.trustedDevices.some((x) => x && x.dh === mcHash(d))); };
     const mcAddToken = (u, token, deviceId) => { const h = mcHash(token);
       /* Same device signing in again replaces its own old session
          instead of stacking sessions until the cap evicts a live one
