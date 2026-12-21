@@ -11931,7 +11931,7 @@ async function apiRoute(req, res, urlPath) {
         }).filter((s) => s.user);
         mcPresenceSave();
         return sendJSON(res, 200, {
-          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', wallet: mcWallet(data, me) }), wallet: mcWallet(data, me),
+          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', wallet: mcWallet(data, me) }), wallet: mcWallet(data, me),
           ringtones: mcRingsFor(data, me.id),
           ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut },
           users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
@@ -11974,10 +11974,16 @@ async function apiRoute(req, res, urlPath) {
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូប Profile មិនបានទេ សូមព្យាយាមម្ដងទៀត' });
           me.avatar = stored.url;
         }
-        const name = mcClean(body.name, 40); if (name) me.name = name;
+        const name = mcClean(body.name, 40); if (name && name.toLowerCase() !== String(me.name || '').toLowerCase() && Object.values(data.users).some((u) => u.id !== me.id && String(u.name || '').trim().toLowerCase() === name.toLowerCase())) return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូមដូរឈ្មោះផ្សេង' }); if (name) me.name = name;
         if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
         const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
         if (body.bio !== undefined) me.bio = mcClean(body.bio, 160);
+        /* Edit phone/Gmail/city/country (Oun 2026-12-21): private to
+           the owner — returned only in state.me/profile.me, never mcPub. */
+        if (body.phone !== undefined) { const ph = mcClean(body.phone, 24); if (ph && !/^\+?[0-9][0-9\s-]{5,20}$/.test(ph)) return sendJSON(res, 200, { ok: false, error: 'លេខទូរស័ព្ទមិនត្រឹមត្រូវទេ' }); me.phone = ph; }
+        if (body.email !== undefined) { const em = mcClean(body.email, 120).toLowerCase(); if (em && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(em)) return sendJSON(res, 200, { ok: false, error: 'Gmail មិនត្រឹមត្រូវទេ' }); me.email = em; }
+        if (body.city !== undefined) me.city = mcClean(body.city, 60);
+        if (body.country !== undefined) me.country = mcClean(body.country, 60);
         if (body.interests !== undefined) me.interests = mcInterests(body.interests);
         if (body.avatarEffect !== undefined) me.avatarEffect = ['none','glow','spin','sparkle','pulse','gold','float'].includes(body.avatarEffect) ? body.avatarEffect : 'none';
         if (body.avatarFrame !== undefined) {
@@ -12004,7 +12010,7 @@ async function apiRoute(req, res, urlPath) {
           mcPwSet(me, newPassword);
         }
         me.lastSeen = Date.now(); await mcSave();
-        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
+        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
       }
       // User's own ringtone upload (owner order 2026-12-19): audio file
       // -> Cloudinary, private to this account, can set as in/out now.
