@@ -10864,7 +10864,7 @@ async function apiRoute(req, res, urlPath) {
   // signup and kept on the device.
   // GET /api/movchat/apk is handled by the public APK handler below —
   // exclude it here or this router returns "unknown endpoint" first.
-  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/vip/')) && !(req.method === 'GET' && urlPath === '/api/movchat/apk')) {
+  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/vip/')) && !(req.method === 'GET' && (urlPath === '/api/movchat/apk' || urlPath === '/api/movchat/webclip'))) {
     const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
       if (!mcState.data) {
@@ -20824,6 +20824,56 @@ async function apiRoute(req, res, urlPath) {
   // 2026-11-17): returns 200 in milliseconds, does NO heavy work and
   // touches NO database/GitHub. Used to wake the server after Render
   // sleep and to check it is alive.
+  // GET /api/movchat/webclip — PUBLIC. Apple one-tap Add to Home Screen
+  // (Oun 2026-12-22 00:05): iOS has no web install prompt and the share
+  // sheet inside the Home-Screen app has no "Add to Home Screen" action,
+  // so tapping Apple there could never add the icon. This serves a real
+  // WebClip configuration profile: tap Apple -> profile downloads ->
+  // Settings -> Profile Downloaded -> Install -> MovChat flower icon
+  // appears on the Home Screen automatically, full screen.
+  if (req.method === 'GET' && urlPath === '/api/movchat/webclip') {
+    let iconData = globalThis.__movchatWebclipIcon || '';
+    if (!iconData) {
+      try {
+        const ir = await fetch('https://res.cloudinary.com/kdcvjh9z/image/upload/c_fill,w_180,h_180,f_png/v1797872256/movai/chat-edits/mxxipy9o-585853.png', { signal: AbortSignal.timeout(8000) });
+        if (ir.ok) {
+          const b64 = Buffer.from(await ir.arrayBuffer()).toString('base64');
+          iconData = b64.replace(/(.{52})/g, '$1\n');
+          globalThis.__movchatWebclipIcon = iconData;
+        }
+      } catch (e) {}
+    }
+    const plist = '<?xml version="1.0" encoding="UTF-8"?>\n'
+      + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+      + '<plist version="1.0"><dict>'
+      + '<key>PayloadContent</key><array><dict>'
+      + '<key>FullScreen</key><true/>'
+      + (iconData ? '<key>Icon</key><data>' + iconData + '</data>' : '')
+      + '<key>IsRemovable</key><true/>'
+      + '<key>Label</key><string>MovChat</string>'
+      + '<key>PayloadDescription</key><string>Add MovChat to your Home Screen</string>'
+      + '<key>PayloadDisplayName</key><string>MovChat</string>'
+      + '<key>PayloadIdentifier</key><string>com.movai.movchat.webclip.clip</string>'
+      + '<key>PayloadOrganization</key><string>Yem Sokhoeun</string>'
+      + '<key>PayloadType</key><string>com.apple.webClip.managed</string>'
+      + '<key>PayloadUUID</key><string>958efeb2-66d9-4248-9bf3-b5e07d81bcb4</string>'
+      + '<key>PayloadVersion</key><integer>1</integer>'
+      + '<key>Precomposed</key><true/>'
+      + '<key>URL</key><string>https://movai-78r6.onrender.com/movchat-app.html</string>'
+      + '</dict></array>'
+      + '<key>PayloadDescription</key><string>Add MovChat to your Home Screen. Created by Yem Sokhoeun.</string>'
+      + '<key>PayloadDisplayName</key><string>MovChat</string>'
+      + '<key>PayloadIdentifier</key><string>com.movai.movchat.webclip</string>'
+      + '<key>PayloadOrganization</key><string>Yem Sokhoeun</string>'
+      + '<key>PayloadRemovalDisallowed</key><false/>'
+      + '<key>PayloadType</key><string>Configuration</string>'
+      + '<key>PayloadUUID</key><string>3f66d15a-f887-4ed9-8eed-efb1ae577151</string>'
+      + '<key>PayloadVersion</key><integer>1</integer>'
+      + '</dict></plist>';
+    const buf = Buffer.from(plist, 'utf8');
+    res.writeHead(200, { 'Content-Type': 'application/x-apple-aspen-config', 'Content-Disposition': 'attachment; filename="MovChat.mobileconfig"', 'Content-Length': buf.length, 'Cache-Control': 'no-store' });
+    return res.end(buf);
+  }
   // GET /api/movchat/apk — PUBLIC. Real signed MovChat Android APK
   // (com.movai.movchat v1.0, exact logo icon, no Chrome badge),
   // embedded base64 because GitHub push-files/Cloudinary reject .apk.
