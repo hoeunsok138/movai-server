@@ -633,15 +633,31 @@ async function currentAdminKey() {
 }
 async function adminKeyOk(req) {
   const k = await currentAdminKey();
-  if (!k) return { ok: false, error: 'Admin key not configured on server' };
   const h = String(req.headers['authorization'] || '');
   const m = /^Bearer\s+(.+)$/.exec(h);
-  if (m && m[1] === k) {
+  if (k && m && m[1] === k) {
     // Correct key proves the admin — clear any lockout/strikes from
     // this IP (a typo storm is forgiven once the right key arrives).
     try { await clearAdminLockout(getClientIp(req)); } catch (e) {}
     return { ok: true };
   }
+  // Google-only Admin login (owner order 2026-12-21): a valid Google
+  // admin session token (from /api/admin/key/verify-google, admin
+  // Gmail verified by Google) is accepted directly for every admin
+  // call — the owner never types an Admin Key. An expired/unknown
+  // session token (64 hex chars) is rejected WITHOUT a lockout
+  // strike, so polling with a stale session can never block the owner.
+  if (m && /^[0-9a-f]{64}$/.test(m[1])) {
+    try {
+      const gs = await adminGoogleSessionFromToken(m[1]);
+      if (gs) {
+        try { await clearAdminLockout(getClientIp(req)); } catch (e) {}
+        return { ok: true, googleEmail: gs.email };
+      }
+    } catch (e) {}
+    return { ok: false, error: 'Session ផុតកំណត់ហើយ សូមចូល Google ម្តងទៀត · Session expired, please sign in with Google again' };
+  }
+  if (!k) return { ok: false, error: 'Admin key not configured on server' };
   // Wrong or missing key. When the Admin Lockout protection is switched
   // OFF (owner order 2026-11-22), a wrong key is simply rejected — no IP
   // block is checked and no failed attempt is recorded. The correct key
@@ -1975,33 +1991,71 @@ function verifyTokenCheck(token) {
 const ADMIN_EMAILS = (process.env.MOVAI_ADMIN_EMAILS || 'sokhoeun7788@gmail.com,yemsokhoeun98@gmail.com,sokhoeun356@gmail.com').split(',').map(function (s) { return String(s || '').trim().toLowerCase(); }).filter(Boolean);
 // ---- Admin-key Google session (Admin website Google sign-in) ----
 // After Google sign-in the Admin app proves its Gmail with a Google ID
-// token; the server verifies it and issues a short-lived (15 min)
-// session token tied to that admin Gmail. The session is in-memory
-// only (a restart simply asks the admin to sign in again). It is used
-// ONLY to reveal / reset the Admin Key — it never replaces the Admin
-// Key itself, and key-entry attempts keep the graduated lockout.
+// token; the server verifies it and issues a session token tied to
+// that admin Gmail. Owner order 2026-12-21 (Google-only Admin login,
+// no Admin Key typing): the session lasts 30 days, is stored hashed
+// in kv_docs so it survives restarts/spin-downs, and adminKeyOk()
+// accepts it directly for every admin call (plus reveal/reset/lockout
+// as before). Key-entry attempts keep the graduated lockout.
 // Google OAuth client for Admin Google sign-in (per deployment via env
 // MOVAI_GOOGLE_CLIENT_ID; default = the old GCP project). The NEW
 // deployment sets MOVAI_GOOGLE_CLIENT_ID to its own client
 // (280046437602-16mnff5qtpeb2jk4r5cass8rmaaj2vof...) on Render.
 const MOVAI_GOOGLE_CLIENT_ID = process.env.MOVAI_GOOGLE_CLIENT_ID || '809358546010-dspkik0o4ahg7km15dspro5cj3qjk384.apps.googleusercontent.com';
-const ADMIN_KEY_SESSION_MS = 15 * 60 * 1000;
-const _adminKeySessions = new Map(); // token -> {email, name, picture, expiresAt}
-const _adminKeyRate = new Map(); // email + ':' + action -> {count, windowStart}
-function issueAdminKeySession(email, name, picture) {
+const ADMIN_KEY_SESSION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const _adminKeySessions = new Map(); // sha256(token) -> {email, name, picture, expiresAt}
+let _adminSessionsLoaded = false;
+function adminSessionHash(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+async function loadAdminGoogleSessions() {
+  if (_adminSessionsLoaded) return;
+  _adminSessionsLoaded = true;
+  try {
+    const all = await loadKvDoc('admin-google-sessions', {});
+    const now = Date.now();
+    for (const [h, sess] of Object.entries(all || {})) {
+      if (sess && sess.email && Number(sess.expiresAt) > now) _adminKeySessions.set(h, sess);
+    }
+  } catch (e) {}
+}
+async function saveAdminGoogleSessions() {
+  try {
+    const now = Date.now();
+    const out = {};
+    for (const [h, sess] of _adminKeySessions) {
+      if (Number(sess.expiresAt) > now) out[h] = sess;
+      else _adminKeySessions.delete(h);
+    }
+    await saveKvDoc('admin-google-sessions', out);
+  } catch (e) {}
+}
+async function issueAdminKeySession(email, name, picture) {
+  await loadAdminGoogleSessions();
   const token = crypto.randomBytes(32).toString('hex');
-  _adminKeySessions.set(token, { email, name: name || '', picture: picture || '', expiresAt: Date.now() + ADMIN_KEY_SESSION_MS });
+  _adminKeySessions.set(adminSessionHash(token), { email, name: name || '', picture: picture || '', expiresAt: Date.now() + ADMIN_KEY_SESSION_MS });
+  await saveAdminGoogleSessions();
   return token;
 }
-function adminKeySessionFromReq(req) {
+async function adminGoogleSessionFromToken(token) {
+  if (!token) return null;
+  await loadAdminGoogleSessions();
+  const h = adminSessionHash(token);
+  const sess = _adminKeySessions.get(h);
+  if (!sess) return null;
+  if (Number(sess.expiresAt) <= Date.now()) {
+    _adminKeySessions.delete(h);
+    saveAdminGoogleSessions();
+    return null;
+  }
+  if (!ADMIN_EMAILS.includes(sess.email)) return null;
+  return sess;
+}
+async function adminKeySessionFromReq(req) {
   const h = String(req.headers['authorization'] || '');
   const m = /^Bearer\s+(.+)$/.exec(h);
   if (!m) return null;
-  const s = _adminKeySessions.get(m[1]);
-  if (!s) return null;
-  if (s.expiresAt <= Date.now()) { _adminKeySessions.delete(m[1]); return null; }
-  if (!ADMIN_EMAILS.includes(s.email)) return null;
-  return s;
+  return adminGoogleSessionFromToken(m[1]);
 }
 function adminKeyRateOk(email, action) {
   const key = email + ':' + action;
@@ -16079,7 +16133,7 @@ async function apiRoute(req, res, urlPath) {
   // token from the Admin website's Google sign-in). The server verifies
   // the token with Google (tokeninfo: aud, iss, exp, email_verified),
   // checks the Gmail is one of the three admin Gmails, and issues a
-  // 15-minute session token tied to that Gmail. The error never says
+  // 30-day session token tied to that Gmail. The error never says
   // whether the token or the Gmail was the problem.
   if (req.method === 'POST' && urlPath === '/api/admin/key/verify-google') {
     readJSONBody(req, 64 * 1024).then(async (body) => {
@@ -16099,7 +16153,7 @@ async function apiRoute(req, res, urlPath) {
       if (!Number.isFinite(expMs) || expMs <= Date.now()) return bad();
       const email = normEmail(info.email);
       if (!email || !ADMIN_EMAILS.includes(email)) return bad();
-      const session = issueAdminKeySession(email, typeof info.name === 'string' ? info.name : '', typeof info.picture === 'string' ? info.picture : '');
+      const session = await issueAdminKeySession(email, typeof info.name === 'string' ? info.name : '', typeof info.picture === 'string' ? info.picture : '');
       return sendJSON(res, 200, { ok: true, session, email, name: typeof info.name === 'string' ? info.name : '', picture: typeof info.picture === 'string' ? info.picture : '' });
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
@@ -16109,7 +16163,7 @@ async function apiRoute(req, res, urlPath) {
   // Admin Key so the Admin app can show (eye) and copy it. Max 5
   // reveals per Gmail per hour.
   if (req.method === 'GET' && urlPath === '/api/admin/key/reveal') {
-    const s = adminKeySessionFromReq(req);
+    const s = await adminKeySessionFromReq(req);
     if (!s) return sendJSON(res, 200, { ok: false, error: 'Session ផុតកំណត់ហើយ សូមចូល Google ម្តងទៀត · Session expired, please sign in with Google again' });
     if (!adminKeyRateOk(s.email, 'reveal')) return sendJSON(res, 200, { ok: false, error: 'មើល key ច្រើនដងពេកហើយ សាកល្បងម្តងទៀត 1 ម៉ោងក្រោយ · Too many reveals, try again in 1 hour' });
     const k = await currentAdminKey();
@@ -16122,7 +16176,7 @@ async function apiRoute(req, res, urlPath) {
   // IP's lockout strikes are cleared and a security notification is
   // logged. Max 5 resets per Gmail per hour.
   if (req.method === 'POST' && urlPath === '/api/admin/key/reset') {
-    const s = adminKeySessionFromReq(req);
+    const s = await adminKeySessionFromReq(req);
     if (!s) return sendJSON(res, 200, { ok: false, error: 'Session ផុតកំណត់ហើយ សូមចូល Google ម្តងទៀត · Session expired, please sign in with Google again' });
     readJSONBody(req, 64 * 1024).then(async (body) => {
       const newKey = body && typeof body.newKey === 'string' ? body.newKey.trim() : '';
@@ -16137,14 +16191,14 @@ async function apiRoute(req, res, urlPath) {
     return;
   }
   // POST /api/admin/lockout/reset-all — requires header Authorization:
-  // Bearer <session> (Google sign-in as an admin Gmail, 15-min session
+  // Bearer <session> (Google sign-in as an admin Gmail, 30-day session
   // from /api/admin/key/verify-google). Wipes EVERY IP's Admin lockout
   // record (strikes, levels, countdowns) so the owner can always get
   // back in, even when the key login is blocked. It does NOT change the
   // protection ON/OFF setting and does NOT reveal or change the Admin
   // Key. Max 5 unblocks per Gmail per hour.
   if (req.method === 'POST' && urlPath === '/api/admin/lockout/reset-all') {
-    const s = adminKeySessionFromReq(req);
+    const s = await adminKeySessionFromReq(req);
     if (!s) return sendJSON(res, 200, { ok: false, error: 'Session ផុតកំណត់ហើយ សូមចូល Google ម្តងទៀត · Session expired, please sign in with Google again' });
     if (!adminKeyRateOk(s.email, 'unblock-all')) return sendJSON(res, 200, { ok: false, error: 'ដោះប្លុកច្រើនដងពេកហើយ សាកល្បងម្តងទៀត 1 ម៉ោងក្រោយ · Too many unblocks, try again in 1 hour' });
     await clearAllAdminLockouts();
@@ -25154,8 +25208,10 @@ server.on('upgrade', async (req, socket) => {
     if (u.pathname !== '/api/movchat/verify-ws') { socket.destroy(); return; }
     const role = u.searchParams.get('role') || '';
     if (role === 'admin') {
+      // Admin Key OR Google admin session token (Google-only login).
       const k = await currentAdminKey();
-      if (!k || u.searchParams.get('key') !== k) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+      const keyParam = u.searchParams.get('key') || '';
+      if (!(k && keyParam === k) && !(await adminGoogleSessionFromToken(keyParam))) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
     } else if (role === 'user') {
       if (!/^vr_[0-9a-f]{24}$/.test(u.searchParams.get('requestId') || '')) { socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.destroy(); return; }
     } else { socket.destroy(); return; }
