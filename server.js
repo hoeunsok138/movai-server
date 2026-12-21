@@ -11300,7 +11300,7 @@ async function apiRoute(req, res, urlPath) {
       } catch (e) {}
       const mcSt = mcSettings(data);
       if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
-          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config', '/api/movchat/verify/register', '/api/movchat/verify/status', '/api/movchat/verify/verify'].includes(urlPath)) {
+          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config', '/api/movchat/verify/register', '/api/movchat/verify/login', '/api/movchat/verify/status', '/api/movchat/verify/verify'].includes(urlPath)) {
         return sendJSON(res, 200, { ok: false, maintenance: true, error: '🛠️ ' + mcSt.maintenanceMsg });
       }
 
@@ -11500,7 +11500,7 @@ async function apiRoute(req, res, urlPath) {
         while (ucode === (except && except.userCode) || Object.values(data.users).some((u) => u.code === ucode) || data.verifyRequests.some((r) => r && r !== except && r.userCode === ucode));
         return { uid, ucode };
       };
-      const mcVerifyPub = (r) => r ? { request_id: r.id, user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 } : null;
+      const mcVerifyPub = (r) => r ? { request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 } : null;
       const mcVerifyPendingCount = () => data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).length;
       const mcVerifySendCode = (r, now) => {
         const code = String(crypto.randomInt(100000, 1000000));
@@ -11510,6 +11510,16 @@ async function apiRoute(req, res, urlPath) {
         mcAudit(data, 'verify-code-auto-sent', r.name + ' (' + r.userCode + ') gen ' + (Number(r.generation) || 1));
       };
       const mcVerifyRotate = (r, now) => {
+        if (r.kind === 'login') {
+          /* Sign In: account already exists — its ID/code must stay
+             (friends/messages point at it). Only a NEW 6-digit code
+             is auto-sent after another 5-10 seconds. */
+          r.generation = (Number(r.generation) || 1) + 1;
+          r.status = 'Pending'; r.codeHash = ''; r.codePlain = ''; r.codeSentAt = 0; r.codeExpiresAt = 0; r.tries = 0;
+          r.autoSendAt = now + mcVerifyDelay(); r.expires_at = r.autoSendAt + MC_VERIFY_CODE_TTL_MS;
+          mcAudit(data, 'verify-login-expired-new-code', r.name + ' (' + r.userCode + ') gen ' + r.generation);
+          return;
+        }
         const oldCode = r.userCode;
         const next = mcVerifyAllocId(r);
         r.user_id = next.uid; r.userCode = next.ucode;
@@ -11595,7 +11605,7 @@ async function apiRoute(req, res, urlPath) {
         const alloc = mcVerifyAllocId(null); const uid = alloc.uid, ucode = alloc.ucode;
         const secret = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
-        const rq = { id: 'vr_' + crypto.randomBytes(12).toString('hex'), user_id: uid, userCode: ucode, name, gender, age, dob,
+        const rq = { id: 'vr_' + crypto.randomBytes(12).toString('hex'), kind: 'register', user_id: uid, userCode: ucode, name, gender, age, dob,
           country: mcClean(body && body.country, 60) || 'Cambodia', countryCode: mcClean(body && body.countryCode, 3).toUpperCase() || 'KH',
           status: 'Pending', generation: 1, autoSendAt: now + mcVerifyDelay(), secretHash: mcHash(secret), codeHash: '', codePlain: '', codeSentAt: 0, codeExpiresAt: 0, tries: 0,
           inviteCode: mcClean(body && (body.inviteCode || body.add || ''), 20).toUpperCase(),
@@ -11609,7 +11619,56 @@ async function apiRoute(req, res, urlPath) {
         /* Bell -> Admin Panel, instantly over WebSocket */
         mcVerifyPush('admin', { type: 'verify-new', count: mcVerifyPendingCount(), request: mcVerifyPub(rq) });
         mcVerifySchedule(rq);
-        return sendJSON(res, 200, { ok: true, requestId: rq.id, user_id: uid, code: ucode, secret, status: 'Pending', generation: 1, autoSendAt: rq.autoSendAt, codeTtlSeconds: 60, serverNow: Date.now(), expires_at: rq.expires_at });
+        return sendJSON(res, 200, { ok: true, requestId: rq.id, kind: 'register', user_id: uid, code: ucode, secret, status: 'Pending', generation: 1, autoSendAt: rq.autoSendAt, codeTtlSeconds: 60, serverNow: Date.now(), expires_at: rq.expires_at });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/verify/login') {
+        /* Sign In also sends an auto code (Oun 2026-12-21: the
+           Welcome Back screen must send a code too). Name+password
+           are checked FIRST; only then is a Pending request stored
+           and the API auto-sends a 6-digit code to the bell at the
+           top-right after 5-10 seconds. Code lives 60 seconds;
+           on expiry a new code is auto-sent (account ID/code stay
+           the same — it is an existing account). No token is issued
+           until /verify/verify receives the correct code. */
+        if (!mcRate('login:' + mcIp(), mcSt.rate.loginPerHour, 3600000)) { mcLoginLog(data, { ok: false, kind: 'login', name: '', reason: 'rate-limit' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'ព្យាយាមចូលច្រើនពេក សូមរង់ចាំបន្តិច · Too many login attempts', rateLimited: true }); }
+        const body = await readJSONBody(req, 64 * 1024);
+        const name = mcClean(body && body.name, 40);
+        const password = String((body && body.password) || '');
+        if (!name || password.length < 4) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះ និង Password ឲ្យត្រឹមត្រូវ' });
+        const cands = Object.values(data.users).filter((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase());
+        if (!cands.length) { mcLoginLog(data, { ok: false, kind: 'login', name, reason: 'not-found' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'រកឈ្មោះនេះមិនឃើញទេ សូមចុច Sign Up' }); }
+        if (cands.every((u) => u.banned && !mcIsOwner(u))) return sendJSON(res, 200, { ok: false, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin · This account is banned by Admin', banned: true });
+        let me = cands.find((u) => (!u.banned || mcIsOwner(u)) && mcPwOk(u, password));
+        let setPw = false;
+        if (!me) {
+          me = cands.find((u) => (!u.banned || mcIsOwner(u)) && !u.pwHash);
+          if (!me) { mcLoginLog(data, { ok: false, kind: 'login', name, userId: (cands[0] || {}).id || '', reason: 'wrong-password' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' }); }
+          setPw = true; /* legacy account: password is set only after the code verifies */
+        }
+        await mcVerifyProcess();
+        /* A fresh Sign In supersedes any older pending login code
+           for this account, so only the newest code can work. */
+        for (const old of data.verifyRequests) {
+          if (old && old.kind === 'login' && old.user_id === me.id && (old.status === 'Pending' || old.status === 'CodeSent')) {
+            old.status = 'Expired'; old.codeHash = ''; old.codePlain = ''; old.codeExpiresAt = 0;
+          }
+        }
+        const secret = crypto.randomBytes(32).toString('hex');
+        const now = Date.now();
+        const rq = { id: 'vr_' + crypto.randomBytes(12).toString('hex'), kind: 'login', user_id: me.id, userCode: me.code, name: me.name,
+          gender: me.gender || 'other', age: Number(me.age) || 0, dob: me.dob || '',
+          country: me.country || 'Cambodia', countryCode: me.countryCode || 'KH',
+          status: 'Pending', generation: 1, autoSendAt: now + mcVerifyDelay(), secretHash: mcHash(secret), codeHash: '', codePlain: '', codeSentAt: 0, codeExpiresAt: 0, tries: 0,
+          setPw, inviteCode: '', deviceId: mcClean(body && body.deviceId, 80), created_at: now, expires_at: 0, completed_at: 0 };
+        rq.expires_at = rq.autoSendAt + MC_VERIFY_CODE_TTL_MS;
+        if (setPw) mcPwSet(rq, password);
+        data.verifyRequests.push(rq);
+        if (data.verifyRequests.length > 2000) data.verifyRequests = data.verifyRequests.slice(-2000);
+        mcAudit(data, 'verify-login-request', me.name + ' (' + me.code + ') Pending');
+        await mcSave();
+        mcVerifyPush('admin', { type: 'verify-new', count: mcVerifyPendingCount(), request: mcVerifyPub(rq) });
+        mcVerifySchedule(rq);
+        return sendJSON(res, 200, { ok: true, requestId: rq.id, kind: 'login', user_id: me.id, code: me.code, secret, status: 'Pending', generation: 1, autoSendAt: rq.autoSendAt, codeTtlSeconds: 60, serverNow: Date.now(), expires_at: rq.expires_at });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/verify/status') {
         const body = await readJSONBody(req, 16 * 1024);
@@ -11617,7 +11676,7 @@ async function apiRoute(req, res, urlPath) {
         const r = mcVerifyBySecret(body);
         if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
         mcVerifySchedule(r);
-        return sendJSON(res, 200, { ok: true, status: r.status, user_id: r.user_id, code: r.userCode, name: r.name,
+        return sendJSON(res, 200, { ok: true, status: r.status, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name,
           generation: Number(r.generation) || 1, serverNow: Date.now(), autoSendAt: r.autoSendAt || 0,
           codeSent: r.status === 'CodeSent', verifyCode: r.status === 'CodeSent' ? String(r.codePlain || '') : '',
           codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, codeTtlSeconds: 60, expires_at: r.expires_at || 0 });
@@ -11630,10 +11689,10 @@ async function apiRoute(req, res, urlPath) {
         await mcVerifyProcess();
         const r = mcVerifyBySecret(body);
         if (r && beforeGen && (Number(r.generation) || 1) !== beforeGen)
-          return sendJSON(res, 200, { ok: false, expired: true, rotated: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt || 0, serverNow: Date.now(), error: 'កូដផុតកំណត់ 60 វិនាទីហើយ ID និងកូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' });
+          return sendJSON(res, 200, { ok: false, expired: true, rotated: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt || 0, serverNow: Date.now(), error: r.kind === 'login' ? 'កូដផុតកំណត់ 60 វិនាទីហើយ កូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' : 'កូដផុតកំណត់ 60 វិនាទីហើយ ID និងកូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' });
         if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
-        if (r.status === 'Completed') return sendJSON(res, 200, { ok: false, completed: true, error: 'គណនីនេះផ្ទៀងផ្ទាត់ហើយ សូម Sign In' });
-        if (r.status === 'Expired' || r.status === 'Rejected') return sendJSON(res, 200, { ok: false, expired: true, error: 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូមចុះឈ្មោះម្ដងទៀត' });
+        if (r.status === 'Completed') return sendJSON(res, 200, { ok: false, completed: true, error: r.kind === 'login' ? 'ចូលរួចហើយ សូម Sign In ម្ដងទៀត' : 'គណនីនេះផ្ទៀងផ្ទាត់ហើយ សូម Sign In' });
+        if (r.status === 'Expired' || r.status === 'Rejected') return sendJSON(res, 200, { ok: false, expired: true, error: r.kind === 'login' ? 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូម Sign In ម្ដងទៀត' : 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូមចុះឈ្មោះម្ដងទៀត' });
         if (r.status !== 'CodeSent' || !r.codeHash) return sendJSON(res, 200, { ok: false, waiting: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, serverNow: Date.now(), error: 'កូដកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' });
         const code = String((body && body.code) || '').replace(/\D/g, '');
         if (code.length !== 6) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់កូដ 6 ខ្ទង់ឲ្យត្រឹមត្រូវ' });
@@ -11644,9 +11703,28 @@ async function apiRoute(req, res, urlPath) {
           if (r.tries >= 5) { mcVerifyRotate(r, Date.now()); await mcSave(); mcVerifySchedule(r);
             mcVerifyPush('user:' + r.id, { type: 'verify-expired-new-id', request_id: r.id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt });
             mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
-            return sendJSON(res, 200, { ok: false, expired: true, rotated: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt, serverNow: Date.now(), error: 'ដាក់កូដខុសច្រើនដងពេក ID និងកូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' }); }
+            return sendJSON(res, 200, { ok: false, expired: true, rotated: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt, serverNow: Date.now(), error: r.kind === 'login' ? 'ដាក់កូដខុសច្រើនដងពេក កូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' : 'ដាក់កូដខុសច្រើនដងពេក ID និងកូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' }); }
           await mcSave();
           return sendJSON(res, 200, { ok: false, error: 'កូដមិនត្រឹមត្រូវទេ នៅសល់ ' + (5 - r.tries) + ' ដងទៀត' });
+        }
+        if (r.kind === 'login') {
+          const me = data.users[r.user_id];
+          if (!me) return sendJSON(res, 200, { ok: false, error: 'រកគណនីនេះមិនឃើញទេ សូម Sign In ម្ដងទៀត' });
+          if (me.banned && !mcIsOwner(me)) return sendJSON(res, 200, { ok: false, banned: true, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin · This account is banned by Admin' });
+          if (r.setPw && r.pwHash && !me.pwHash) { me.pwSalt = r.pwSalt; me.pwHash = r.pwHash; }
+          if (mcIsOwner(me)) { me.banned = false; me.bannedAt = 0; me.owner = true; }
+          const nowL = Date.now();
+          const tokenL = crypto.randomBytes(32).toString('hex');
+          mcAddToken(me, tokenL); me.lastSeen = nowL;
+          me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
+          if (r.deviceId) me.deviceIdHash = mcHash(r.deviceId);
+          r.status = 'Completed'; r.completed_at = nowL; r.codeHash = ''; r.codePlain = ''; r.codeExpiresAt = 0;
+          mcLoginLog(data, { ok: true, kind: 'login-verify', userId: me.id, name: me.name });
+          mcAudit(data, 'verify-login-completed', me.name + ' (' + me.code + ')');
+          mcInviteActivity(data, me);
+          await mcSave();
+          mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
+          return sendJSON(res, 200, { ok: true, id: me.id, token: tokenL, me: mcPub(me), status: 'Completed', kind: 'login' });
         }
         if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === r.name.toLowerCase()))
           return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូម Sign in ឬដូរឈ្មោះ' });
@@ -13301,7 +13379,7 @@ async function apiRoute(req, res, urlPath) {
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await adminKeyOk(req);
