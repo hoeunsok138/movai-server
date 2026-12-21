@@ -10909,6 +10909,7 @@ async function apiRoute(req, res, urlPath) {
     const MC_OWNER_CODES = ['MC-86N629'];
     const mcIsOwner = (u) => !!(u && (u.owner === true || MC_OWNER_CODES.includes(String(u.code || ''))));
     const mcPremium = (u) => !!(u && (mcIsOwner(u) || Number(u.premiumUntil) > Date.now()));
+    const mcVerified = (u) => !!(u && (mcIsOwner(u) || Number(u.verifiedUntil) > Date.now()));
     const MC_STORAGE_PLANS = { '10': { gb: 10, price: 4.99 }, '30': { gb: 30, price: 9.99 }, '50': { gb: 50, price: 14.99 }, '100': { gb: 100, price: 24.99 } };
     const mcStorageActive = (u) => !!(u && Number(u.storageUntil) > Date.now() && MC_STORAGE_PLANS[String(u.storageGB)]);
     const mcStorageUsed = (data, uid) => (Array.isArray(data.files) ? data.files : []).filter((f) => f && f.userId === uid).reduce((a, f) => a + (Number(f.size) || 0), 0);
@@ -10925,7 +10926,7 @@ async function apiRoute(req, res, urlPath) {
        iPhone+Android. Applied on upload AND on serve (old messages). */
     const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
     const mcMsgOut=(m)=>{if(!m||m.kind!=='voice'||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', avatarChoice: (u.avatarChoice===0||u.avatarChoice)?u.avatarChoice:'', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', avatarChoice: (u.avatarChoice===0||u.avatarChoice)?u.avatarChoice:'', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), verified: mcVerified(u), verifiedUntil: mcIsOwner(u) ? 4102444800000 : (mcVerified(u) ? Number(u.verifiedUntil) : 0), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
@@ -12723,6 +12724,36 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, session: mcVipPub(sess) });
       }
 
+      /* Verify badge (Oun 2026-12-22): green check right of name,
+         $1.99 for 3 months (90 days). KHQR + receipt -> Admin approves
+         -> verifiedUntil. After expiry badge disappears; renewing is
+         the user's choice (pay again) or stop. No auto-charge. */
+      if (req.method === 'GET' && urlPath === '/api/movchat/badge/status') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        const reqs = await loadPurchaseRequests();
+        const pend = reqs.find((x) => x && x.kind === 'movchat-verify' && x.movchatUserId === me.id && x.status === 'pending');
+        return sendJSON(res, 200, { ok: true, verified: mcVerified(me), verifiedUntil: mcIsOwner(me) ? 4102444800000 : (mcVerified(me) ? Number(me.verifiedUntil) : 0), pending: !!pend, price: 1.99, days: 90 });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/badge/request') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const email = normEmail(body && body.email);
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ Gmail របស់អ្នក' });
+        const receiptUrl = typeof (body && body.receiptUrl) === 'string' ? body.receiptUrl.trim().slice(0, 500) : '';
+        if (!receiptUrl) return sendJSON(res, 200, { ok: false, error: 'សូមផ្ទុករូបវិក្កយបត្រជាមុនសិន' });
+        const reqs = await loadPurchaseRequests();
+        if (reqs.some((x) => x && x.kind === 'movchat-verify' && x.movchatUserId === me.id && x.status === 'pending')) return sendJSON(res, 200, { ok: false, error: 'already_sent', alreadySent: true });
+        const nowIso = new Date().toISOString();
+        const r = { id: newPurchaseId(), email, packageId: 'movchat-verify', kind: 'movchat-verify', method: 'khqr', plan: 'MovChat Verify · 3 months', amount: 1.99, credits: 0, songCredits: 0, days: 90, movchatUserId: me.id, movchatCode: me.code, movchatName: me.name, receiptUrl, status: 'pending', createdAt: nowIso, updatedAt: nowIso };
+        r.dupReceipt = reqs.some((x) => x.receiptUrl && x.receiptUrl === receiptUrl);
+        reqs.push(r); await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-request', email, '✅ សំណើ Verify MovChat · MovChat Verify request', email + ' · MovChat ' + me.name + ' (' + me.code + ') សុំ Verify 3 ខែ តម្លៃ $1.99 (KHQR — មានវិក្កយបត្រភ្ជាប់មក)', { extra: { pkg: 'movchat-verify', pkgName: 'MovChat Verify · 3 months', priceText: '$1.99', creditText: 'MovChat Verify 3 months · ' + me.name + ' ' + me.code, movchatVerify: true, movchatUserId: me.id } });
+        return sendJSON(res, 200, { ok: true, request: { id: r.id, status: r.status } });
+      }
+
       if (req.method === 'GET' && urlPath === '/api/movchat/premium/status') {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
@@ -13696,7 +13727,7 @@ async function apiRoute(req, res, urlPath) {
             requestsIn: Array.isArray(u.requestsIn) ? u.requestsIn.length : 0,
             messages: data.messages.filter((m) => m && (m.from === u.id || m.to === u.id)).length,
             stories: data.stories.filter((x) => x && x.userId === u.id).length,
-            owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0),
+            owner: mcIsOwner(u), verified: mcVerified(u), verifiedUntil: mcIsOwner(u) ? 4102444800000 : (mcVerified(u) ? Number(u.verifiedUntil) : 0), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0),
             storageActive: mcStorageActive(u), storageGB: mcStorageActive(u) ? Number(u.storageGB) : 0,
             storageUntil: mcStorageActive(u) ? Number(u.storageUntil) : 0,
             storageUsedBytes: used, storageQuotaBytes: quota,
@@ -19927,6 +19958,22 @@ async function apiRoute(req, res, urlPath) {
         await markPurchaseRequestDecided(r.email, r.packageId, 'approved', dsNow);
         return sendJSON(res, 200, { ok: true, request: r, slots: dsRec2.slots, deviceLimit: Math.min(dsDl2.limit + dsRec2.slots, dsDl2.maxAccounts) });
       }
+      if (r.kind === 'movchat-verify') {
+        const mvNow = Date.now();
+        const mvState = globalThis.__movchat;
+        const mvDoc = (mvState && mvState.data) ? mvState.data : await loadKvDoc('movchat', { users: {}, messages: [], stories: [] });
+        const mvUser = mvDoc && mvDoc.users ? mvDoc.users[String(r.movchatUserId || '')] : null;
+        if (!mvUser) return sendJSON(res, 200, { ok: false, error: 'រកគណនី MovChat នេះមិនឃើញទេ · MovChat account not found' });
+        mvUser.verifiedUntil = Math.max(mvNow, Number(mvUser.verifiedUntil) || 0) + 90 * 86400000;
+        if (mvState && !mvState.data) mvState.data = mvDoc;
+        await saveKvDoc('movchat', mvDoc, 'movchat.json');
+        r.status = 'approved'; r.decidedAt = new Date(mvNow).toISOString(); r.updatedAt = r.decidedAt; r.verifiedUntil = mvUser.verifiedUntil;
+        await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · MovChat Verify approved', 'MovChat Verify ($1.99) បានអនុម័ត — ' + (mvUser.name || '') + ' មានសញ្ញាគ្រីសបៃតង 3 ខែ · Green check active for 3 months', { extra: { movchatVerify: true, movchatUserId: mvUser.id, decision: 'approved' } });
+        await markPurchaseRequestDecided(r.email, r.packageId, 'approved', r.decidedAt);
+        return sendJSON(res, 200, { ok: true, request: r, verifiedUntil: mvUser.verifiedUntil });
+      }
+
       if (r.kind === 'movchat-premium') {
         // MovChat Premium approve: grant 30 days on the MovChat user.
         // Mutate the in-memory MovChat doc when loaded so a later
