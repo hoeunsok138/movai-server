@@ -11105,24 +11105,17 @@ async function apiRoute(req, res, urlPath) {
        បង្ហាញតែ Device មួយ): every session token now carries device/model/
        IP/time so Settings can list real logged-in devices and revoke them. */
     const mcSessions = (u) => (Array.isArray(u && u.sessions) ? u.sessions.filter((x) => x && x.h) : []);
-    /* Trusted device (Oun 2026-12-21: Login ត្រូវសេវឲ្យជាប់ បិទ/បើក
-       វិញ ឬ Log out ហើយចូលវិញលើទូរស័ព្ទដដែល មិនសុំកូដម្ដងទៀត):
-       once a device passes the bell code for an account, its deviceId
-       hash is remembered on the account. Later Sign In from that same
-       device with the correct password goes straight in, no code.
-       A new/unknown device still gets the code. Only the hash is kept. */
+    /* Device record (Oun 2026-12-21, clarified 20:43 ICT): the
+       deviceId hash is remembered for device identity, but it must
+       NEVER bypass verification. Closing/reopening while still
+       signed in stays signed in; every manual Sign In — including
+       Sign In again after Log out on this same phone — sends a new
+       code banner. Only the hash is kept. */
     const mcTrustDevice = (u, deviceId) => { const d = String(deviceId || '').slice(0, 80); if (!u || !d) return;
       const dh = mcHash(d); const list = Array.isArray(u.trustedDevices) ? u.trustedDevices.filter((x) => x && x.dh) : [];
       const found = list.find((x) => x.dh === dh);
       if (found) found.lastSeen = Date.now(); else list.push({ dh, at: Date.now(), lastSeen: Date.now() });
       u.trustedDevices = list.slice(-20); };
-    const mcIsTrustedDevice = (u, deviceId) => { const d = String(deviceId || '').slice(0, 80);
-      if (!u || !d) return false;
-      /* deviceIdHash was already stored on every past bell-code
-         verify, so phones verified before this update are trusted
-         at once — no one more code needed after deploy. */
-      if (u.deviceIdHash && u.deviceIdHash === mcHash(d)) return true;
-      return !!(Array.isArray(u.trustedDevices) && u.trustedDevices.some((x) => x && x.dh === mcHash(d))); };
     const mcAddToken = (u, token, deviceId) => { const h = mcHash(token);
       /* Same device signing in again replaces its own old session
          instead of stacking sessions until the cap evicts a live one
@@ -11759,8 +11752,9 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, requestId: rq.id, kind: 'register', user_id: uid, code: ucode, secret, status: 'Pending', generation: 1, autoSendAt: rq.autoSendAt, codeTtlSeconds: 60, serverNow: Date.now(), expires_at: rq.expires_at });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/verify/login') {
-        /* Sign In also sends an auto code (Oun 2026-12-21: the
-           Welcome Back screen must send a code too). Name+password
+        /* EVERY manual Sign In sends an auto code (Oun 2026-12-21
+           20:43 ICT: Log out ហើយ Sign In ចូលវិញ ត្រូវផ្ញើកូដរៀងរាល់
+           លើក). There is no trusted-device bypass. Name+password
            are checked FIRST; only then is a Pending request stored
            and the API auto-sends a 6-digit code to the bell at the
            top-right after 5-10 seconds. Code lives 60 seconds;
@@ -11781,20 +11775,6 @@ async function apiRoute(req, res, urlPath) {
           me = cands.find((u) => (!u.banned || mcIsOwner(u)) && !u.pwHash);
           if (!me) { mcLoginLog(data, { ok: false, kind: 'login', name, userId: (cands[0] || {}).id || '', reason: 'wrong-password' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' }); }
           setPw = true; /* legacy account: password is set only after the code verifies */
-        }
-        /* Trusted device: this phone already passed the bell code
-           for this account once, so name+password is enough — no
-           code again, even after Log out / close / reopen. */
-        if (!setPw && mcIsTrustedDevice(me, body && body.deviceId)) {
-          const nowT = Date.now(); const tokenT = crypto.randomBytes(32).toString('hex');
-          mcAddToken(me, tokenT, body && body.deviceId); me.lastSeen = nowT;
-          me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
-          if (mcIsOwner(me)) { me.banned = false; me.bannedAt = 0; me.owner = true; }
-          mcLoginLog(data, { ok: true, kind: 'login-trusted-device', userId: me.id, name: me.name });
-          mcAudit(data, 'verify-login-trusted-device', me.name + ' (' + me.code + ')');
-          mcInviteActivity(data, me);
-          await mcSave();
-          return sendJSON(res, 200, { ok: true, id: me.id, token: tokenT, me: mcPub(me), status: 'Completed', kind: 'login', trustedDevice: true });
         }
         await mcVerifyProcess();
         /* A fresh Sign In supersedes any older pending login code
@@ -11893,7 +11873,7 @@ async function apiRoute(req, res, urlPath) {
           avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0,
           liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now, verifiedAt: now, pwSalt: r.pwSalt, pwHash: r.pwHash };
         const me = data.users[r.user_id];
-        mcAddToken(me, token, r.deviceId); /* session + trusted device */
+        mcAddToken(me, token, r.deviceId); /* session + device record */
         try {
           if (r.deviceId) me.deviceIdHash = mcHash(r.deviceId);
           me.registerIpHash = mcHash(mcIp()); me.activeDays = [];
