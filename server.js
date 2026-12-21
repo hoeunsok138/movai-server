@@ -12632,7 +12632,7 @@ async function apiRoute(req, res, urlPath) {
          Schema (stored in the movchat document, data.vipSessions[]):
            session_id  Unique ID, generated fresh on EVERY buy click
            user_id     MovChat user id (from the signed-in account)
-           amount      fixed 0.25 (server-side, client cannot change it)
+           amount      coffee choice 0.50 or 1.25 (server-validated)
            status      'Pending' | 'Completed' | 'Expired'
            created_at  Timestamp (ms)
            expires_at  created_at + 15 min; a Pending session past this
@@ -12653,7 +12653,7 @@ async function apiRoute(req, res, urlPath) {
          HONEST: payment verification / VIP grant is the next part of
          Oun's document — completing a session records the purchase
          state only, it does not grant Premium/VIP by itself yet. */
-      const MC_VIP_AMOUNT = 0.25;
+      const MC_VIP_AMOUNTS = [0.50, 1.25];
       const MC_VIP_TTL_MS = 15 * 60 * 1000;
       const mcVipPub = (x) => x ? { session_id: x.session_id, user_id: x.user_id, amount: x.amount, status: x.status, created_at: x.created_at, expires_at: x.expires_at || 0, completed_at: x.completed_at || 0 } : null;
       const mcVipSweep = () => { let changed = false; const now = Date.now();
@@ -12663,6 +12663,8 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 16 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        const amount = Number(body && body.amount);
+        if (!MC_VIP_AMOUNTS.includes(amount)) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើសថ្លៃកាហ្វេ $0.50 ឬ $1.25' });
         mcVipSweep();
         /* failed/abandoned previous attempt is removed: a new buy click
            always creates a new session_id (Oun spec) */
@@ -12671,7 +12673,7 @@ async function apiRoute(req, res, urlPath) {
         do { sid = 'VIP-' + crypto.randomBytes(12).toString('hex').toUpperCase(); }
         while (data.vipSessions.some((x) => x && x.session_id === sid));
         const now = Date.now();
-        const sess = { session_id: sid, user_id: me.id, amount: MC_VIP_AMOUNT, status: 'Pending', created_at: now, expires_at: now + MC_VIP_TTL_MS, completed_at: 0 };
+        const sess = { session_id: sid, user_id: me.id, amount, status: 'Pending', created_at: now, expires_at: now + MC_VIP_TTL_MS, completed_at: 0 };
         data.vipSessions.push(sess);
         if (data.vipSessions.length > 5000) data.vipSessions = data.vipSessions.slice(-5000);
         await mcSave();
@@ -12693,7 +12695,7 @@ async function apiRoute(req, res, urlPath) {
         if (mcVipSweep()) await mcSave();
         const mine = data.vipSessions.filter((x) => x && x.user_id === me.id)
           .sort((a, b) => Number(b.created_at) - Number(a.created_at)).slice(0, 50).map(mcVipPub);
-        return sendJSON(res, 200, { ok: true, amount: MC_VIP_AMOUNT, sessions: mine });
+        return sendJSON(res, 200, { ok: true, amounts: MC_VIP_AMOUNTS, sessions: mine });
       }
       if (req.method === 'POST' && urlPath === '/api/vip/session/fail') {
         const body = await readJSONBody(req, 16 * 1024);
