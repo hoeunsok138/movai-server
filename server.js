@@ -10925,7 +10925,7 @@ async function apiRoute(req, res, urlPath) {
        iPhone+Android. Applied on upload AND on serve (old messages). */
     const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
     const mcMsgOut=(m)=>{if(!m||m.kind!=='voice'||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', avatarChoice: (u.avatarChoice===0||u.avatarChoice)?u.avatarChoice:'', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
@@ -11945,7 +11945,8 @@ async function apiRoute(req, res, urlPath) {
           premium: { active: mcPremium(me), until: mcPremium(me) ? Number(me.premiumUntil) : 0, price: 2.99, days: 30 },
           storage: mcStorageInfo(data, me),
           pendingInvite: mcPendingInviteFor(data, me.id),
-          groups: mcMyGroups(data, me.id), pendingGroupCall: mcPendingGroupCallFor(data, me.id)
+          groups: mcMyGroups(data, me.id), pendingGroupCall: mcPendingGroupCallFor(data, me.id),
+          chatBgs: (() => { const all = (data.chatBgs && typeof data.chatBgs === 'object') ? data.chatBgs : {}; const out = {}; for (const k of Object.keys(all)) { if (k.startsWith('g:')) { if (_myGids.has(k.slice(2))) out[k] = all[k]; } else if (k.startsWith('u:') && k.slice(2).split(':').includes(me.id)) out[k] = all[k]; } return out; })()
         });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/heartbeat') {
@@ -11972,8 +11973,9 @@ async function apiRoute(req, res, urlPath) {
           const avMime = ['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(String(body.avatarMime || '').toLowerCase()) ? String(body.avatarMime).toLowerCase() : 'image/jpeg';
           const stored = await cloudinaryStoreImage('data:' + avMime + ';base64,' + avB64, 'movchat/avatar/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999), { format: 'jpg' });
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូប Profile មិនបានទេ សូមព្យាយាមម្ដងទៀត' });
-          me.avatar = stored.url;
+          me.avatar = stored.url; me.avatarChoice = '';
         }
+        if (body.avatarChoice !== undefined) { const ac = Number(body.avatarChoice); me.avatarChoice = (Number.isInteger(ac) && ac >= 0 && ac <= 5) ? ac : ''; }
         const name = mcClean(body.name, 40); if (name && name.toLowerCase() !== String(me.name || '').toLowerCase() && Object.values(data.users).some((u) => u.id !== me.id && String(u.name || '').trim().toLowerCase() === name.toLowerCase())) return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូមដូរឈ្មោះផ្សេង' }); if (name) me.name = name;
         if (['male', 'female', 'other'].includes(body.gender)) me.gender = body.gender;
         const age = Math.floor(Number(body.age)); if (age >= 5 && age <= 120) me.age = age;
@@ -12233,10 +12235,35 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false });
-        const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
+        const m = data.messages.find((x) => x && x.id === String((body && (body.messageId || body.msgId)) || ''));
         if (!m || m.kind !== 'voice' || (m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false });
         if (!Array.isArray(m.listenedBy)) m.listenedBy = []; if (!m.listenedBy.includes(me.id)) m.listenedBy.push(me.id); if (!m.listened) { m.listened = true; m.listenedAt = Date.now(); } if (m.to === me.id) m.read = true; await mcSave();
         return sendJSON(res, 200, { ok: true, listened: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/chat-bg') {
+        const body = await readJSONBody(req, 12 * 1024 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const withId = String((body && body.with) || '');
+        let key = '';
+        if (body && body.group) { const g = mcGroupById(data, withId); if (!g || !mcInGroup(g, me.id)) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញទេ' }); key = 'g:' + withId; }
+        else { const other = data.users[withId]; if (!other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកនោះមិនឃើញទេ' }); key = 'u:' + [me.id, withId].sort().join(':'); }
+        if (!data.chatBgs || typeof data.chatBgs !== 'object') data.chatBgs = {};
+        const cur = data.chatBgs[key] || { style: 0, blur: 0, image: '' };
+        let image = String((body && body.image) || '');
+        const imgB64 = String((body && body.imageData) || '').replace(/\s/g, '');
+        if (imgB64) {
+          if (!/^[A-Za-z0-9+/=]+$/.test(imgB64) || imgB64.length >= 8 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'រូបផ្ទៃក្រោយមិនត្រឹមត្រូវ ឬធំពេក' });
+          const imgMime = ['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(String(body.imageMime || '').toLowerCase()) ? String(body.imageMime).toLowerCase() : 'image/jpeg';
+          const stored = await cloudinaryStoreImage('data:' + imgMime + ';base64,' + imgB64, 'movchat/chatbg/' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999), { format: 'jpg' });
+          if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូបផ្ទៃក្រោយមិនបានទេ សូមព្យាយាមម្ដងទៀត' });
+          image = stored.url;
+        } else if (image && !/^https:\/\/res\.cloudinary\.com\//.test(image)) image = cur.image || '';
+        const style = Math.min(7, Math.max(0, Math.floor(Number(body && body.style) || 0)));
+        const blur = Math.min(20, Math.max(0, Math.round(Number(body && body.blur) || 0)));
+        data.chatBgs[key] = { style, blur, image, by: me.id, at: Date.now() };
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, chatBg: data.chatBgs[key] });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/delete-message') {
         const body = await readJSONBody(req, 64 * 1024);
