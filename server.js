@@ -11188,7 +11188,7 @@ async function apiRoute(req, res, urlPath) {
       targets.forEach((id) => mcPushSend(data, id, {
         title: grp ? (grp.name + ' · ' + me.name) : me.name, body: text,
         url: '/movchat-app.html?chat=' + encodeURIComponent(grp ? grp.id : me.id) + (grp ? '&group=1' : ''),
-        tag: 'movchat-' + (grp ? grp.id : me.id)
+        tag: 'movchat-' + (grp ? grp.id : me.id), kind: 'message', urgency: 'high', ttl: 86400
       }));
     };
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && (!u.banned || mcIsOwner(u)) && token && mcTokenHashes(u).includes(mcHash(token))){ if(mcIsOwner(u)){ if(u.banned){u.banned=false;u.bannedAt=0;mcSave().catch(()=>{})} const _ip=getClientIp(req); const _done=globalThis.__mcOwnerIpUnblocked||(globalThis.__mcOwnerIpUnblocked=new Set()); if(_ip&&!_done.has(_ip)){_done.add(_ip);(async()=>{try{const bl=await loadBlockedIps();if(bl.includes(_ip)){await saveBlockedIps(bl.filter((b)=>b!==_ip));scheduleBackup('blocked-ips.json')}}catch(e){}})()} } u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;try{const _h=mcHash(token);const _ss=mcSessions(u).find((x)=>x.h===_h);if(_ss&&Date.now()-Number(_ss.lastSeen||0)>60000){_ss.lastSeen=Date.now();_ss.ip=getClientIp(req)||_ss.ip}}catch(e){}return u} return null; };
@@ -12246,7 +12246,7 @@ async function apiRoute(req, res, urlPath) {
           }
           if (!me.requestsOut.includes(other.id)) me.requestsOut.push(other.id);
           if (!other.requestsIn.includes(me.id)) other.requestsIn.push(me.id);
-          await mcSave(); mcPushSend(data, other.id, { title: 'MovChat 🔔', body: me.name + ' ចង់ Add Friend អ្នក', url: '/movchat-app.html', tag: 'movchat-friend' }); return sendJSON(res, 200, { ok: true, status: 'requested' });
+          await mcSave(); mcPushSend(data, other.id, { title: 'MovChat 🔔', body: me.name + ' ចង់ Add Friend អ្នក', url: '/movchat-app.html', tag: 'movchat-friend', kind: 'friend', urgency: 'high' }); return sendJSON(res, 200, { ok: true, status: 'requested' });
         }
         if (act === 'accept') {
           if (!me.friends.includes(other.id)) me.friends.push(other.id);
@@ -13052,7 +13052,7 @@ async function apiRoute(req, res, urlPath) {
             await mcSave();
           }
         }
-        if (type === 'invite') mcPushSend(data, other.id, { title: 'MovChat 📞', body: me.name + (sig.kind === 'video' ? ' កំពុងខលវីដេអូមកអ្នក' : ' កំពុងខលមកអ្នក'), url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 60, urgency: 'high' });
+        if (type === 'invite') mcPushSend(data, other.id, { title: me.name + (sig.kind === 'video' ? ' 🎥' : ' 📞'), body: sig.kind === 'video' ? 'កំពុងខលវីដេអូមកអ្នក — ចុចទទួល' : 'កំពុងខលមកអ្នក — ចុចទទួល', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 75, urgency: 'high', kind: 'call', callKind: sig.kind === 'video' ? 'video' : 'voice', callId });
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq, calleeOnline: Date.now() - mcLastSeen(other) < 90000, calleeLastSeen: mcLastSeen(other) });
       }
