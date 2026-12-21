@@ -635,7 +635,7 @@ async function adminKeyOk(req) {
   const k = await currentAdminKey();
   const h = String(req.headers['authorization'] || '');
   const m = /^Bearer\s+(.+)$/.exec(h);
-  if (k && m && m[1] === k) {
+  if (k && m && m[1].length === k.length && crypto.timingSafeEqual(Buffer.from(m[1]), Buffer.from(k))) {
     // Correct key proves the admin — clear any lockout/strikes from
     // this IP (a typo storm is forgiven once the right key arrives).
     try { await clearAdminLockout(getClientIp(req)); } catch (e) {}
@@ -649,7 +649,7 @@ async function adminKeyOk(req) {
   // strike, so polling with a stale session can never block the owner.
   if (m && /^[0-9a-f]{64}$/.test(m[1])) {
     try {
-      const gs = await adminGoogleSessionFromToken(m[1]);
+      const gs = await adminGoogleSessionFromToken(m[1], req);
       if (gs) {
         try { await clearAdminLockout(getClientIp(req)); } catch (e) {}
         return { ok: true, googleEmail: gs.email };
@@ -2002,7 +2002,10 @@ const ADMIN_EMAILS = (process.env.MOVAI_ADMIN_EMAILS || 'sokhoeun7788@gmail.com,
 // deployment sets MOVAI_GOOGLE_CLIENT_ID to its own client
 // (280046437602-16mnff5qtpeb2jk4r5cass8rmaaj2vof...) on Render.
 const MOVAI_GOOGLE_CLIENT_ID = process.env.MOVAI_GOOGLE_CLIENT_ID || '809358546010-dspkik0o4ahg7km15dspro5cj3qjk384.apps.googleusercontent.com';
-const ADMIN_KEY_SESSION_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const ADMIN_KEY_SESSION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (strengthened 2026-12-22)
+const ADMIN_SESSION_IDLE_MS = 24 * 60 * 60 * 1000; // sign in again after 24h unused
+function adminUaHash(req){try{return crypto.createHash('sha256').update(String((req&&req.headers&&req.headers['user-agent'])||'')).digest('hex')}catch(e){return ''}}
+function adminOriginOk(req){try{const o=String((req&&req.headers&&req.headers.origin)||'');if(!o)return true;return o==='https://movai-78r6.onrender.com'||/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)}catch(e){return false}}
 const _adminKeySessions = new Map(); // sha256(token) -> {email, name, picture, expiresAt}
 let _adminSessionsLoaded = false;
 function adminSessionHash(token) {
@@ -2030,32 +2033,51 @@ async function saveAdminGoogleSessions() {
     await saveKvDoc('admin-google-sessions', out);
   } catch (e) {}
 }
-async function issueAdminKeySession(email, name, picture) {
+async function issueAdminKeySession(email, name, picture, req) {
   await loadAdminGoogleSessions();
   const token = crypto.randomBytes(32).toString('hex');
-  _adminKeySessions.set(adminSessionHash(token), { email, name: name || '', picture: picture || '', expiresAt: Date.now() + ADMIN_KEY_SESSION_MS });
+  const now = Date.now();
+  _adminKeySessions.set(adminSessionHash(token), { email, name: name || '', picture: picture || '', createdAt: now, lastSeenAt: now, uaHash: adminUaHash(req), expiresAt: now + ADMIN_KEY_SESSION_MS });
   await saveAdminGoogleSessions();
   return token;
 }
-async function adminGoogleSessionFromToken(token) {
+async function adminGoogleSessionFromToken(token, req) {
   if (!token) return null;
   await loadAdminGoogleSessions();
   const h = adminSessionHash(token);
   const sess = _adminKeySessions.get(h);
   if (!sess) return null;
+  if (sess.uaHash && req && sess.uaHash !== adminUaHash(req)) return null;
+  if (sess.lastSeenAt && Date.now() - Number(sess.lastSeenAt) > ADMIN_SESSION_IDLE_MS) {
+    _adminKeySessions.delete(h); saveAdminGoogleSessions(); return null;
+  }
   if (Number(sess.expiresAt) <= Date.now()) {
     _adminKeySessions.delete(h);
     saveAdminGoogleSessions();
     return null;
   }
   if (!ADMIN_EMAILS.includes(sess.email)) return null;
+  if (!sess.lastSeenAt || Date.now() - Number(sess.lastSeenAt) > 5 * 60 * 1000) { sess.lastSeenAt = Date.now(); saveAdminGoogleSessions(); }
   return sess;
 }
+// New MovChet Admin is Google-only: the legacy Admin Key is NOT accepted
+// for /api/movchat/admin/* (owner order 2026-12-22, no Key, stronger).
+async function movchatAdminOk(req) {
+  if (!adminOriginOk(req)) return { ok: false, error: 'ប្រភពមិនត្រឹមត្រូវទេ · Bad origin' };
+  const h = String(req.headers['authorization'] || '');
+  const m = /^Bearer\s+([0-9a-f]{64})$/.exec(h);
+  if (m) {
+    const gs = await adminGoogleSessionFromToken(m[1], req);
+    if (gs) return { ok: true, googleEmail: gs.email };
+  }
+  return { ok: false, error: 'Session ផុតកំណត់ហើយ សូមចូល Google ម្តងទៀត · Session expired, please sign in with Google again' };
+}
+const _mcAdminWsTickets = new Map(); // sha256(ticket) -> {email, uaHash, expiresAt} one-time, 30s
 async function adminKeySessionFromReq(req) {
   const h = String(req.headers['authorization'] || '');
   const m = /^Bearer\s+(.+)$/.exec(h);
   if (!m) return null;
-  return adminGoogleSessionFromToken(m[1]);
+  return adminGoogleSessionFromToken(m[1], req);
 }
 function adminKeyRateOk(email, action) {
   const key = email + ':' + action;
@@ -11902,8 +11924,15 @@ async function apiRoute(req, res, urlPath) {
         mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), status: 'Completed' });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/ws-ticket') {
+        const a = await movchatAdminOk(req);
+        if (!a.ok) return sendJSON(res, 401, { ok: false, error: a.error });
+        const ticket = crypto.randomBytes(32).toString('hex');
+        _mcAdminWsTickets.set(adminSessionHash(ticket), { email: a.googleEmail, uaHash: adminUaHash(req), expiresAt: Date.now() + 30000 });
+        return sendJSON(res, 200, { ok: true, ticket });
+      }
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/verify-requests') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         await mcVerifyProcess();
         const list = data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent'))
@@ -11911,7 +11940,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, count: mcVerifyPendingCount(), requests: list });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-send') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 16 * 1024);
         await mcVerifyProcess();
@@ -11931,7 +11960,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, request: mcVerifyPub(r), count: mcVerifyPendingCount() });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-reject') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 16 * 1024);
         const r = data.verifyRequests.find((x) => x && x.id === String((body && body.requestId) || ''));
@@ -13710,7 +13739,7 @@ async function apiRoute(req, res, urlPath) {
       // /api/admin/purchase-request/approve|reject (grants premiumUntil /
       // storageGB+storageUntil). User action: ban / unban / delete.
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/overview') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         await mcVerifyProcess();
         const now = Date.now();
@@ -13774,7 +13803,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, now, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const target = data.users[String((body && body.userId) || '')];
@@ -13828,7 +13857,7 @@ async function apiRoute(req, res, urlPath) {
       // ---- Protection / Security admin (owner order 2026-12-19) ----
 
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/invite-withdraw-action') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const w = mcInviteWds(data).find((x) => x && x.id === String((body && body.id) || ''));
@@ -13851,7 +13880,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, withdrawal: w });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/withdraw-action') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         if (!Array.isArray(data.withdrawals)) data.withdrawals = [];
@@ -13875,7 +13904,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, withdrawal: w });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/security') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const ipMap = {};
         for (const l of data.logins) { if (!l || !l.ip) continue; const r = ipMap[l.ip] || (ipMap[l.ip] = { ip: l.ip, total: 0, failed: 0, lastAt: 0, device: '', model: '', names: [] }); r.total++; if (!l.ok) r.failed++; if (l.at > r.lastAt) { r.lastAt = l.at; r.device = l.device || ''; r.model = l.model || ''; } if (l.name && !r.names.includes(l.name)) r.names.push(l.name); }
@@ -13887,7 +13916,7 @@ async function apiRoute(req, res, urlPath) {
           ips: Object.values(ipMap).sort((x, y) => y.lastAt - x.lastAt).slice(0, 100) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/settings') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         if (typeof body.maintenance === 'boolean') mcSt.maintenance = body.maintenance;
@@ -13906,7 +13935,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, settings: mcSettingsPub(data), shield: mcShield(data) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/report-action') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const rep2 = data.reports.find((r) => r && r.id === String((body && body.reportId) || ''));
@@ -13923,7 +13952,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, shield: mcShield(data) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/backup') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const id = 'bk_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
         const snap = JSON.parse(JSON.stringify(data));
@@ -13935,7 +13964,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, backup: meta, shield: mcShield(data) });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/backup-download') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const id = String(new URL(req.url, 'http://localhost').searchParams.get('id') || '');
         const snap = id ? await loadKvDoc('movchat-backup-' + id, null) : JSON.parse(JSON.stringify(data));
@@ -13951,12 +13980,12 @@ async function apiRoute(req, res, urlPath) {
       // default incoming/outgoing ringtone for everyone. Users then
       // pick their own in Profile -> Settings.
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/ringtones') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         return sendJSON(res, 200, { ok: true, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/ringtones') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 24 * 1024 * 1024);
         const name = mcClean(body && body.name, 80);
@@ -13985,7 +14014,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, ringtone: mcRingPub(ring), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/ringtone-action') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const act = String((body && body.action) || '');
@@ -14061,7 +14090,7 @@ async function apiRoute(req, res, urlPath) {
         return String(a.publicUrl || '').replace(/\/+$/, '') + '/' + key.split('/').map(encodeURIComponent).join('/');
       };
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/storage-accounts') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const accounts = [];
         const env = cloudinaryEnvAccount();
@@ -14071,7 +14100,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, accounts });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/storage-accounts') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         if (String((body && body.provider) || '') !== 'cloudflare') return sendJSON(res, 200, { ok: false, error: 'Cloudinary សូមបន្ថែមតាម Cloudinary panel · Add Cloudinary via its panel' });
@@ -14102,7 +14131,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, account: mcStoragePublic(cand), updated: !!dup });
       }
       if (req.method === 'DELETE' && urlPath === '/api/movchat/admin/storage-accounts') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const id = String(new URL(req.url, 'http://localhost').searchParams.get('id') || '').trim();
         const arr = await mcLoadStorageAccounts();
@@ -14113,7 +14142,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, deleted: id });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/storage-accounts/toggle') {
-        const a = await adminKeyOk(req);
+        const a = await movchatAdminOk(req);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const arr = await mcLoadStorageAccounts();
@@ -16679,6 +16708,12 @@ async function apiRoute(req, res, urlPath) {
   // 30-day session token tied to that Gmail. The error never says
   // whether the token or the Gmail was the problem.
   if (req.method === 'POST' && urlPath === '/api/admin/key/verify-google') {
+    if (!adminOriginOk(req)) return sendJSON(res, 403, { ok: false, error: 'Google sign-in មិនត្រឹមត្រូវទេ · Google sign-in failed' });
+    const _vgIp = getClientIp(req) || 'unknown';
+    const _vgNow = Date.now();
+    const _vgRec = (globalThis.__adminVerifyFails ||= new Map()).get(_vgIp);
+    if (_vgRec && _vgNow - _vgRec.windowStart < 10 * 60 * 1000 && _vgRec.count >= 10) return sendJSON(res, 429, { ok: false, error: 'សាកល្បងច្រើនដងពេកហើយ សូមរង់ចាំ 10 នាទី · Too many tries, wait 10 minutes' });
+    const _vgFail = () => { const m = (globalThis.__adminVerifyFails ||= new Map()); const r = m.get(_vgIp); if (!r || _vgNow - r.windowStart >= 10 * 60 * 1000) m.set(_vgIp, { count: 1, windowStart: _vgNow }); else r.count += 1; };
     readJSONBody(req, 64 * 1024).then(async (body) => {
       const idToken = body && typeof body.idToken === 'string' ? body.idToken.trim() : '';
       if (!idToken) return sendJSON(res, 200, { ok: false, error: 'Google sign-in មិនត្រឹមត្រូវទេ · Google sign-in failed' });
@@ -16687,7 +16722,7 @@ async function apiRoute(req, res, urlPath) {
         const r = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(idToken), { signal: AbortSignal.timeout(10000) });
         if (r.ok) info = await r.json().catch(() => null);
       } catch (e) {}
-      const bad = () => sendJSON(res, 200, { ok: false, error: 'Google sign-in មិនត្រឹមត្រូវទេ · Google sign-in failed' });
+      const bad = () => { _vgFail(); return sendJSON(res, 200, { ok: false, error: 'Google sign-in មិនត្រឹមត្រូវទេ · Google sign-in failed' }); };
       if (!info || typeof info !== 'object') return bad();
       if (info.aud !== MOVAI_GOOGLE_CLIENT_ID) return bad();
       if (info.iss !== 'accounts.google.com' && info.iss !== 'https://accounts.google.com') return bad();
@@ -16696,7 +16731,8 @@ async function apiRoute(req, res, urlPath) {
       if (!Number.isFinite(expMs) || expMs <= Date.now()) return bad();
       const email = normEmail(info.email);
       if (!email || !ADMIN_EMAILS.includes(email)) return bad();
-      const session = await issueAdminKeySession(email, typeof info.name === 'string' ? info.name : '', typeof info.picture === 'string' ? info.picture : '');
+      const session = await issueAdminKeySession(email, typeof info.name === 'string' ? info.name : '', typeof info.picture === 'string' ? info.picture : '', req);
+      try { await addNotification('security', email, '🛡️ Admin ចូលដោយ Google · Admin Google sign-in', 'Admin ថ្មីត្រូវបានចូលដោយ ' + email); } catch (e) {}
       return sendJSON(res, 200, { ok: true, session, email, name: typeof info.name === 'string' ? info.name : '', picture: typeof info.picture === 'string' ? info.picture : '' });
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
@@ -25817,10 +25853,13 @@ server.on('upgrade', async (req, socket) => {
     if (u.pathname !== '/api/movchat/verify-ws') { socket.destroy(); return; }
     const role = u.searchParams.get('role') || '';
     if (role === 'admin') {
-      // Admin Key OR Google admin session token (Google-only login).
-      const k = await currentAdminKey();
-      const keyParam = u.searchParams.get('key') || '';
-      if (!(k && keyParam === k) && !(await adminGoogleSessionFromToken(keyParam))) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+      // One-time 30s ticket only (issued to a Google Admin session).
+      // No Admin Key and no long session token in the WebSocket URL.
+      const ticket = u.searchParams.get('ticket') || '';
+      const th = adminSessionHash(ticket);
+      const rec = _mcAdminWsTickets.get(th);
+      _mcAdminWsTickets.delete(th);
+      if (!rec || Number(rec.expiresAt) <= Date.now() || (rec.uaHash && rec.uaHash !== adminUaHash(req))) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
     } else if (role === 'user') {
       if (!/^vr_[0-9a-f]{24}$/.test(u.searchParams.get('requestId') || '')) { socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.destroy(); return; }
     } else { socket.destroy(); return; }
