@@ -11165,7 +11165,7 @@ async function apiRoute(req, res, urlPath) {
       } catch (e) {}
       const mcSt = mcSettings(data);
       if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
-          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/status', '/api/movchat/call-config'].includes(urlPath)) {
+          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config'].includes(urlPath)) {
         return sendJSON(res, 200, { ok: false, maintenance: true, error: '🛠️ ' + mcSt.maintenanceMsg });
       }
 
@@ -11178,11 +11178,18 @@ async function apiRoute(req, res, urlPath) {
                     (or TWILIO_MESSAGING_SERVICE_SID)
            Vonage:  VONAGE_API_KEY, VONAGE_API_SECRET, VONAGE_FROM
            Infobip: INFOBIP_BASE_URL, INFOBIP_API_KEY, INFOBIP_FROM
-         Codes: 6 digits, sha256-hashed at rest, 5-min expiry, 5 tries,
-         rate-limited per phone + IP. Verify logs in the account that
-         owns the phone, or creates one (name asked on first verify). */
+         Registration flow (Oun 2026-12-21, 5 steps): 1 country dropdown
+         (dial code, Cambodia +855 default) -> 2 phone -> 3 Send Code
+         -> 4 six OTP boxes -> 5 Verify -> new phone fills name +
+         password. Verify of a NEW phone does NOT create the account
+         yet: it issues a 10-min regToken (hashed at rest) and the
+         account is created at /otp/register with name + password
+         (scrypt via mcPwSet, same as normal register). Existing
+         phone = straight sign-in. Codes: 6 digits, sha256-hashed,
+         5-min expiry, 5 tries, rate-limited per phone + IP. */
       const mcOtp = globalThis.__movchatOtp || (globalThis.__movchatOtp = new Map());
-      const mcPhoneNorm = (v) => { let d = String(v || '').replace(/[^\d+]/g, ''); if (d.startsWith('00')) d = '+' + d.slice(2); if (!d.startsWith('+')) { d = d.replace(/^0+/, ''); d = '+855' + d; } return /^\+\d{8,15}$/.test(d) ? d : ''; };
+      const mcOtpReg = globalThis.__movchatOtpReg || (globalThis.__movchatOtpReg = new Map());
+      const mcPhoneNorm = (v, dial) => { let d = String(v || '').replace(/[^\d+]/g, ''); if (d.startsWith('00')) d = '+' + d.slice(2); if (!d.startsWith('+')) { const dc = /^\+\d{1,4}$/.test(String(dial || '')) ? String(dial) : '+855'; d = d.replace(/^0+/, ''); d = dc + d; } return /^\+\d{8,15}$/.test(d) ? d : ''; };
       const mcSmsCfg = () => {
         const e = process.env;
         const tw = e.TWILIO_ACCOUNT_SID && e.TWILIO_AUTH_TOKEN && (e.TWILIO_FROM || e.TWILIO_MESSAGING_SERVICE_SID);
@@ -11227,8 +11234,10 @@ async function apiRoute(req, res, urlPath) {
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/otp/send') {
         const body = await readJSONBody(req, 16 * 1024);
-        const phone = mcPhoneNorm(body && body.phone);
+        const phone = mcPhoneNorm(body && body.phone, body && body.dial);
         if (!phone) return sendJSON(res, 200, { ok: false, error: 'លេខទូរស័ព្ទមិនត្រឹមត្រូវទេ ឧ. 012 345 678 ឬ +85512345678' });
+        const otpCountry = mcClean(body && body.country, 60) || 'Cambodia';
+        const otpCountryCode = mcClean(body && body.countryCode, 3).toUpperCase() || 'KH';
         const cfg = mcSmsCfg();
         if (!cfg.ready) return sendJSON(res, 200, { ok: false, configured: false,
           error: 'SMS OTP មិនទាន់ភ្ជាប់ API Key ទេ — ត្រូវចុះឈ្មោះ Twilio / Vonage / Infobip សិន ទើបផ្ញើកូដបានពិត។ ឥឡូវសូមចូលដោយឈ្មោះ + Password សិន។' });
@@ -11240,12 +11249,12 @@ async function apiRoute(req, res, urlPath) {
         const code = String(crypto.randomInt(100000, 1000000));
         const sent = await mcSmsSend(phone, 'MovChat code: ' + code + ' (valid 5 minutes). Do not share this code.');
         if (!sent.ok) return sendJSON(res, 200, { ok: false, configured: sent.configured !== false, error: sent.error || 'ផ្ញើ SMS មិនបានទេ' });
-        mcOtp.set(phone, { hash: mcHash(phone + ':' + code), exp: Date.now() + 300000, tries: 0, sentAt: Date.now() });
+        mcOtp.set(phone, { hash: mcHash(phone + ':' + code), exp: Date.now() + 300000, tries: 0, sentAt: Date.now(), country: otpCountry, countryCode: otpCountryCode });
         return sendJSON(res, 200, { ok: true, configured: true, provider: sent.provider, phone, expiresInSec: 300 });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/otp/verify') {
         const body = await readJSONBody(req, 16 * 1024);
-        const phone = mcPhoneNorm(body && body.phone);
+        const phone = mcPhoneNorm(body && body.phone, body && body.dial);
         const code = String((body && body.code) || '').replace(/\D/g, '');
         if (!phone || code.length !== 6) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់លេខទូរស័ព្ទ និងកូដ 6 ខ្ទង់ឲ្យត្រឹមត្រូវ' });
         if (!mcRate('otp-verify:' + mcIp(), 30, 3600000)) return sendJSON(res, 200, { ok: false, error: 'ព្យាយាមច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true });
@@ -11261,17 +11270,13 @@ async function apiRoute(req, res, urlPath) {
         let me = Object.values(data.users).find((u) => u && u.phone === phone);
         if (me && me.banned && !mcIsOwner(me)) return sendJSON(res, 200, { ok: false, banned: true, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin' });
         if (!me) {
-          const name = mcClean(body && body.name, 40);
-          if (!name) return sendJSON(res, 200, { ok: false, needName: true, error: 'លេខនេះមិនទាន់មានគណនីទេ សូមដាក់ឈ្មោះរបស់អ្នក' });
-          if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase()))
-            return sendJSON(res, 200, { ok: false, needName: true, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូមដូរឈ្មោះផ្សេង' });
-          const id = 'mc_' + crypto.randomBytes(8).toString('hex');
-          let ucode = '';
-          do { ucode = 'MC-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[crypto.randomInt(32)]).join(''); }
-          while (Object.values(data.users).some((u) => u.code === ucode));
-          const now = Date.now();
-          data.users[id] = { id, code: ucode, name, gender: 'other', age: 0, dob: '', country: 'Cambodia', countryCode: 'KH', city: '', avatar: '', bio: '', interests: [], tokenHashes: [], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, phone, phoneVerifiedAt: now, lastSeen: now, createdAt: now };
-          me = data.users[id];
+          /* Step 5: code is correct, phone is new -> client goes to
+             the name + password page. Account is created only at
+             /otp/register with this short-lived regToken. */
+          const regToken = crypto.randomBytes(32).toString('hex');
+          mcOtpReg.set(mcHash(regToken), { phone, country: rec.country || 'Cambodia', countryCode: rec.countryCode || 'KH', exp: Date.now() + 600000 });
+          mcOtp.delete(phone);
+          return sendJSON(res, 200, { ok: true, needProfile: true, regToken, phone, expiresInSec: 600 });
         }
         mcOtp.delete(phone);
         me.phone = phone; me.phoneVerifiedAt = Date.now();
@@ -11281,6 +11286,54 @@ async function apiRoute(req, res, urlPath) {
         me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
         mcLoginLog(data, { ok: true, kind: 'otp', userId: me.id, name: me.name });
         const _devId = mcClean(body && body.deviceId, 80); if (_devId) me.deviceIdHash = mcHash(_devId);
+        mcInviteActivity(data, me);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me) });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/otp/register') {
+        /* Step 5 finish: name + password -> create account for the
+           phone that just passed OTP verify (regToken, 10-min). */
+        const body = await readJSONBody(req, 16 * 1024);
+        if (!mcRate('otp-register:' + mcIp(), 10, 3600000)) return sendJSON(res, 200, { ok: false, error: 'បង្កើតគណនីច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true });
+        const regKey = mcHash(String((body && body.regToken) || ''));
+        const reg = mcOtpReg.get(regKey);
+        if (!reg || reg.exp < Date.now()) { mcOtpReg.delete(regKey); return sendJSON(res, 200, { ok: false, regExpired: true, error: 'ផុតពេលបំពេញឈ្មោះហើយ សូមសុំកូដ OTP ថ្មី' }); }
+        const name = mcClean(body && body.name, 40);
+        const password = String((body && body.password) || '');
+        if (!name) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់ឈ្មោះរបស់អ្នក' });
+        if (password.length < 4) return sendJSON(res, 200, { ok: false, error: 'Password ត្រូវមានយ៉ាងតិច 4 តួ' });
+        if (password !== String((body && body.password2) || '')) return sendJSON(res, 200, { ok: false, error: 'Password ទាំងពីរមិនដូចគ្នាទេ' });
+        if (Object.values(data.users).some((u) => u && u.phone === reg.phone)) { mcOtpReg.delete(regKey); return sendJSON(res, 200, { ok: false, regExpired: true, error: 'លេខនេះមានគណនីហើយ សូមចូលតាម OTP ម្ដងទៀត' }); }
+        if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase()))
+          return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូមដូរឈ្មោះផ្សេង' });
+        const id = 'mc_' + crypto.randomBytes(8).toString('hex');
+        let ucode = '';
+        do { ucode = 'MC-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[crypto.randomInt(32)]).join(''); }
+        while (Object.values(data.users).some((u) => u.code === ucode));
+        const now = Date.now();
+        data.users[id] = { id, code: ucode, name, gender: 'other', age: 0, dob: '', country: reg.country || 'Cambodia', countryCode: reg.countryCode || 'KH', city: '', avatar: '', bio: '', interests: [], tokenHashes: [], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, phone: reg.phone, phoneVerifiedAt: now, lastSeen: now, createdAt: now };
+        mcPwSet(data.users[id], password);
+        const me = data.users[id];
+        mcOtpReg.delete(regKey);
+        const token = crypto.randomBytes(32).toString('hex');
+        mcAddToken(me, token); me.lastSeen = now;
+        me.lastIp = mcIp(); me.loginCount = 1; Object.assign(me, mcDevice());
+        mcLoginLog(data, { ok: true, kind: 'otp-register', userId: me.id, name: me.name });
+        const _devId = mcClean(body && body.deviceId, 80); if (_devId) me.deviceIdHash = mcHash(_devId);
+        me.registerIpHash = mcHash(mcIp()); me.activeDays = [];
+        try {
+          const invCode = mcClean(body && (body.inviteCode || body.add || ''), 20).toUpperCase();
+          const inviter = invCode ? Object.values(data.users).find((u) => u && u.id !== id && String(u.code || '').toUpperCase() === invCode) : null;
+          if (inviter) {
+            me.invitedBy = inviter.id; me.invitedByCode = inviter.code;
+            const sameDevice = !!(_devId && inviter.deviceIdHash && inviter.deviceIdHash === mcHash(_devId));
+            const sameIp = !!(inviter.lastIp && inviter.lastIp === mcIp());
+            if (!mcInviteRefs(data).some((r) => r && r.inviteeId === id))
+              mcInviteRefs(data).push({ id: 'inv_' + crypto.randomBytes(6).toString('hex'), inviterId: inviter.id, inviteeId: id, code: inviter.code, at: now,
+                status: (sameDevice || sameIp) ? 'blocked' : 'pending',
+                reason: sameDevice ? 'ឧបករណ៍តែមួយ (same device)' : sameIp ? 'IP តែមួយ (same IP)' : '', creditedAt: 0 });
+          }
+        } catch (e) {}
         mcInviteActivity(data, me);
         await mcSave();
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me) });
