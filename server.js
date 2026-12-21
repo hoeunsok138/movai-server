@@ -11931,7 +11931,7 @@ async function apiRoute(req, res, urlPath) {
         }).filter((s) => s.user);
         mcPresenceSave();
         return sendJSON(res, 200, {
-          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', city: me.city || '', country: me.country || '', phoneVisibility: me.phoneVisibility === 'public' ? 'public' : 'private', locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', wallet: mcWallet(data, me) }), wallet: mcWallet(data, me),
+          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', city: me.city || '', country: me.country || '', phoneVisibility: me.phoneVisibility === 'public' ? 'public' : 'private', locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', defaultChatBg: me.defaultChatBg || { style: 0, blur: 0, image: '' }, themeColor: me.themeColor || 'violet', wallet: mcWallet(data, me) }), wallet: mcWallet(data, me),
           ringtones: mcRingsFor(data, me.id),
           ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut },
           users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
@@ -12006,6 +12006,22 @@ async function apiRoute(req, res, urlPath) {
           if (!mcRingOk(data, me.id, rin) || !mcRingOk(data, me.id, rout)) return sendJSON(res, 200, { ok: false, error: 'Ringtone នេះមិនមានទេ សូមជ្រើសផ្សេង' });
           me.ringtoneIn = rin; me.ringtoneOut = rout;
         }
+        /* Settings (Oun 2026-12-21): appearance colour + default chat
+           background (8 styles / own upload / blur / delete). */
+        if (body.themeColor !== undefined) me.themeColor = ['violet','cyan','pink','green','sunset'].includes(body.themeColor) ? body.themeColor : 'violet';
+        if (!me.defaultChatBg || typeof me.defaultChatBg !== 'object') me.defaultChatBg = { style: 0, blur: 0, image: '' };
+        if (body.clearDefaultChatBg) me.defaultChatBg = { style: 0, blur: 0, image: '' };
+        if (body.defaultChatBgStyle !== undefined) me.defaultChatBg.style = Math.min(7, Math.max(0, Math.floor(Number(body.defaultChatBgStyle) || 0)));
+        if (body.defaultChatBgBlur !== undefined) me.defaultChatBg.blur = Math.min(20, Math.max(0, Math.round(Number(body.defaultChatBgBlur) || 0)));
+        if (body.defaultChatBgImage !== undefined && !body.defaultChatBgData) { const di = String(body.defaultChatBgImage || ''); me.defaultChatBg.image = /^https:\/\/res\.cloudinary\.com\//.test(di) ? di : ''; }
+        const dbgB64 = String(body.defaultChatBgData || '').replace(/\s/g, '');
+        if (dbgB64) {
+          if (!/^[A-Za-z0-9+/=]+$/.test(dbgB64) || dbgB64.length >= 8 * 1024 * 1024) return sendJSON(res, 200, { ok: false, error: 'រូបផ្ទៃក្រោយមិនត្រឹមត្រូវ ឬធំពេក' });
+          const dbgMime = ['image/jpeg','image/png','image/webp','image/gif','image/heic','image/heif'].includes(String(body.defaultChatBgMime || '').toLowerCase()) ? String(body.defaultChatBgMime).toLowerCase() : 'image/jpeg';
+          const dbgStored = await cloudinaryStoreImage('data:' + dbgMime + ';base64,' + dbgB64, 'movchat/chatbg/default-' + Date.now().toString(36) + '-' + crypto.randomInt(100000, 999999), { format: 'jpg' });
+          if (!dbgStored || !dbgStored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូបផ្ទៃក្រោយមិនបានទេ សូមព្យាយាមម្ដងទៀត' });
+          me.defaultChatBg.image = dbgStored.url;
+        }
         const newPassword = String(body.newPassword || '');
         if (newPassword) {
           if (newPassword.length < 4) return sendJSON(res, 200, { ok: false, error: 'Password ត្រូវមានយ៉ាងតិច 4 តួ' });
@@ -12014,7 +12030,7 @@ async function apiRoute(req, res, urlPath) {
           mcPwSet(me, newPassword);
         }
         me.lastSeen = Date.now(); await mcSave();
-        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', city: me.city || '', country: me.country || '', phoneVisibility: me.phoneVisibility === 'public' ? 'public' : 'private', locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
+        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', city: me.city || '', country: me.country || '', phoneVisibility: me.phoneVisibility === 'public' ? 'public' : 'private', locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', defaultChatBg: me.defaultChatBg || { style: 0, blur: 0, image: '' }, themeColor: me.themeColor || 'violet' }) });
       }
       // User's own ringtone upload (owner order 2026-12-19): audio file
       // -> Cloudinary, private to this account, can set as in/out now.
@@ -12249,6 +12265,7 @@ async function apiRoute(req, res, urlPath) {
         if (body && body.group) { const g = mcGroupById(data, withId); if (!g || !mcInGroup(g, me.id)) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញទេ' }); key = 'g:' + withId; }
         else { const other = data.users[withId]; if (!other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកនោះមិនឃើញទេ' }); key = 'u:' + [me.id, withId].sort().join(':'); }
         if (!data.chatBgs || typeof data.chatBgs !== 'object') data.chatBgs = {};
+        if (body && body.action === 'delete') { delete data.chatBgs[key]; me.lastSeen = Date.now(); await mcSave(); return sendJSON(res, 200, { ok: true, deleted: true, chatBg: null }); }
         const cur = data.chatBgs[key] || { style: 0, blur: 0, image: '' };
         let image = String((body && body.image) || '');
         const imgB64 = String((body && body.imageData) || '').replace(/\s/g, '');
