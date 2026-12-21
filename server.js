@@ -11102,6 +11102,86 @@ async function apiRoute(req, res, urlPath) {
     const mcTokenHashes = (u) => { const arr = Array.isArray(u && u.tokenHashes) ? u.tokenHashes.filter((x) => typeof x === 'string' && x) : []; if (u && u.tokenHash && !arr.includes(u.tokenHash)) arr.push(u.tokenHash); return arr; };
     const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h; };
     const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
+
+    /* ===== Web Push Notifications (Oun 2026-12-21: ដំណឹងដល់ទូរស័ព្ទ
+       iPhone / Oppo / Samsung / Android ពេល App បិទ) =====
+       Real Web Push (VAPID + aes128gcm RFC 8291) written with Node
+       crypto only — no new dependency. VAPID keypair is generated once
+       and kept server-side in the movchat doc (private key never leaves
+       the server); subscriptions are per user/device. iPhone: works on
+       iOS 16.4+ ONLY from the Home Screen app (Add to Home Screen) and
+       the user must tap Allow; Android Chrome/Oppo/Samsung works in the
+       browser or installed app. */
+    const mcB64u = (b) => Buffer.from(b).toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+    const mcB64uDec = (t) => Buffer.from(String(t||'').replace(/-/g,'+').replace(/_/g,'/'), 'base64');
+    const mcVapid = (data) => {
+      if (!data.pushVapid || !data.pushVapid.publicKey || !data.pushVapid.privateKey) {
+        const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+        const jwkPub = publicKey.export({ format: 'jwk' });
+        const raw = Buffer.concat([Buffer.from([4]), mcB64uDec(jwkPub.x), mcB64uDec(jwkPub.y)]);
+        data.pushVapid = { publicKey: mcB64u(raw), privateKey: privateKey.export({ format: 'jwk' }).d };
+        mcSave().catch(() => {});
+      }
+      return data.pushVapid;
+    };
+    const mcVapidJwt = (data, endpoint) => {
+      const v = mcVapid(data);
+      const aud = new URL(endpoint).origin;
+      const head = mcB64u(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+      const body = mcB64u(JSON.stringify({ aud, exp: Math.floor(Date.now()/1000) + 12*3600, sub: 'mailto:hoeunsok138@gmail.com' }));
+      const pub = mcB64uDec(v.publicKey);
+      const key = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', x: mcB64u(pub.subarray(1,33)), y: mcB64u(pub.subarray(33,65)), d: v.privateKey } });
+      const sig = crypto.sign('sha256', Buffer.from(head + '.' + body), { key, dsaEncoding: 'ieee-p1363' });
+      return head + '.' + body + '.' + mcB64u(sig);
+    };
+    const mcHkdf = (ikm, salt, info, len) => Buffer.from(crypto.hkdfSync('sha256', ikm, salt, info, len));
+    const mcPushEncrypt = (sub, plaintext) => {
+      const uaPub = mcB64uDec(sub.keys.p256dh); const auth = mcB64uDec(sub.keys.auth);
+      const ecdh = crypto.createECDH('prime256v1'); const asPub = ecdh.generateKeys();
+      const shared = ecdh.computeSecret(uaPub);
+      const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0'), uaPub, asPub]);
+      const ikm = mcHkdf(shared, auth, keyInfo, 32);
+      const salt = crypto.randomBytes(16);
+      const cek = mcHkdf(ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16);
+      const nonce = mcHkdf(ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12);
+      const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+      const ct = Buffer.concat([cipher.update(Buffer.concat([Buffer.from(plaintext), Buffer.from([2])])), cipher.final(), cipher.getAuthTag()]);
+      const rs = Buffer.alloc(4); rs.writeUInt32BE(4096, 0);
+      return Buffer.concat([salt, rs, Buffer.from([asPub.length]), asPub, ct]);
+    };
+    const mcPushSend = (data, userId, payload) => {
+      try {
+        const subs = (data.pushSubs && data.pushSubs[userId]) || [];
+        if (!subs.length) return;
+        const v = mcVapid(data);
+        const body = JSON.stringify(payload);
+        subs.slice().forEach((sub) => {
+          (async () => {
+            try {
+              const r = await fetch(sub.endpoint, { method: 'POST', headers: {
+                'Authorization': 'vapid t=' + mcVapidJwt(data, sub.endpoint) + ', k=' + v.publicKey,
+                'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
+                'TTL': String(payload.ttl || 86400), 'Urgency': payload.urgency || 'normal'
+              }, body: mcPushEncrypt(sub, body) });
+              if (r.status === 404 || r.status === 410) {
+                data.pushSubs[userId] = (data.pushSubs[userId] || []).filter((x) => x.endpoint !== sub.endpoint);
+                mcSave().catch(() => {});
+              }
+            } catch (e) { /* push is best-effort; in-app bell still works */ }
+          })();
+        });
+      } catch (e) {}
+    };
+    const mcPushMsg = (data, me, other, grp, msg) => {
+      const kindTxt = { voice: '🎤 សំឡេង', image: '🖼️ រូបភាព', video: '🎬 វីដេអូ', music: '🎵 បទចម្រៀង', file: '📎 ឯកសារ', location: '📍 ទីតាំង', contact: '👤 Contact', sticker: '🌸 Sticker' }[msg.kind] || '';
+      const text = (msg.text || kindTxt || 'សារថ្មី').slice(0, 120);
+      const targets = grp ? (grp.members || []).filter((id) => id !== me.id) : [other.id];
+      targets.forEach((id) => mcPushSend(data, id, {
+        title: grp ? (grp.name + ' · ' + me.name) : me.name, body: text,
+        url: '/movchat-app.html?chat=' + encodeURIComponent(grp ? grp.id : me.id) + (grp ? '&group=1' : ''),
+        tag: 'movchat-' + (grp ? grp.id : me.id)
+      }));
+    };
     const mcAuth = (data, id, token) => { const u = data.users[String(id || '')]; if(u && (!u.banned || mcIsOwner(u)) && token && mcTokenHashes(u).includes(mcHash(token))){ if(mcIsOwner(u)){ if(u.banned){u.banned=false;u.bannedAt=0;mcSave().catch(()=>{})} const _ip=getClientIp(req); const _done=globalThis.__mcOwnerIpUnblocked||(globalThis.__mcOwnerIpUnblocked=new Set()); if(_ip&&!_done.has(_ip)){_done.add(_ip);(async()=>{try{const bl=await loadBlockedIps();if(bl.includes(_ip)){await saveBlockedIps(bl.filter((b)=>b!==_ip));scheduleBackup('blocked-ips.json')}}catch(e){}})()} } u.lastSeen=Date.now();mcState.presence[u.id]=u.lastSeen;return u} return null; };
     /* Pending call invite on the CHAT channel (Oun 2026-12-20 video:
        chat pops up, call does not): state+heartbeat already reach the
@@ -12057,6 +12137,43 @@ async function apiRoute(req, res, urlPath) {
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, ringtone: mcRingPub(ring), ringtones: mcRingsFor(data, me.id), me: Object.assign(mcPub(me), { ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
       }
+
+      if (req.method === 'GET' && urlPath === '/api/movchat/push/key') {
+        return sendJSON(res, 200, { ok: true, publicKey: mcVapid(data).publicKey });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/push/subscribe') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const sub = body && body.subscription;
+        if (!sub || !/^https:\/\//.test(String(sub.endpoint || '')) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth)
+          return sendJSON(res, 200, { ok: false, error: 'Push subscription មិនត្រឹមត្រូវទេ' });
+        if (!data.pushSubs || typeof data.pushSubs !== 'object') data.pushSubs = {};
+        const list = (data.pushSubs[me.id] || []).filter((x) => x.endpoint !== sub.endpoint);
+        list.push({ endpoint: String(sub.endpoint).slice(0, 1000), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 100) }, ua: mcClean(body.ua, 160), at: Date.now() });
+        data.pushSubs[me.id] = list.slice(-8);
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, devices: data.pushSubs[me.id].length, publicKey: mcVapid(data).publicKey });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/push/unsubscribe') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        if (data.pushSubs && data.pushSubs[me.id]) {
+          data.pushSubs[me.id] = body.endpoint ? data.pushSubs[me.id].filter((x) => x.endpoint !== body.endpoint) : [];
+          await mcSave();
+        }
+        return sendJSON(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/push/test') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const n = ((data.pushSubs || {})[me.id] || []).length;
+        if (!n) return sendJSON(res, 200, { ok: false, error: 'ទូរស័ព្ទនេះមិនទាន់បើកដំណឹងទេ — ចុច «បើកដំណឹង» សិន' });
+        mcPushSend(data, me.id, { title: 'MovChat 🔔', body: 'ដំណឹងដំណើរការហើយ ✓ សារថ្មីនឹងមកដល់ទូរស័ព្ទនេះ', url: '/movchat-app.html', tag: 'movchat-test' });
+        return sendJSON(res, 200, { ok: true, devices: n });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/friend') {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
@@ -12076,14 +12193,14 @@ async function apiRoute(req, res, urlPath) {
           }
           if (!me.requestsOut.includes(other.id)) me.requestsOut.push(other.id);
           if (!other.requestsIn.includes(me.id)) other.requestsIn.push(me.id);
-          await mcSave(); return sendJSON(res, 200, { ok: true, status: 'requested' });
+          await mcSave(); mcPushSend(data, other.id, { title: 'MovChat 🔔', body: me.name + ' ចង់ Add Friend អ្នក', url: '/movchat-app.html', tag: 'movchat-friend' }); return sendJSON(res, 200, { ok: true, status: 'requested' });
         }
         if (act === 'accept') {
           if (!me.friends.includes(other.id)) me.friends.push(other.id);
           if (!other.friends.includes(me.id)) other.friends.push(me.id);
           me.requestsIn = me.requestsIn.filter((x) => x !== other.id);
           other.requestsOut = other.requestsOut.filter((x) => x !== me.id);
-          await mcSave(); return sendJSON(res, 200, { ok: true, status: 'friends' });
+          await mcSave(); mcPushSend(data, other.id, { title: 'MovChat 🔔', body: me.name + ' ទទួល Add Friend ហើយ ✓', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-friend' }); return sendJSON(res, 200, { ok: true, status: 'friends' });
         }
         if (act === 'decline') {
           me.requestsIn = me.requestsIn.filter((x) => x !== other.id);
@@ -12235,6 +12352,7 @@ async function apiRoute(req, res, urlPath) {
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (grp ? x.groupId === grp.id : ((x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)))); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
         const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
+        mcPushMsg(data, me, other, typeof grp !== 'undefined' ? grp : null, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, message: msg });
@@ -12320,6 +12438,7 @@ async function apiRoute(req, res, urlPath) {
         if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'Forward បានតែទៅមិត្តភក្តិទេ' });
         const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind: src.kind, text: src.text || '', url: src.url || '', name: src.name || '', size: src.size || 0, mime: src.mime || '', lat: src.lat != null ? src.lat : null, lng: src.lng != null ? src.lng : null, code: src.code || '', dur: src.dur || 0, at: Date.now(), read: false, listened: false, reactions: [], replyTo: null, forwarded: true };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
+        mcPushMsg(data, me, other, typeof grp !== 'undefined' ? grp : null, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, message: msg });
@@ -12849,6 +12968,7 @@ async function apiRoute(req, res, urlPath) {
         mcCalls.seq = Math.max(Date.now(), mcCalls.seq + 1);
         const sig = { seq: mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
         mcCalls.signals.push(sig); mcCallsSave();
+        if (type === 'invite') mcPushSend(data, other.id, { title: 'MovChat 📞', body: me.name + (sig.kind === 'video' ? ' កំពុងខលវីដេអូមកអ្នក' : ' កំពុងខលមកអ្នក'), url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 60, urgency: 'high' });
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq, calleeOnline: Date.now() - mcLastSeen(other) < 90000, calleeLastSeen: mcLastSeen(other) });
       }
