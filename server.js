@@ -13108,7 +13108,7 @@ async function apiRoute(req, res, urlPath) {
             await mcSave();
           }
         }
-        if (type === 'invite') mcPushSend(data, other.id, { title: me.name + (sig.kind === 'video' ? ' 🎥' : ' 📞'), body: sig.kind === 'video' ? 'កំពុងខលវីដេអូមកអ្នក — ចុចទទួល' : 'កំពុងខលមកអ្នក — ចុចទទួល', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 75, urgency: 'high', kind: 'call', callKind: sig.kind === 'video' ? 'video' : 'voice', callId });
+        if (type === 'invite') mcPushSend(data, other.id, { title: me.name + (sig.kind === 'video' ? ' 🎥' : ' 📞'), body: sig.kind === 'video' ? 'កំពុងខលវីដេអូមកអ្នក — ចុចទទួល' : 'កំពុងខលមកអ្នក — ចុចទទួល', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 75, urgency: 'high', kind: 'call', callKind: sig.kind === 'video' ? 'video' : 'voice', callId, icon: (me.avatar && /^https:\/\//.test(me.avatar)) ? me.avatar : '' });
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq, calleeOnline: Date.now() - mcLastSeen(other) < 90000, calleeLastSeen: mcLastSeen(other) });
       }
