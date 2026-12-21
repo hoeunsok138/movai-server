@@ -83,7 +83,7 @@ function sendJSON(res, code, obj, opts) {
     // CORS: the MovAi website and the MovAi Admin app are separate origins.
     // Without these headers the browser blocks every API call (preflight).
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-MovChet-API-Key';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
   }
   /* Speed (Oun): gzip large JSON (MovChat state poll) on weak 4G */
@@ -10886,7 +10886,7 @@ async function apiRoute(req, res, urlPath) {
   // signup and kept on the device.
   // GET /api/movchat/apk is handled by the public APK handler below —
   // exclude it here or this router returns "unknown endpoint" first.
-  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/vip/')) && !(req.method === 'GET' && (urlPath === '/api/movchat/apk' || urlPath === '/api/movchat/webclip'))) {
+  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/movchet/') || urlPath.startsWith('/api/vip/')) && !(req.method === 'GET' && (urlPath === '/api/movchat/apk' || urlPath === '/api/movchat/webclip'))) {
     const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
       if (!mcState.data) {
@@ -13730,6 +13730,98 @@ async function apiRoute(req, res, urlPath) {
           return sendJSON(res, 200, { ok: true, room: mcLivePub(r) });
         }
         return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+      }
+
+
+      // ---- MovChet Website API Keys (owner order 2026-12-22) ----
+      // Separate from Admin login: these keys NEVER open Admin. Admin
+      // (Google-only) creates/revokes them; other websites use them only
+      // on /api/movchet/v1/* with limited scopes. Full key shown once,
+      // only sha256 hash stored in kv_docs 'movchet-api-keys'.
+      const MC_API_SCOPES = ['ping', 'stats:read', 'users:read', 'movies:read'];
+      const mcApiKeysLoad = async () => { const d = await loadKvDoc('movchet-api-keys', []); return Array.isArray(d) ? d : []; };
+      const mcApiKeysSave = async (arr) => { await saveKvDoc('movchet-api-keys', arr.slice(0, 200)); };
+      const mcApiKeyPub = (r) => ({ id: r.id, name: r.name || '', prefix: r.prefix || '', website: r.website || '', origins: r.origins || [], scopes: r.scopes || [], ratePerMinute: Number(r.ratePerMinute) || 60, createdAt: r.createdAt || 0, expiresAt: r.expiresAt || 0, lastUsedAt: r.lastUsedAt || 0, usageCount: Number(r.usageCount) || 0, revoked: !!r.revoked, revokedAt: r.revokedAt || 0, createdBy: r.createdBy || '' });
+      const mcApiOriginClean = (v) => { try { const u = new URL(String(v || '').trim()); if (!/^https?:$/.test(u.protocol)) return ''; return u.origin; } catch (e) { return ''; } };
+      if (urlPath.startsWith('/api/movchat/admin/api-keys')) {
+        const a = await movchatAdminOk(req);
+        if (!a.ok) return sendJSON(res, 401, { ok: false, error: a.error });
+        if (req.method === 'GET' && urlPath === '/api/movchat/admin/api-keys') {
+          const keys = await mcApiKeysLoad();
+          return sendJSON(res, 200, { ok: true, scopes: MC_API_SCOPES, baseUrl: 'https://movai-proxy-wasr.onrender.com/api/movchet/v1', keys: keys.slice().reverse().map(mcApiKeyPub) });
+        }
+        if (req.method === 'POST' && urlPath === '/api/movchat/admin/api-keys') {
+          const body = await readJSONBody(req, 32 * 1024);
+          const name = mcClean(body && body.name, 80) || 'Website';
+          const website = mcClean(body && body.website, 200);
+          let origins = [];
+          const rawOrigins = Array.isArray(body && body.origins) ? body.origins : String((body && body.origins) || website || '').split(/[\s,]+/);
+          for (const o of rawOrigins) { const c = mcApiOriginClean(o); if (c && !origins.includes(c)) origins.push(c); }
+          origins = origins.slice(0, 10);
+          let scopes = (Array.isArray(body && body.scopes) ? body.scopes : []).filter((x) => MC_API_SCOPES.includes(x));
+          if (!scopes.length) scopes = ['ping'];
+          if (!scopes.includes('ping')) scopes.unshift('ping');
+          const days = Math.max(0, Math.min(3650, Math.floor(Number(body && body.expiresDays)) || 0));
+          const ratePerMinute = Math.max(1, Math.min(600, Math.floor(Number(body && body.ratePerMinute)) || 60));
+          const plain = 'mck_live_' + crypto.randomBytes(32).toString('base64url');
+          const rec = { id: 'mck_' + crypto.randomBytes(8).toString('hex'), name, website, origins, scopes, ratePerMinute,
+            prefix: plain.slice(0, 16), hash: mcHash(plain), createdAt: Date.now(), expiresAt: days ? Date.now() + days * 86400000 : 0,
+            lastUsedAt: 0, usageCount: 0, revoked: false, revokedAt: 0, createdBy: a.googleEmail || '' };
+          const keys = await mcApiKeysLoad(); keys.push(rec); await mcApiKeysSave(keys);
+          mcAudit(data, 'api-key-create', name + ' ' + rec.prefix + '… scopes=' + scopes.join(','));
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, apiKey: plain, key: mcApiKeyPub(rec), warning: 'Copy ទុកឥឡូវនេះ — Key ពេញបង្ហាញតែម្ដងនេះទេ' });
+        }
+        if (req.method === 'POST' && urlPath === '/api/movchat/admin/api-keys/revoke') {
+          const body = await readJSONBody(req, 16 * 1024);
+          const keys = await mcApiKeysLoad();
+          const rec = keys.find((r) => r && r.id === String((body && body.id) || ''));
+          if (!rec) return sendJSON(res, 200, { ok: false, error: 'រក API Key មិនឃើញទេ' });
+          rec.revoked = true; rec.revokedAt = Date.now(); await mcApiKeysSave(keys);
+          mcAudit(data, 'api-key-revoke', (rec.name || '') + ' ' + (rec.prefix || '') + '…');
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, key: mcApiKeyPub(rec) });
+        }
+        return sendJSON(res, 404, { ok: false, error: 'unknown endpoint' });
+      }
+      if (urlPath.startsWith('/api/movchet/v1/')) {
+        const auth = String(req.headers['authorization'] || '');
+        const plain = String(req.headers['x-movchet-api-key'] || (/^Bearer\s+(mck_live_[A-Za-z0-9_-]+)$/.exec(auth) || [])[1] || '');
+        if (!plain) return sendJSON(res, 401, { ok: false, error: 'api_key_missing', message: 'ដាក់ Header X-MovChet-API-Key' });
+        const keys = await mcApiKeysLoad();
+        const rec = keys.find((r) => r && r.hash === mcHash(plain));
+        if (!rec) return sendJSON(res, 401, { ok: false, error: 'api_key_invalid' });
+        if (rec.revoked) return sendJSON(res, 401, { ok: false, error: 'api_key_revoked' });
+        if (rec.expiresAt && Number(rec.expiresAt) <= Date.now()) return sendJSON(res, 401, { ok: false, error: 'api_key_expired' });
+        const origin = String(req.headers.origin || '');
+        if (origin && Array.isArray(rec.origins) && rec.origins.length && !rec.origins.includes(origin))
+          return sendJSON(res, 403, { ok: false, error: 'origin_not_allowed', origin });
+        if (!mcRate('movchet-api:' + rec.id, Math.max(1, Number(rec.ratePerMinute) || 60), 60000))
+          return sendJSON(res, 429, { ok: false, error: 'rate_limited', ratePerMinute: Number(rec.ratePerMinute) || 60 });
+        const needScope = urlPath === '/api/movchet/v1/ping' ? 'ping'
+          : urlPath === '/api/movchet/v1/stats' ? 'stats:read'
+          : urlPath === '/api/movchet/v1/users' ? 'users:read'
+          : urlPath === '/api/movchet/v1/movies' ? 'movies:read' : '';
+        if (!needScope || req.method !== 'GET') return sendJSON(res, 404, { ok: false, error: 'unknown endpoint', endpoints: ['GET /api/movchet/v1/ping', 'GET /api/movchet/v1/stats', 'GET /api/movchet/v1/users?q=&limit=', 'GET /api/movchet/v1/movies?limit='] });
+        if (!(rec.scopes || []).includes(needScope)) return sendJSON(res, 403, { ok: false, error: 'scope_not_allowed', needScope, scopes: rec.scopes || [] });
+        rec.lastUsedAt = Date.now(); rec.usageCount = (Number(rec.usageCount) || 0) + 1;
+        mcApiKeysSave(keys).catch(() => {});
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        if (needScope === 'ping') return sendJSON(res, 200, { ok: true, service: 'MovChet API', keyName: rec.name || '', scopes: rec.scopes || [], time: new Date().toISOString() });
+        if (needScope === 'stats:read') {
+          const users = Object.values(data.users || {});
+          return sendJSON(res, 200, { ok: true, stats: { totalUsers: users.length, onlineNow: users.filter((u) => u && !u.banned && Date.now() - mcLastSeen(u) < 90000).length, totalMessages: (data.messages || []).length, movies: (Array.isArray(data.movies) ? data.movies.length : 0) } });
+        }
+        if (needScope === 'users:read') {
+          const needle = mcClean(q.get('q'), 80).toLowerCase();
+          const limit = Math.max(1, Math.min(100, Math.floor(Number(q.get('limit'))) || 20));
+          const users = Object.values(data.users || {}).filter((u) => u && !u.banned && (!needle || String(u.name || '').toLowerCase().includes(needle) || String(u.code || '').toLowerCase() === needle))
+            .sort((x, y) => mcLastSeen(y) - mcLastSeen(x)).slice(0, limit)
+            .map((u) => { const p = mcPub(u); delete p.phone; delete p.hasPassword; return p; });
+          return sendJSON(res, 200, { ok: true, users });
+        }
+        const limit = Math.max(1, Math.min(200, Math.floor(Number(q.get('limit'))) || 50));
+        return sendJSON(res, 200, { ok: true, movies: (Array.isArray(data.movies) ? data.movies : []).slice(0, limit) });
       }
 
       // ---- MovChat Admin (owner order 2026-12-19): panel inside the
@@ -25802,7 +25894,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS' && urlPath.startsWith('/api/')) {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-MovChet-API-Key',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Max-Age': '86400',
     });
