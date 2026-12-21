@@ -11226,7 +11226,7 @@ async function apiRoute(req, res, urlPath) {
       if (!C.loaded && !C.loading) { C.loading = (async () => { try { const d = await loadKvDoc('movchat-calls', { seq: 0, signals: [] }); const cut = Date.now() - 180000; const seen = new Set(C.signals.map((x) => x.seq)); for (const x of (Array.isArray(d.signals) ? d.signals : [])) if (x && x.at > cut && !seen.has(x.seq)) C.signals.push(x); C.signals.sort((a, b) => a.seq - b.seq); C.seq = Math.max(C.seq, Number(d.seq) || 0); } catch (e) {} C.loaded = true; })(); }
       for (let i = C.signals.length - 1; i >= 0; i--) {
         const x = C.signals[i];
-        if (!x || x.to !== meId || x.type !== 'invite' || Date.now() - x.at > 75000) continue;
+        if (!x || x.to !== meId || x.type !== 'invite' || Date.now() - x.at > 95000) continue; /* 1:35 ring */
         const dead = C.signals.some((y) => y && y.callId === x.callId && y.seq > x.seq && ['end','reject','busy'].includes(y.type));
         const answered = C.signals.some((y) => y && y.callId === x.callId && y.from === meId && y.type === 'answer');
         if (!dead && !answered) return Object.assign({}, x, { fromName: (data.users[x.from] || {}).name || 'MovChat' });
@@ -13108,7 +13108,7 @@ async function apiRoute(req, res, urlPath) {
             await mcSave();
           }
         }
-        if (type === 'invite') mcPushSend(data, other.id, { title: me.name + (sig.kind === 'video' ? ' 🎥' : ' 📞'), body: sig.kind === 'video' ? 'កំពុងខលវីដេអូមកអ្នក — ចុចទទួល' : 'កំពុងខលមកអ្នក — ចុចទទួល', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 75, urgency: 'high', kind: 'call', callKind: sig.kind === 'video' ? 'video' : 'voice', callId, icon: (me.avatar && /^https:\/\//.test(me.avatar)) ? me.avatar : '' });
+        if (type === 'invite' && !mcCalls.signals.some((y) => y && y.callId === callId && y.type === 'invite' && y.seq < sig.seq)) mcPushSend(data, other.id, { title: me.name + (sig.kind === 'video' ? ' 🎥' : ' 📞'), body: sig.kind === 'video' ? 'កំពុងខលវីដេអូមកអ្នក · 1:35 — ចុចទទួល' : 'កំពុងខលមកអ្នក · 1:35 — ចុចទទួល', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 95, urgency: 'high', kind: 'call', callKind: sig.kind === 'video' ? 'video' : 'voice', callId, icon: (me.avatar && /^https:\/\//.test(me.avatar)) ? me.avatar : '' });
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq, calleeOnline: Date.now() - mcLastSeen(other) < 90000, calleeLastSeen: mcLastSeen(other) });
       }
