@@ -11165,9 +11165,147 @@ async function apiRoute(req, res, urlPath) {
       } catch (e) {}
       const mcSt = mcSettings(data);
       if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
-          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login'].includes(urlPath)) {
+          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/status', '/api/movchat/call-config'].includes(urlPath)) {
         return sendJSON(res, 200, { ok: false, maintenance: true, error: '🛠️ ' + mcSt.maintenanceMsg });
       }
+
+      /* ---- SMS OTP phone login (Oun 2026-12-21, Telegram-style) ----
+         Provider-ready: Twilio / Vonage / Infobip via env keys on the
+         movai-proxy Render service. HONEST: with no keys configured the
+         endpoints say so plainly and NEVER fake sending a code.
+         Env: SMS_PROVIDER=twilio|vonage|infobip
+           Twilio:  TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM
+                    (or TWILIO_MESSAGING_SERVICE_SID)
+           Vonage:  VONAGE_API_KEY, VONAGE_API_SECRET, VONAGE_FROM
+           Infobip: INFOBIP_BASE_URL, INFOBIP_API_KEY, INFOBIP_FROM
+         Codes: 6 digits, sha256-hashed at rest, 5-min expiry, 5 tries,
+         rate-limited per phone + IP. Verify logs in the account that
+         owns the phone, or creates one (name asked on first verify). */
+      const mcOtp = globalThis.__movchatOtp || (globalThis.__movchatOtp = new Map());
+      const mcPhoneNorm = (v) => { let d = String(v || '').replace(/[^\d+]/g, ''); if (d.startsWith('00')) d = '+' + d.slice(2); if (!d.startsWith('+')) { d = d.replace(/^0+/, ''); d = '+855' + d; } return /^\+\d{8,15}$/.test(d) ? d : ''; };
+      const mcSmsCfg = () => {
+        const e = process.env;
+        const tw = e.TWILIO_ACCOUNT_SID && e.TWILIO_AUTH_TOKEN && (e.TWILIO_FROM || e.TWILIO_MESSAGING_SERVICE_SID);
+        const vo = e.VONAGE_API_KEY && e.VONAGE_API_SECRET;
+        const inf = e.INFOBIP_BASE_URL && e.INFOBIP_API_KEY;
+        let prov = String(e.SMS_PROVIDER || '').toLowerCase();
+        if (!['twilio', 'vonage', 'infobip'].includes(prov)) prov = tw ? 'twilio' : vo ? 'vonage' : inf ? 'infobip' : '';
+        const ready = prov === 'twilio' ? !!tw : prov === 'vonage' ? !!vo : prov === 'infobip' ? !!inf : false;
+        return { provider: ready ? prov : '', ready };
+      };
+      const mcSmsSend = async (phone, text) => {
+        const e = process.env, cfg = mcSmsCfg();
+        if (!cfg.ready) return { ok: false, configured: false };
+        try {
+          if (cfg.provider === 'twilio') {
+            const form = new URLSearchParams({ To: phone, Body: text });
+            if (e.TWILIO_MESSAGING_SERVICE_SID) form.set('MessagingServiceSid', e.TWILIO_MESSAGING_SERVICE_SID); else form.set('From', e.TWILIO_FROM);
+            const r = await fetch('https://api.twilio.com/2010-04-01/Accounts/' + encodeURIComponent(e.TWILIO_ACCOUNT_SID) + '/Messages.json',
+              { method: 'POST', headers: { Authorization: 'Basic ' + Buffer.from(e.TWILIO_ACCOUNT_SID + ':' + e.TWILIO_AUTH_TOKEN).toString('base64'), 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString() });
+            const j = await r.json().catch(() => ({}));
+            return r.ok ? { ok: true, provider: 'twilio' } : { ok: false, configured: true, error: 'Twilio: ' + (j.message || ('HTTP ' + r.status)) };
+          }
+          if (cfg.provider === 'vonage') {
+            const r = await fetch('https://rest.nexmo.com/sms/json', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ api_key: e.VONAGE_API_KEY, api_secret: e.VONAGE_API_SECRET, from: e.VONAGE_FROM || 'MovChat', to: phone.replace('+', ''), text, type: 'unicode' }) });
+            const j = await r.json().catch(() => ({}));
+            const m = j.messages && j.messages[0];
+            return (m && String(m.status) === '0') ? { ok: true, provider: 'vonage' } : { ok: false, configured: true, error: 'Vonage: ' + ((m && m['error-text']) || ('HTTP ' + r.status)) };
+          }
+          const base = String(e.INFOBIP_BASE_URL).replace(/\/+$/, '');
+          const r = await fetch(base + '/sms/2/text/advanced', { method: 'POST',
+            headers: { Authorization: 'App ' + e.INFOBIP_API_KEY, 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ messages: [{ from: e.INFOBIP_FROM || 'MovChat', destinations: [{ to: phone.replace('+', '') }], text }] }) });
+          const j = await r.json().catch(() => ({}));
+          return r.ok ? { ok: true, provider: 'infobip' } : { ok: false, configured: true, error: 'Infobip: ' + (((j.requestError || {}).serviceException || {}).text || ('HTTP ' + r.status)) };
+        } catch (err) { return { ok: false, configured: true, error: 'SMS provider មិនឆ្លើយទេ សូមសាកម្ដងទៀត' }; }
+      };
+      if (req.method === 'GET' && urlPath === '/api/movchat/otp/status') {
+        const cfg = mcSmsCfg();
+        return sendJSON(res, 200, { ok: true, configured: cfg.ready, provider: cfg.provider || null,
+          providers: ['twilio', 'vonage', 'infobip'] });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/otp/send') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const phone = mcPhoneNorm(body && body.phone);
+        if (!phone) return sendJSON(res, 200, { ok: false, error: 'លេខទូរស័ព្ទមិនត្រឹមត្រូវទេ ឧ. 012 345 678 ឬ +85512345678' });
+        const cfg = mcSmsCfg();
+        if (!cfg.ready) return sendJSON(res, 200, { ok: false, configured: false,
+          error: 'SMS OTP មិនទាន់ភ្ជាប់ API Key ទេ — ត្រូវចុះឈ្មោះ Twilio / Vonage / Infobip សិន ទើបផ្ញើកូដបានពិត។ ឥឡូវសូមចូលដោយឈ្មោះ + Password សិន។' });
+        if (!mcRate('otp-phone:' + phone, 5, 3600000) || !mcRate('otp-ip:' + mcIp(), 15, 3600000))
+          return sendJSON(res, 200, { ok: false, error: 'សុំកូដច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true });
+        const prev = mcOtp.get(phone);
+        if (prev && Date.now() - prev.sentAt < 45000)
+          return sendJSON(res, 200, { ok: false, error: 'សូមរង់ចាំ ' + Math.ceil((45000 - (Date.now() - prev.sentAt)) / 1000) + ' វិនាទី ទើបសុំកូដថ្មីបាន' });
+        const code = String(crypto.randomInt(100000, 1000000));
+        const sent = await mcSmsSend(phone, 'MovChat code: ' + code + ' (valid 5 minutes). Do not share this code.');
+        if (!sent.ok) return sendJSON(res, 200, { ok: false, configured: sent.configured !== false, error: sent.error || 'ផ្ញើ SMS មិនបានទេ' });
+        mcOtp.set(phone, { hash: mcHash(phone + ':' + code), exp: Date.now() + 300000, tries: 0, sentAt: Date.now() });
+        return sendJSON(res, 200, { ok: true, configured: true, provider: sent.provider, phone, expiresInSec: 300 });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/otp/verify') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const phone = mcPhoneNorm(body && body.phone);
+        const code = String((body && body.code) || '').replace(/\D/g, '');
+        if (!phone || code.length !== 6) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់លេខទូរស័ព្ទ និងកូដ 6 ខ្ទង់ឲ្យត្រឹមត្រូវ' });
+        if (!mcRate('otp-verify:' + mcIp(), 30, 3600000)) return sendJSON(res, 200, { ok: false, error: 'ព្យាយាមច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true });
+        const rec = mcOtp.get(phone);
+        if (!rec || rec.exp < Date.now()) { mcOtp.delete(phone); return sendJSON(res, 200, { ok: false, error: 'កូដផុតកំណត់ហើយ សូមសុំកូដថ្មី' }); }
+        if (rec.tries >= 5) { mcOtp.delete(phone); return sendJSON(res, 200, { ok: false, error: 'ដាក់កូដខុសច្រើនដងពេក សូមសុំកូដថ្មី' }); }
+        const given = Buffer.from(mcHash(phone + ':' + code));
+        const want = Buffer.from(rec.hash);
+        if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+          rec.tries++;
+          return sendJSON(res, 200, { ok: false, error: 'កូដមិនត្រឹមត្រូវទេ នៅសល់ ' + (5 - rec.tries) + ' ដងទៀត' });
+        }
+        let me = Object.values(data.users).find((u) => u && u.phone === phone);
+        if (me && me.banned && !mcIsOwner(me)) return sendJSON(res, 200, { ok: false, banned: true, error: 'គណនីនេះត្រូវបានប្លុកដោយ Admin' });
+        if (!me) {
+          const name = mcClean(body && body.name, 40);
+          if (!name) return sendJSON(res, 200, { ok: false, needName: true, error: 'លេខនេះមិនទាន់មានគណនីទេ សូមដាក់ឈ្មោះរបស់អ្នក' });
+          if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase()))
+            return sendJSON(res, 200, { ok: false, needName: true, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូមដូរឈ្មោះផ្សេង' });
+          const id = 'mc_' + crypto.randomBytes(8).toString('hex');
+          let ucode = '';
+          do { ucode = 'MC-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[crypto.randomInt(32)]).join(''); }
+          while (Object.values(data.users).some((u) => u.code === ucode));
+          const now = Date.now();
+          data.users[id] = { id, code: ucode, name, gender: 'other', age: 0, dob: '', country: 'Cambodia', countryCode: 'KH', city: '', avatar: '', bio: '', interests: [], tokenHashes: [], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, phone, phoneVerifiedAt: now, lastSeen: now, createdAt: now };
+          me = data.users[id];
+        }
+        mcOtp.delete(phone);
+        me.phone = phone; me.phoneVerifiedAt = Date.now();
+        if (mcIsOwner(me)) { me.banned = false; me.bannedAt = 0; me.owner = true; }
+        const token = crypto.randomBytes(32).toString('hex');
+        mcAddToken(me, token); me.lastSeen = Date.now();
+        me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
+        mcLoginLog(data, { ok: true, kind: 'otp', userId: me.id, name: me.name });
+        const _devId = mcClean(body && body.deviceId, 80); if (_devId) me.deviceIdHash = mcHash(_devId);
+        mcInviteActivity(data, me);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me) });
+      }
+      /* ---- Call provider config (Oun 2026-12-21) ----
+         Default = own WebRTC (peer-to-peer, STUN + TURN from /ice),
+         which works today with no paid key. Agora / Twilio Video are
+         provider-ready slots: set AGORA_APP_ID (+ AGORA_APP_CERTIFICATE)
+         or TWILIO_VIDEO_* env keys and the client can switch; until
+         then this honestly reports webrtc. No secret is ever returned. */
+      if (req.method === 'POST' && urlPath === '/api/movchat/call-config') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        const e = process.env;
+        const agora = !!(e.AGORA_APP_ID && e.AGORA_APP_CERTIFICATE);
+        const twilioVideo = !!(e.TWILIO_ACCOUNT_SID && e.TWILIO_API_KEY_SID && e.TWILIO_API_KEY_SECRET);
+        const want = String(e.CALL_PROVIDER || '').toLowerCase();
+        const provider = want === 'agora' && agora ? 'agora' : want === 'twilio' && twilioVideo ? 'twilio' : 'webrtc';
+        return sendJSON(res, 200, { ok: true, provider,
+          webrtc: { ready: true, signaling: '/api/movchat/call-signal + /api/movchat/call-poll', ice: '/api/movchat/ice' },
+          agora: { configured: agora, appId: agora ? String(e.AGORA_APP_ID) : null },
+          twilio: { configured: twilioVideo } });
+      }
+
       if (req.method === 'POST' && urlPath === '/api/movchat/register') {
         if (!mcRate('register:' + mcIp(), mcSt.rate.registerPerHour, 3600000)) return sendJSON(res, 200, { ok: false, error: 'បង្កើតគណនីច្រើនពេកពី IP នេះ សូមរង់ចាំបន្តិច · Too many signups, try later', rateLimited: true });
         const body = await readJSONBody(req, 12 * 1024 * 1024);
