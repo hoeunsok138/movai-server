@@ -12915,6 +12915,45 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, movie, movies: data.movies.slice(0, 500) });
       }
 
+
+      // ---- MovChat Movie social: Like / Comment (Oun 2026-12-22 TikTok feed) ----
+      if (urlPath === '/api/movchat/movie-social' && (req.method === 'GET' || req.method === 'POST')) {
+        if (!data.movieSocial || typeof data.movieSocial !== 'object') data.movieSocial = {};
+        const socOf = (mid, me) => {
+          const e = data.movieSocial[mid] || { likes: {}, comments: [] };
+          return { likes: Object.keys(e.likes || {}).length, liked: !!(e.likes && e.likes[me.id]),
+            comments: (e.comments || []).slice(-200) };
+        };
+        if (req.method === 'GET') {
+          const q = new URL(req.url, 'http://localhost').searchParams;
+          const me = mcAuth(data, q.get('id'), q.get('token'));
+          if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+          const social = {};
+          for (const mid of Object.keys(data.movieSocial)) social[mid] = socOf(mid, me);
+          return sendJSON(res, 200, { ok: true, social });
+        }
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const mid = mcClean(body && body.movieId, 80);
+        if (!mid) return sendJSON(res, 200, { ok: false, error: 'រករឿងនេះមិនឃើញទេ' });
+        if (!data.movieSocial[mid]) data.movieSocial[mid] = { likes: {}, comments: [] };
+        const entry = data.movieSocial[mid];
+        if (!entry.likes) entry.likes = {}; if (!Array.isArray(entry.comments)) entry.comments = [];
+        const action = String((body && body.action) || '');
+        if (action === 'like') {
+          if (entry.likes[me.id]) delete entry.likes[me.id]; else entry.likes[me.id] = Date.now();
+        } else if (action === 'comment') {
+          const text = mcClean(body && body.text, 500);
+          if (!text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរខមិនសិន' });
+          entry.comments.push({ id: 'mc_' + Date.now().toString(36) + crypto.randomBytes(3).toString('hex'),
+            uid: me.id, name: me.name, text, at: Date.now() });
+          entry.comments = entry.comments.slice(-500);
+        } else return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ' });
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, social: socOf(mid, me) });
+      }
+
       // ---- MovChat Rank leaderboard (Oun 2026-12-20: Rank Top 1,
       // big Lv, many cards, numbered order). Real users only (Live bots
       // are ephemeral room members, never in data.users). Tabs:
