@@ -12423,7 +12423,7 @@ async function apiRoute(req, res, urlPath) {
         const me = mcAuth(data, body && body.id, body && body.token);
         if (!me) return sendJSON(res, 200, { ok: false });
         const m = data.messages.find((x) => x && x.id === String((body && (body.messageId || body.msgId)) || ''));
-        if (!m || m.kind !== 'voice' || (m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false });
+        if (!m || m.kind !== 'voice' || m.from === me.id || (m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false });
         if (!Array.isArray(m.listenedBy)) m.listenedBy = []; if (!m.listenedBy.includes(me.id)) m.listenedBy.push(me.id); if (!m.listened) { m.listened = true; m.listenedAt = Date.now(); } if (m.to === me.id) m.read = true; await mcSave();
         return sendJSON(res, 200, { ok: true, listened: true });
       }
@@ -13021,11 +13021,18 @@ async function apiRoute(req, res, urlPath) {
         mcCalls.seq = Math.max(Date.now(), mcCalls.seq + 1);
         const sig = { seq: mcCalls.seq, callId, from: me.id, to: other.id, type, kind: body.kind === 'video' ? 'video' : 'voice', data: body.data || null, at: Date.now() };
         mcCalls.signals.push(sig); mcCallsSave();
-        /* Call history in chat (Oun 2026-12-21): terminal signal writes
-           ONE kind:'call' message (deduped by callId) so both sides see
-           date/time, voice/video, outcome and duration in the thread,
-           like text/voice messages. */
-        if (['end','reject','busy'].includes(type) && !data.messages.some((m) => m && m.kind === 'call' && m.callId === callId)) {
+        /* Call history in chat (Oun 2026-12-21): the history row is written
+           at INVITE time (outcome 'calling', deduped by callId incl.
+           re-invites) so it appears in the thread below the voice messages
+           immediately, even if a terminal signal is later lost / app closed.
+           Terminal signal then UPDATES that same row's outcome/duration. */
+        if (type === 'invite' && !data.messages.some((m) => m && m.kind === 'call' && m.callId === callId)) {
+          const ckind0 = sig.kind === 'video' ? 'video' : 'voice';
+          data.messages.push({ id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: '', kind: 'call', callId, callKind: ckind0, callOutcome: 'calling', text: (ckind0 === 'video' ? '🎥 Video call' : '📞 Voice call') + ' · calling', url: '', name: '', size: 0, mime: '', lat: null, lng: null, code: '', dur: 0, at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo: null });
+          if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
+          await mcSave();
+        }
+        if (['end','reject','busy'].includes(type)) {
           const inv = mcCalls.signals.find((x) => x && x.callId === callId && x.type === 'invite');
           const callerId = inv ? inv.from : (type === 'end' ? me.id : other.id);
           const calleeId = callerId === me.id ? other.id : me.id;
@@ -13036,9 +13043,14 @@ async function apiRoute(req, res, urlPath) {
           if (outcome === 'completed' && !dur && !d.connected) outcome = me.id === callerId ? 'cancelled' : 'missed';
           const ckind = sig.kind === 'video' ? 'video' : 'voice';
           const label = (ckind === 'video' ? '🎥 Video call' : '📞 Voice call') + ' · ' + outcome + (dur ? ' · ' + Math.floor(dur/60) + ':' + String(dur%60).padStart(2,'0') : '');
-          data.messages.push({ id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: callerId, to: calleeId, groupId: '', kind: 'call', callId, callKind: ckind, callOutcome: outcome, text: label, url: '', name: '', size: 0, mime: '', lat: null, lng: null, code: '', dur, at: Date.now(), read: outcome === 'completed' || outcome === 'cancelled', readBy: [callerId], listened: false, listenedBy: [], reactions: [], replyTo: null });
-          if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
-          await mcSave();
+          const hist = data.messages.find((m) => m && m.kind === 'call' && m.callId === callId);
+          if (hist) {
+            if (hist.callOutcome === 'calling') { hist.callOutcome = outcome; hist.callKind = ckind; hist.text = label; hist.dur = dur; hist.at = Date.now(); hist.read = outcome === 'completed' || outcome === 'cancelled'; await mcSave(); }
+          } else {
+            data.messages.push({ id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: callerId, to: calleeId, groupId: '', kind: 'call', callId, callKind: ckind, callOutcome: outcome, text: label, url: '', name: '', size: 0, mime: '', lat: null, lng: null, code: '', dur, at: Date.now(), read: outcome === 'completed' || outcome === 'cancelled', readBy: [callerId], listened: false, listenedBy: [], reactions: [], replyTo: null });
+            if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
+            await mcSave();
+          }
         }
         if (type === 'invite') mcPushSend(data, other.id, { title: 'MovChat 📞', body: me.name + (sig.kind === 'video' ? ' កំពុងខលវីដេអូមកអ្នក' : ' កំពុងខលមកអ្នក'), url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 60, urgency: 'high' });
         me.lastSeen = Date.now();
