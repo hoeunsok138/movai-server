@@ -11180,20 +11180,24 @@ async function apiRoute(req, res, urlPath) {
       return Buffer.concat([salt, rs, Buffer.from([asPub.length]), asPub, ct]);
     };
     const mcPushSendSub = (data, sub, payload, onGone) => {
-      try {
-        if (!sub || !sub.endpoint || !sub.keys) return;
-        const v = mcVapid(data);
-        (async () => {
-          try {
-            const r = await fetch(sub.endpoint, { method: 'POST', headers: {
-              'Authorization': 'vapid t=' + mcVapidJwt(data, sub.endpoint) + ', k=' + v.publicKey,
-              'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
-              'TTL': String(payload.ttl || 86400), 'Urgency': payload.urgency || 'normal'
-            }, body: mcPushEncrypt(sub, JSON.stringify(payload)) });
-            if ((r.status === 404 || r.status === 410) && onGone) onGone(sub);
-          } catch (e) { /* push is best-effort; in-app bell still works */ }
-        })();
-      } catch (e) {}
+      /* Returns the push service status (201 = accepted) so the test
+         button can show the real result instead of guessing. */
+      return (async () => {
+        try {
+          if (!sub || !sub.endpoint || !sub.keys) return 0;
+          const v = mcVapid(data);
+          const r = await fetch(sub.endpoint, { method: 'POST', headers: {
+            'Authorization': 'vapid t=' + mcVapidJwt(data, sub.endpoint) + ', k=' + v.publicKey,
+            'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
+            'TTL': String(payload.ttl || 86400), 'Urgency': payload.urgency || 'normal'
+          }, body: mcPushEncrypt(sub, JSON.stringify(payload)) });
+          /* 404/410 gone; 401/403 = subscription bound to an old key or
+             dead Home Screen app — remove it so it stops silently
+             swallowing every notification (Oun 2026-12-22). */
+          if ([401, 403, 404, 410].includes(r.status) && onGone) onGone(sub);
+          return r.status;
+        } catch (e) { return 0; }
+      })();
     };
     const mcPushSend = (data, userId, payload) => {
       const subs = (data.pushSubs && data.pushSubs[userId]) || [];
@@ -12280,8 +12284,12 @@ async function apiRoute(req, res, urlPath) {
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         const n = ((data.pushSubs || {})[me.id] || []).length;
         if (!n) return sendJSON(res, 200, { ok: false, error: 'ទូរស័ព្ទនេះមិនទាន់បើកដំណឹងទេ — ចុច «បើកដំណឹង» សិន' });
-        mcPushSend(data, me.id, { title: 'MovChat 🔔', body: 'ដំណឹងដំណើរការហើយ ✓ សារថ្មីនឹងមកដល់ទូរស័ព្ទនេះ', url: '/movchat-app.html', tag: 'movchat-test' });
-        return sendJSON(res, 200, { ok: true, devices: n });
+        const subs = ((data.pushSubs || {})[me.id] || []).slice();
+        const results = await Promise.all(subs.map((sub) => mcPushSendSub(data, sub,
+          { title: 'MovChat 🔔', body: 'ដំណឹងដំណើរការហើយ ✓ សារថ្មីនឹងមកដល់ទូរស័ព្ទនេះ', url: '/movchat-app.html', tag: 'movchat-test', urgency: 'high' },
+          () => { data.pushSubs[me.id] = (data.pushSubs[me.id] || []).filter((x) => x.endpoint !== sub.endpoint); mcSave().catch(() => {}); })));
+        return sendJSON(res, 200, { ok: results.some((x) => x >= 200 && x < 300), devices: n, results,
+          error: results.some((x) => x >= 200 && x < 300) ? '' : 'Push ត្រូវបានបដិសេធ (' + results.join(',') + ') — ចុច «បើកដំណឹង» ម្តងទៀត' });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/friend') {
         const body = await readJSONBody(req, 64 * 1024);
