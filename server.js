@@ -2060,19 +2060,31 @@ async function adminGoogleSessionFromToken(token, req) {
   if (!sess.lastSeenAt || Date.now() - Number(sess.lastSeenAt) > 5 * 60 * 1000) { sess.lastSeenAt = Date.now(); saveAdminGoogleSessions(); }
   return sess;
 }
-// New MovChet Admin is Google-only: the legacy Admin Key is NOT accepted
-// for /api/movchat/admin/* (owner order 2026-12-22, no Key, stronger).
-async function movchatAdminOk(req) {
+// New MovChet Admin: OWNER MovChet session only (owner order 2026-12-22
+// 03:09 ICT: no Gmail login at all, no Key, stronger protection).
+// The Admin page reuses the signed-in MovChet app session from the same
+// origin (X-MovChat-Id + Bearer session token); the server accepts it
+// ONLY when that account is the Owner. Gmail/Google sessions and the
+// legacy Admin Key are NOT accepted for /api/movchat/admin/*.
+const _mcAdminFail = new Map(); // ip -> {count, windowStart} brute-force brake
+async function movchatAdminOk(req, data, mcAuth, mcIsOwner) {
   if (!adminOriginOk(req)) return { ok: false, error: 'ប្រភពមិនត្រឹមត្រូវទេ · Bad origin' };
+  const ip = String((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || (req.socket && req.socket.remoteAddress) || '');
+  const rec = _mcAdminFail.get(ip);
+  if (rec && Date.now() - rec.windowStart < 10 * 60 * 1000 && rec.count >= 30)
+    return { ok: false, error: 'សាកចូលច្រើនពេក សូមរង់ចាំ 10 នាទី · Too many attempts, wait 10 minutes' };
+  const id = String(req.headers['x-movchat-id'] || '');
   const h = String(req.headers['authorization'] || '');
   const m = /^Bearer\s+([0-9a-f]{64})$/.exec(h);
-  if (m) {
-    const gs = await adminGoogleSessionFromToken(m[1], req);
-    if (gs) return { ok: true, googleEmail: gs.email };
-  }
-  return { ok: false, error: 'Session ផុតកំណត់ហើយ សូមចូល Google ម្តងទៀត · Session expired, please sign in with Google again' };
+  let me = null;
+  try { if (id && m && data && mcAuth) me = mcAuth(data, id, m[1]); } catch (e) {}
+  if (me && mcIsOwner && mcIsOwner(me)) { _mcAdminFail.delete(ip); return { ok: true, ownerId: me.id, ownerCode: me.code || '', ownerName: me.name || '' }; }
+  if (!rec || Date.now() - rec.windowStart >= 10 * 60 * 1000) _mcAdminFail.set(ip, { count: 1, windowStart: Date.now() });
+  else rec.count += 1;
+  if (me) return { ok: false, error: 'គណនីនេះមិនមែន Owner ទេ — Admin ចូលបានតែគណនី Owner ក្នុង MovChet ប៉ុណ្ណោះ · Owner account only' };
+  return { ok: false, error: 'សូមចូលគណនី Owner ក្នុង MovChet App សិន រួចចុច Admin ថ្មីម្ដងទៀត · Sign in as Owner in the MovChet app first' };
 }
-const _mcAdminWsTickets = new Map(); // sha256(ticket) -> {email, uaHash, expiresAt} one-time, 30s
+const _mcAdminWsTickets = new Map(); // sha256(ticket) -> {ownerId, uaHash, expiresAt} one-time, 30s
 async function adminKeySessionFromReq(req) {
   const h = String(req.headers['authorization'] || '');
   const m = /^Bearer\s+(.+)$/.exec(h);
@@ -11925,14 +11937,14 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), status: 'Completed' });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/ws-ticket') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 401, { ok: false, error: a.error });
         const ticket = crypto.randomBytes(32).toString('hex');
-        _mcAdminWsTickets.set(adminSessionHash(ticket), { email: a.googleEmail, uaHash: adminUaHash(req), expiresAt: Date.now() + 30000 });
+        _mcAdminWsTickets.set(adminSessionHash(ticket), { ownerId: a.ownerId, ownerCode: a.ownerCode, uaHash: adminUaHash(req), expiresAt: Date.now() + 30000 });
         return sendJSON(res, 200, { ok: true, ticket });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/verify-requests') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         await mcVerifyProcess();
         const list = data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent'))
@@ -11940,7 +11952,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, count: mcVerifyPendingCount(), requests: list });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-send') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 16 * 1024);
         await mcVerifyProcess();
@@ -11960,7 +11972,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, request: mcVerifyPub(r), count: mcVerifyPendingCount() });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-reject') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 16 * 1024);
         const r = data.verifyRequests.find((x) => x && x.id === String((body && body.requestId) || ''));
@@ -13735,7 +13747,7 @@ async function apiRoute(req, res, urlPath) {
 
       // ---- MovChet Website API Keys (owner order 2026-12-22) ----
       // Separate from Admin login: these keys NEVER open Admin. Admin
-      // (Google-only) creates/revokes them; other websites use them only
+      // (Owner MovChet session only) creates/revokes them; other websites use them only
       // on /api/movchet/v1/* with limited scopes. Full key shown once,
       // only sha256 hash stored in kv_docs 'movchet-api-keys'.
       const MC_API_SCOPES = ['ping', 'stats:read', 'users:read', 'movies:read'];
@@ -13744,7 +13756,7 @@ async function apiRoute(req, res, urlPath) {
       const mcApiKeyPub = (r) => ({ id: r.id, name: r.name || '', prefix: r.prefix || '', website: r.website || '', origins: r.origins || [], scopes: r.scopes || [], ratePerMinute: Number(r.ratePerMinute) || 60, createdAt: r.createdAt || 0, expiresAt: r.expiresAt || 0, lastUsedAt: r.lastUsedAt || 0, usageCount: Number(r.usageCount) || 0, revoked: !!r.revoked, revokedAt: r.revokedAt || 0, createdBy: r.createdBy || '' });
       const mcApiOriginClean = (v) => { try { const u = new URL(String(v || '').trim()); if (!/^https?:$/.test(u.protocol)) return ''; return u.origin; } catch (e) { return ''; } };
       if (urlPath.startsWith('/api/movchat/admin/api-keys')) {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 401, { ok: false, error: a.error });
         if (req.method === 'GET' && urlPath === '/api/movchat/admin/api-keys') {
           const keys = await mcApiKeysLoad();
@@ -13766,7 +13778,7 @@ async function apiRoute(req, res, urlPath) {
           const plain = 'mck_live_' + crypto.randomBytes(32).toString('base64url');
           const rec = { id: 'mck_' + crypto.randomBytes(8).toString('hex'), name, website, origins, scopes, ratePerMinute,
             prefix: plain.slice(0, 16), hash: mcHash(plain), createdAt: Date.now(), expiresAt: days ? Date.now() + days * 86400000 : 0,
-            lastUsedAt: 0, usageCount: 0, revoked: false, revokedAt: 0, createdBy: a.googleEmail || '' };
+            lastUsedAt: 0, usageCount: 0, revoked: false, revokedAt: 0, createdBy: a.ownerCode || '' };
           const keys = await mcApiKeysLoad(); keys.push(rec); await mcApiKeysSave(keys);
           mcAudit(data, 'api-key-create', name + ' ' + rec.prefix + '… scopes=' + scopes.join(','));
           await mcSave();
@@ -13831,7 +13843,7 @@ async function apiRoute(req, res, urlPath) {
       // /api/admin/purchase-request/approve|reject (grants premiumUntil /
       // storageGB+storageUntil). User action: ban / unban / delete.
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/overview') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         await mcVerifyProcess();
         const now = Date.now();
@@ -13892,10 +13904,10 @@ async function apiRoute(req, res, urlPath) {
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+        return sendJSON(res, 200, { ok: true, now, admin: { id: a.ownerId, code: a.ownerCode, name: a.ownerName }, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const target = data.users[String((body && body.userId) || '')];
@@ -13949,7 +13961,7 @@ async function apiRoute(req, res, urlPath) {
       // ---- Protection / Security admin (owner order 2026-12-19) ----
 
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/invite-withdraw-action') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const w = mcInviteWds(data).find((x) => x && x.id === String((body && body.id) || ''));
@@ -13972,7 +13984,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, withdrawal: w });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/withdraw-action') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         if (!Array.isArray(data.withdrawals)) data.withdrawals = [];
@@ -13996,7 +14008,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, withdrawal: w });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/security') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const ipMap = {};
         for (const l of data.logins) { if (!l || !l.ip) continue; const r = ipMap[l.ip] || (ipMap[l.ip] = { ip: l.ip, total: 0, failed: 0, lastAt: 0, device: '', model: '', names: [] }); r.total++; if (!l.ok) r.failed++; if (l.at > r.lastAt) { r.lastAt = l.at; r.device = l.device || ''; r.model = l.model || ''; } if (l.name && !r.names.includes(l.name)) r.names.push(l.name); }
@@ -14008,7 +14020,7 @@ async function apiRoute(req, res, urlPath) {
           ips: Object.values(ipMap).sort((x, y) => y.lastAt - x.lastAt).slice(0, 100) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/settings') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         if (typeof body.maintenance === 'boolean') mcSt.maintenance = body.maintenance;
@@ -14027,7 +14039,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, settings: mcSettingsPub(data), shield: mcShield(data) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/report-action') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const rep2 = data.reports.find((r) => r && r.id === String((body && body.reportId) || ''));
@@ -14044,7 +14056,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, shield: mcShield(data) });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/backup') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const id = 'bk_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex');
         const snap = JSON.parse(JSON.stringify(data));
@@ -14056,7 +14068,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, backup: meta, shield: mcShield(data) });
       }
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/backup-download') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const id = String(new URL(req.url, 'http://localhost').searchParams.get('id') || '');
         const snap = id ? await loadKvDoc('movchat-backup-' + id, null) : JSON.parse(JSON.stringify(data));
@@ -14072,12 +14084,12 @@ async function apiRoute(req, res, urlPath) {
       // default incoming/outgoing ringtone for everyone. Users then
       // pick their own in Profile -> Settings.
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/ringtones') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         return sendJSON(res, 200, { ok: true, ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/ringtones') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 24 * 1024 * 1024);
         const name = mcClean(body && body.name, 80);
@@ -14106,7 +14118,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, ringtone: mcRingPub(ring), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/ringtone-action') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const act = String((body && body.action) || '');
@@ -14182,7 +14194,7 @@ async function apiRoute(req, res, urlPath) {
         return String(a.publicUrl || '').replace(/\/+$/, '') + '/' + key.split('/').map(encodeURIComponent).join('/');
       };
       if (req.method === 'GET' && urlPath === '/api/movchat/admin/storage-accounts') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const accounts = [];
         const env = cloudinaryEnvAccount();
@@ -14192,7 +14204,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, accounts });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/storage-accounts') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         if (String((body && body.provider) || '') !== 'cloudflare') return sendJSON(res, 200, { ok: false, error: 'Cloudinary សូមបន្ថែមតាម Cloudinary panel · Add Cloudinary via its panel' });
@@ -14223,7 +14235,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, account: mcStoragePublic(cand), updated: !!dup });
       }
       if (req.method === 'DELETE' && urlPath === '/api/movchat/admin/storage-accounts') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const id = String(new URL(req.url, 'http://localhost').searchParams.get('id') || '').trim();
         const arr = await mcLoadStorageAccounts();
@@ -14234,7 +14246,7 @@ async function apiRoute(req, res, urlPath) {
         return sendJSON(res, 200, { ok: true, deleted: id });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/storage-accounts/toggle') {
-        const a = await movchatAdminOk(req);
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         const body = await readJSONBody(req, 64 * 1024);
         const arr = await mcLoadStorageAccounts();
