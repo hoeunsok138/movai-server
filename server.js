@@ -10925,7 +10925,7 @@ async function apiRoute(req, res, urlPath) {
        iPhone+Android. Applied on upload AND on serve (old messages). */
     const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
     const mcMsgOut=(m)=>{if(!m||m.kind!=='voice'||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.country || '', countryCode: u.countryCode || '', city: u.city || '', avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
@@ -11931,7 +11931,7 @@ async function apiRoute(req, res, urlPath) {
         }).filter((s) => s.user);
         mcPresenceSave();
         return sendJSON(res, 200, {
-          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', wallet: mcWallet(data, me) }), wallet: mcWallet(data, me),
+          ok: true, now: Date.now(), me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', city: me.city || '', country: me.country || '', phoneVisibility: me.phoneVisibility === 'public' ? 'public' : 'private', locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '', wallet: mcWallet(data, me) }), wallet: mcWallet(data, me),
           ringtones: mcRingsFor(data, me.id),
           ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut },
           users: Object.values(data.users).filter((u) => u.id !== me.id).map(mcPub),
@@ -11982,6 +11982,8 @@ async function apiRoute(req, res, urlPath) {
            the owner — returned only in state.me/profile.me, never mcPub. */
         if (body.phone !== undefined) { const ph = mcClean(body.phone, 24); if (ph && !/^\+?[0-9][0-9\s-]{5,20}$/.test(ph)) return sendJSON(res, 200, { ok: false, error: 'លេខទូរស័ព្ទមិនត្រឹមត្រូវទេ' }); me.phone = ph; }
         if (body.email !== undefined) { const em = mcClean(body.email, 120).toLowerCase(); if (em && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(em)) return sendJSON(res, 200, { ok: false, error: 'Gmail មិនត្រឹមត្រូវទេ' }); me.email = em; }
+        if (body.phoneVisibility !== undefined) me.phoneVisibility = body.phoneVisibility === 'public' ? 'public' : 'private';
+        if (body.locationVisibility !== undefined) me.locationVisibility = body.locationVisibility === 'private' ? 'private' : 'public';
         if (body.city !== undefined) me.city = mcClean(body.city, 60);
         if (body.country !== undefined) me.country = mcClean(body.country, 60);
         if (body.interests !== undefined) me.interests = mcInterests(body.interests);
@@ -12010,7 +12012,7 @@ async function apiRoute(req, res, urlPath) {
           mcPwSet(me, newPassword);
         }
         me.lastSeen = Date.now(); await mcSave();
-        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
+        return sendJSON(res, 200, { ok: true, me: Object.assign(mcPub(me), { phone: me.phone || '', email: me.email || '', city: me.city || '', country: me.country || '', phoneVisibility: me.phoneVisibility === 'public' ? 'public' : 'private', locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public', ringtoneIn: me.ringtoneIn || '', ringtoneOut: me.ringtoneOut || '' }) });
       }
       // User's own ringtone upload (owner order 2026-12-19): audio file
       // -> Cloudinary, private to this account, can set as in/out now.
