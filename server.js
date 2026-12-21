@@ -14018,7 +14018,7 @@ async function apiRoute(req, res, urlPath) {
         }).sort((x, y) => (y.owner ? 1 : 0) - (x.owner ? 1 : 0) || (y.lastSeen || 0) - (x.lastSeen || 0));
         const reqs = await loadPurchaseRequests();
         const orders = reqs
-          .filter((r) => r && (r.kind === 'movchat-premium' || r.kind === 'movchat-storage' || r.kind === 'movchat-cards'))
+          .filter((r) => r && (r.kind === 'movchat-verify' || r.kind === 'movchat-premium' || r.kind === 'movchat-storage' || r.kind === 'movchat-cards'))
           .sort((x, y) => String(y.createdAt || '').localeCompare(String(x.createdAt || '')))
           .map((r) => ({
             id: r.id, kind: r.kind, email: r.email || '', plan: r.plan || '',
@@ -14051,6 +14051,42 @@ async function apiRoute(req, res, urlPath) {
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
         return sendJSON(res, 200, { ok: true, now, admin: { id: a.ownerId, code: a.ownerCode, name: a.ownerName }, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+      }
+      /* Verify badge manual decision (Oun 2026-12-22): a Verify
+         request stays 'pending' and grants NOTHING until the Owner
+         taps Approve by hand in the MC Admin app. No timer, receipt
+         upload or code path auto-approves it. This is separate from
+         the 6-digit bell code, which stays Auto 10-17s / 60s. */
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-badge-action') {
+        const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 64 * 1024);
+        const act = String((body && body.action) || '');
+        if (act !== 'approve' && act !== 'reject') return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពមិនត្រឹមត្រូវទេ · Unknown action' });
+        const reqs = await loadPurchaseRequests();
+        const r = reqs.find((x) => x && x.id === String((body && body.id) || '') && x.kind === 'movchat-verify');
+        if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើ Verify នេះមិនឃើញទេ · Verify request not found' });
+        if (r.status !== 'pending') return sendJSON(res, 200, { ok: false, error: 'សំណើ Verify នេះបានសម្រេចរួចហើយ · Already decided' });
+        const nowMs = Date.now(); const nowIso = new Date(nowMs).toISOString();
+        if (act === 'reject') {
+          r.status = 'rejected'; r.decidedAt = nowIso; r.updatedAt = nowIso; r.decidedBy = a.ownerCode || 'Owner';
+          await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
+          mcAudit(data, 'verify-badge-reject', (r.movchatName || '') + ' (' + (r.movchatCode || '') + ') by ' + (a.ownerCode || 'Owner'));
+          await mcSave();
+          await addNotification('purchase-rejected', r.email, '❌ បដិសេធ · MovChat Verify rejected', 'MovChat Verify ($1.99) ត្រូវបានបដិសេធដោយ Admin · Verify request rejected by Admin', { extra: { movchatVerify: true, movchatUserId: r.movchatUserId, decision: 'rejected' } });
+          await markPurchaseRequestDecided(r.email, r.packageId, 'rejected', nowIso);
+          return sendJSON(res, 200, { ok: true, action: act, request: { id: r.id, status: r.status } });
+        }
+        const target = data.users[String(r.movchatUserId || '')];
+        if (!target) return sendJSON(res, 200, { ok: false, error: 'រកគណនី MovChat នេះមិនឃើញទេ · MovChat account not found' });
+        target.verifiedUntil = Math.max(nowMs, Number(target.verifiedUntil) || 0) + 90 * 86400000;
+        r.status = 'approved'; r.decidedAt = nowIso; r.updatedAt = nowIso; r.decidedBy = a.ownerCode || 'Owner'; r.verifiedUntil = target.verifiedUntil;
+        mcAudit(data, 'verify-badge-approve', target.name + ' (' + target.code + ') by ' + (a.ownerCode || 'Owner'));
+        await mcSave();
+        await savePurchaseRequests(reqs); scheduleBackup('purchase-requests.json');
+        await addNotification('purchase-approved', r.email, '✅ បានអនុម័ត · MovChat Verify approved', 'MovChat Verify ($1.99) បានអនុម័ត — ' + (target.name || '') + ' មានសញ្ញាគ្រីសបៃតង 3 ខែ · Green check active for 3 months', { extra: { movchatVerify: true, movchatUserId: target.id, decision: 'approved' } });
+        await markPurchaseRequestDecided(r.email, r.packageId, 'approved', nowIso);
+        return sendJSON(res, 200, { ok: true, action: act, request: { id: r.id, status: r.status }, verifiedUntil: target.verifiedUntil });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
