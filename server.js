@@ -12202,8 +12202,16 @@ async function apiRoute(req, res, urlPath) {
         if (!sub || !/^https:\/\//.test(String(sub.endpoint || '')) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth)
           return sendJSON(res, 200, { ok: false, error: 'Push subscription មិនត្រឹមត្រូវទេ' });
         if (!data.pushSubs || typeof data.pushSubs !== 'object') data.pushSubs = {};
+        /* One physical device = one account binding (Oun 2026-12-21): the
+           permission/subscription survives logout on the phone, and the next
+           sign-in on that same device moves the endpoint to that account so
+           two accounts never both receive this phone's notifications. */
+        for (const uid of Object.keys(data.pushSubs)) {
+          if (uid !== me.id && Array.isArray(data.pushSubs[uid]))
+            data.pushSubs[uid] = data.pushSubs[uid].filter((x) => x.endpoint !== sub.endpoint);
+        }
         const list = (data.pushSubs[me.id] || []).filter((x) => x.endpoint !== sub.endpoint);
-        list.push({ endpoint: String(sub.endpoint).slice(0, 1000), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 100) }, ua: mcClean(body.ua, 160), at: Date.now() });
+        list.push({ endpoint: String(sub.endpoint).slice(0, 1000), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 100) }, ua: mcClean(body.ua, 160), deviceId: mcClean(body.deviceId, 80), at: Date.now() });
         data.pushSubs[me.id] = list.slice(-8);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, devices: data.pushSubs[me.id].length, publicKey: mcVapid(data).publicKey });
