@@ -83,7 +83,7 @@ function sendJSON(res, code, obj, opts) {
     // CORS: the MovAi website and the MovAi Admin app are separate origins.
     // Without these headers the browser blocks every API call (preflight).
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-MovChet-API-Key';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-MovChet-API-Key, X-MovChat-Id';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
   }
   /* Speed (Oun): gzip large JSON (MovChat state poll) on weak 4G */
@@ -26052,7 +26052,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS' && urlPath.startsWith('/api/')) {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-MovChet-API-Key',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-MovChet-API-Key, X-MovChat-Id',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Max-Age': '86400',
     });
