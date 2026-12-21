@@ -10720,6 +10720,85 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
+  // ---- MovMail (Oun 2026-12-21): his own temporary-email website
+  // (movmail.html). Real receiving inbox via the Guerrilla Mail public
+  // API, proxied server-side (no CORS, sid_token stays the client's
+  // own session key in localStorage; nothing stored on our server).
+  // Honest: addresses are on the provider's domains (no own domain/MX
+  // yet) and expire (~1h, extendable). Never fake mail.
+  if (urlPath.startsWith('/api/movmail/')) {
+    const mmBase = 'https://api.guerrillamail.com/ajax.php';
+    const mmCall = async (params) => {
+      const r = await fetch(mmBase + '?' + new URLSearchParams(params).toString(),
+        { headers: { 'User-Agent': 'Mozilla/5.0 MovMail/1.0' }, signal: AbortSignal.timeout(20000) });
+      const j = await r.json().catch(() => null);
+      if (!j || typeof j !== 'object') throw new Error('provider');
+      return j;
+    };
+    const mmSid = (v) => /^[A-Za-z0-9_-]{10,80}$/.test(String(v || '')) ? String(v) : '';
+    try {
+      if (req.method === 'GET' && urlPath === '/api/movmail/status')
+        return sendJSON(res, 200, { ok: true, service: 'MovMail', provider: 'guerrillamail', expiresMin: 60 });
+      if (req.method === 'POST' && urlPath === '/api/movmail/new') {
+        const body = await readJSONBody(req, 16 * 1024).catch(() => ({}));
+        const old = mmSid(body && body.sid);
+        if (old && body && body.email) { try { await mmCall({ f: 'forget_me', email_addr: String(body.email).slice(0, 80), sid_token: old }); } catch (e) {} }
+        const j = await mmCall({ f: 'get_email_address', lang: 'en' });
+        if (!j.email_addr || !j.sid_token) return sendJSON(res, 200, { ok: false, error: 'បង្កើត Email មិនបានទេ សូមសាកម្ដងទៀត' });
+        return sendJSON(res, 200, { ok: true, email: j.email_addr, sid: j.sid_token, alias: j.alias || '', createdAt: Date.now(), expiresMin: 60 });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movmail/set-user') {
+        const body = await readJSONBody(req, 16 * 1024).catch(() => ({}));
+        const sid = mmSid(body && body.sid);
+        const user = String((body && body.user) || '').trim().toLowerCase();
+        if (!sid || !/^[a-z0-9._-]{3,30}$/.test(user)) return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះ Email ត្រូវជា a-z 0-9 . _ - ចំនួន 3-30 តួ' });
+        const j = await mmCall({ f: 'set_email_user', email_user: user, lang: 'en', site: 'guerrillamail.com', sid_token: sid });
+        if (!j.email_addr) return sendJSON(res, 200, { ok: false, error: 'ដូរឈ្មោះ Email មិនបានទេ សូមសាកឈ្មោះផ្សេង' });
+        return sendJSON(res, 200, { ok: true, email: j.email_addr, sid: j.sid_token || sid, alias: j.alias || '' });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movmail/inbox') {
+        const body = await readJSONBody(req, 16 * 1024).catch(() => ({}));
+        const sid = mmSid(body && body.sid);
+        if (!sid) return sendJSON(res, 200, { ok: false, error: 'Session ផុតកំណត់ សូមបង្កើត Email ថ្មី' });
+        const j = await mmCall({ f: 'check_email', seq: '0', sid_token: sid });
+        const list = (Array.isArray(j.list) ? j.list : []).map((m) => ({
+          id: m.mail_id, from: String(m.mail_from || ''), subject: String(m.mail_subject || '(គ្មានចំណងជើង)'),
+          excerpt: String(m.mail_excerpt || '').slice(0, 200), date: String(m.mail_date || ''),
+          ts: Number(m.mail_timestamp) || 0, read: !!Number(m.mail_read), att: !!Number(m.att),
+        })).sort((a, b) => b.ts - a.ts);
+        return sendJSON(res, 200, { ok: true, email: j.email || '', list, count: list.length });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movmail/read') {
+        const body = await readJSONBody(req, 16 * 1024).catch(() => ({}));
+        const sid = mmSid(body && body.sid);
+        const id = String((body && body.id) || '');
+        if (!sid || !/^\d{1,12}$/.test(id)) return sendJSON(res, 200, { ok: false, error: 'សារមិនត្រឹមត្រូវទេ' });
+        const j = await mmCall({ f: 'fetch_email', email_id: id, sid_token: sid });
+        if (!j.mail_id) return sendJSON(res, 200, { ok: false, error: 'បើកសារមិនបានទេ' });
+        return sendJSON(res, 200, { ok: true, mail: { id: j.mail_id, from: String(j.mail_from || ''),
+          subject: String(j.mail_subject || '(គ្មានចំណងជើង)'), date: String(j.mail_date || ''),
+          body: String(j.mail_body || '').slice(0, 200000), att: !!Number(j.att) } });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movmail/delete') {
+        const body = await readJSONBody(req, 16 * 1024).catch(() => ({}));
+        const sid = mmSid(body && body.sid);
+        const id = String((body && body.id) || '');
+        if (!sid || !/^\d{1,12}$/.test(id)) return sendJSON(res, 200, { ok: false, error: 'សារមិនត្រឹមត្រូវទេ' });
+        await mmCall({ f: 'del_email', 'email_ids[]': id, sid_token: sid });
+        return sendJSON(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movmail/extend') {
+        const body = await readJSONBody(req, 16 * 1024).catch(() => ({}));
+        const sid = mmSid(body && body.sid);
+        if (!sid) return sendJSON(res, 200, { ok: false, error: 'Session ផុតកំណត់ សូមបង្កើត Email ថ្មី' });
+        const j = await mmCall({ f: 'extend', sid_token: sid });
+        return sendJSON(res, 200, { ok: true, extended: true, email: j.email || '' });
+      }
+      return sendJSON(res, 404, { ok: false, error: 'unknown endpoint' });
+    } catch (e) {
+      return sendJSON(res, 200, { ok: false, error: 'MovMail ភ្ជាប់ទៅប្រព័ន្ធ Email មិនបានទេ សូមសាកម្ដងទៀត' });
+    }
+  }
   // ---- MovChat (owner order 2026-12-19): Oun's own Messenger/Telegram-
   // like chat app at /chat.html. Real users only (no seeded/fake people):
   // signup name+gender+age, add friend by code/search, online presence
