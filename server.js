@@ -10790,7 +10790,7 @@ async function apiRoute(req, res, urlPath) {
        iPhone+Android. Applied on upload AND on serve (old messages). */
     const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
     const mcMsgOut=(m)=>{if(!m||m.kind!=='voice'||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.country || '', countryCode: u.countryCode || '', city: u.city || '', avatar: u.avatar || '', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
@@ -11172,9 +11172,14 @@ async function apiRoute(req, res, urlPath) {
         if (!mcRate('register:' + mcIp(), mcSt.rate.registerPerHour, 3600000)) return sendJSON(res, 200, { ok: false, error: 'បង្កើតគណនីច្រើនពេកពី IP នេះ សូមរង់ចាំបន្តិច · Too many signups, try later', rateLimited: true });
         const body = await readJSONBody(req, 12 * 1024 * 1024);
         const name = mcClean(body && body.name, 40);
-        const gender = ['male', 'female', 'other'].includes(body && body.gender) ? body.gender : '';
-        const age = Math.floor(Number(body && body.age));
-        if (!name || !gender || !(age >= 5 && age <= 120)) return sendJSON(res, 200, { ok: false, error: 'សូមបំពេញឈ្មោះ ភេទ និងអាយុឲ្យត្រឹមត្រូវ' });
+        const gender = ['male', 'female', 'other'].includes(body && body.gender) ? body.gender : 'other';
+        const dob = /^\d{4}-\d{2}-\d{2}$/.test(String((body && body.dob) || '')) ? String(body.dob) : '';
+        let age = Math.floor(Number(body && body.age));
+        if (dob) { const b = new Date(dob + 'T00:00:00Z'), t = new Date(); age = t.getUTCFullYear() - b.getUTCFullYear(); const m = t.getUTCMonth() - b.getUTCMonth(); if (m < 0 || (m === 0 && t.getUTCDate() < b.getUTCDate())) age--; }
+        const country = mcClean(body && body.country, 60);
+        const countryCode = mcClean(body && body.countryCode, 3).toUpperCase();
+        const city = mcClean(body && body.city, 60);
+        if (!name || !(age >= 5 && age <= 120)) return sendJSON(res, 200, { ok: false, error: 'សូមបំពេញឈ្មោះ និងថ្ងៃខែឆ្នាំកំណើតឲ្យត្រឹមត្រូវ' });
         const password = String((body && body.password) || '');
         if (password.length < 4) return sendJSON(res, 200, { ok: false, error: 'Password ត្រូវមានយ៉ាងតិច 4 តួ' });
         if (password !== String((body && body.password2) || '')) return sendJSON(res, 200, { ok: false, error: 'Password ទាំងពីរមិនដូចគ្នាទេ' });
@@ -11194,7 +11199,7 @@ async function apiRoute(req, res, urlPath) {
         while (Object.values(data.users).some((u) => u.code === code));
         const token = crypto.randomBytes(32).toString('hex');
         const now = Date.now();
-        data.users[id] = { id, code, name, gender, age, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now };
+        data.users[id] = { id, code, name, gender, age, dob, country, countryCode, city, avatar, bio: '', interests: mcInterests(body && body.interests), tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [], liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '', avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0, liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now };
         mcPwSet(data.users[id], password);
         /* Invite referral: register via ?add=CODE / ?invite=CODE */
         try {
