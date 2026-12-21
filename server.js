@@ -7425,7 +7425,7 @@ async function apiRoute(req, res, urlPath) {
      auto-blocked the OWNER's IP permanently ('This account is
      blocked' on GO LIVE, room list AND MovChat Admin overview).
      MovChat has its own shield/rate settings inside. */
-  if (!isAdminKeyRequest(req) && !urlPath.startsWith('/api/movchat/')) {
+  if (!isAdminKeyRequest(req) && !urlPath.startsWith('/api/movchat/') && !urlPath.startsWith('/api/vip/')) {
     const ipc = await ipRateCheck(req, { skipCount: urlPath.indexOf('/api/voice/') === 0 });
     if (!ipc.ok) {
       if (ipc.blocked) {
@@ -10810,7 +10810,7 @@ async function apiRoute(req, res, urlPath) {
   // signup and kept on the device.
   // GET /api/movchat/apk is handled by the public APK handler below —
   // exclude it here or this router returns "unknown endpoint" first.
-  if (urlPath.startsWith('/api/movchat/') && !(req.method === 'GET' && urlPath === '/api/movchat/apk')) {
+  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/vip/')) && !(req.method === 'GET' && urlPath === '/api/movchat/apk')) {
     const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
       if (!mcState.data) {
@@ -10823,6 +10823,7 @@ async function apiRoute(req, res, urlPath) {
         if (!Array.isArray(mcState.data.referrals)) mcState.data.referrals = [];
         if (!Array.isArray(mcState.data.inviteWithdrawals)) mcState.data.inviteWithdrawals = [];
         if (!Array.isArray(mcState.data.groups)) mcState.data.groups = [];
+        if (!Array.isArray(mcState.data.vipSessions)) mcState.data.vipSessions = [];
         /* presence survives restart/redeploy: merge newest lastSeen */
         try {
           const pres = await loadKvDoc('movchat-presence', {});
@@ -11953,6 +11954,100 @@ async function apiRoute(req, res, urlPath) {
       // kind 'movchat-premium' -> Admin approves -> premiumUntil on the
       // MovChat user (story unlimited, bigger files, themes/badge,
       // priority listing). No Song Credits touched.
+      /* ---- VIP purchase sessions (Oun 2026-12-21 technical doc, part 1:
+         API design + Session Management) ----
+         Schema (stored in the movchat document, data.vipSessions[]):
+           session_id  Unique ID, generated fresh on EVERY buy click
+           user_id     MovChat user id (from the signed-in account)
+           amount      fixed 0.25 (server-side, client cannot change it)
+           status      'Pending' | 'Completed' | 'Expired'
+           created_at  Timestamp (ms)
+           expires_at  created_at + 15 min; a Pending session past this
+                       becomes 'Expired' on the next read/write sweep
+           completed_at set when status becomes 'Completed'
+         Endpoints:
+           POST /api/vip/session          create a NEW session. Any older
+                                          Pending session of the same user
+                                          is deleted first, so retrying a
+                                          failed purchase always gets a
+                                          brand-new session_id.
+           GET  /api/vip/session          read own session (?session_id=)
+           GET  /api/vip/session/list     own sessions, newest first
+           POST /api/vip/session/fail     purchase failed/cancelled ->
+                                          session is DELETED (per spec)
+           POST /api/vip/session/complete mark Completed (idempotent;
+                                          Expired cannot complete).
+         HONEST: payment verification / VIP grant is the next part of
+         Oun's document — completing a session records the purchase
+         state only, it does not grant Premium/VIP by itself yet. */
+      const MC_VIP_AMOUNT = 0.25;
+      const MC_VIP_TTL_MS = 15 * 60 * 1000;
+      const mcVipPub = (x) => x ? { session_id: x.session_id, user_id: x.user_id, amount: x.amount, status: x.status, created_at: x.created_at, expires_at: x.expires_at || 0, completed_at: x.completed_at || 0 } : null;
+      const mcVipSweep = () => { let changed = false; const now = Date.now();
+        for (const x of data.vipSessions) if (x && x.status === 'Pending' && now > Number(x.expires_at || 0)) { x.status = 'Expired'; changed = true; }
+        return changed; };
+      if (req.method === 'POST' && urlPath === '/api/vip/session') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        mcVipSweep();
+        /* failed/abandoned previous attempt is removed: a new buy click
+           always creates a new session_id (Oun spec) */
+        data.vipSessions = data.vipSessions.filter((x) => !(x && x.user_id === me.id && x.status === 'Pending'));
+        let sid = '';
+        do { sid = 'VIP-' + crypto.randomBytes(12).toString('hex').toUpperCase(); }
+        while (data.vipSessions.some((x) => x && x.session_id === sid));
+        const now = Date.now();
+        const sess = { session_id: sid, user_id: me.id, amount: MC_VIP_AMOUNT, status: 'Pending', created_at: now, expires_at: now + MC_VIP_TTL_MS, completed_at: 0 };
+        data.vipSessions.push(sess);
+        if (data.vipSessions.length > 5000) data.vipSessions = data.vipSessions.slice(-5000);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, session: mcVipPub(sess) });
+      }
+      if (req.method === 'GET' && urlPath === '/api/vip/session') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        if (mcVipSweep()) await mcSave();
+        const sess = data.vipSessions.find((x) => x && x.session_id === String(q.get('session_id') || '') && x.user_id === me.id);
+        if (!sess) return sendJSON(res, 200, { ok: false, error: 'រក Session មិនឃើញទេ' });
+        return sendJSON(res, 200, { ok: true, session: mcVipPub(sess) });
+      }
+      if (req.method === 'GET' && urlPath === '/api/vip/session/list') {
+        const q = new URL(req.url, 'http://localhost').searchParams;
+        const me = mcAuth(data, q.get('id'), q.get('token'));
+        if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        if (mcVipSweep()) await mcSave();
+        const mine = data.vipSessions.filter((x) => x && x.user_id === me.id)
+          .sort((a, b) => Number(b.created_at) - Number(a.created_at)).slice(0, 50).map(mcVipPub);
+        return sendJSON(res, 200, { ok: true, amount: MC_VIP_AMOUNT, sessions: mine });
+      }
+      if (req.method === 'POST' && urlPath === '/api/vip/session/fail') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        const sid = String((body && body.session_id) || '');
+        const sess = data.vipSessions.find((x) => x && x.session_id === sid && x.user_id === me.id);
+        if (!sess) return sendJSON(res, 200, { ok: false, error: 'រក Session មិនឃើញទេ' });
+        if (sess.status === 'Completed') return sendJSON(res, 200, { ok: false, error: 'Session នេះ Completed ហើយ លុបមិនបានទេ', session: mcVipPub(sess) });
+        /* purchase failed -> the session is deleted (Oun spec); buying
+           again creates a brand-new session_id */
+        data.vipSessions = data.vipSessions.filter((x) => x !== sess);
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, deleted: true, session_id: sid });
+      }
+      if (req.method === 'POST' && urlPath === '/api/vip/session/complete') {
+        const body = await readJSONBody(req, 16 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, authInvalid: true, error: 'សូម Sign In ម្តងទៀត' });
+        mcVipSweep();
+        const sess = data.vipSessions.find((x) => x && x.session_id === String((body && body.session_id) || '') && x.user_id === me.id);
+        if (!sess) return sendJSON(res, 200, { ok: false, error: 'រក Session មិនឃើញទេ' });
+        if (sess.status === 'Expired') { await mcSave(); return sendJSON(res, 200, { ok: false, expired: true, error: 'Session ផុតកំណត់ហើយ សូមចុចទិញម្ដងទៀត', session: mcVipPub(sess) }); }
+        if (sess.status !== 'Completed') { sess.status = 'Completed'; sess.completed_at = Date.now(); await mcSave(); }
+        return sendJSON(res, 200, { ok: true, session: mcVipPub(sess) });
+      }
+
       if (req.method === 'GET' && urlPath === '/api/movchat/premium/status') {
         const q = new URL(req.url, 'http://localhost').searchParams;
         const me = mcAuth(data, q.get('id'), q.get('token'));
