@@ -11105,11 +11105,34 @@ async function apiRoute(req, res, urlPath) {
        បង្ហាញតែ Device មួយ): every session token now carries device/model/
        IP/time so Settings can list real logged-in devices and revoke them. */
     const mcSessions = (u) => (Array.isArray(u && u.sessions) ? u.sessions.filter((x) => x && x.h) : []);
-    const mcAddToken = (u, token) => { const h = mcHash(token); u.tokenHashes = mcTokenHashes(u).filter((x) => x !== h); u.tokenHashes.push(h); if (u.tokenHashes.length > 12) u.tokenHashes = u.tokenHashes.slice(-12); u.tokenHash = h;
+    /* Trusted device (Oun 2026-12-21: Login ត្រូវសេវឲ្យជាប់ បិទ/បើក
+       វិញ ឬ Log out ហើយចូលវិញលើទូរស័ព្ទដដែល មិនសុំកូដម្ដងទៀត):
+       once a device passes the bell code for an account, its deviceId
+       hash is remembered on the account. Later Sign In from that same
+       device with the correct password goes straight in, no code.
+       A new/unknown device still gets the code. Only the hash is kept. */
+    const mcTrustDevice = (u, deviceId) => { const d = String(deviceId || '').slice(0, 80); if (!u || !d) return;
+      const dh = mcHash(d); const list = Array.isArray(u.trustedDevices) ? u.trustedDevices.filter((x) => x && x.dh) : [];
+      const found = list.find((x) => x.dh === dh);
+      if (found) found.lastSeen = Date.now(); else list.push({ dh, at: Date.now(), lastSeen: Date.now() });
+      u.trustedDevices = list.slice(-20); };
+    const mcIsTrustedDevice = (u, deviceId) => { const d = String(deviceId || '').slice(0, 80);
+      return !!(u && d && Array.isArray(u.trustedDevices) && u.trustedDevices.some((x) => x && x.dh === mcHash(d))); };
+    const mcAddToken = (u, token, deviceId) => { const h = mcHash(token);
+      /* Same device signing in again replaces its own old session
+         instead of stacking sessions until the cap evicts a live one
+         (a root cause of being signed out). Cap raised 12 -> 30. */
+      const dh = deviceId ? mcHash(String(deviceId).slice(0, 80)) : '';
+      let hashes = mcTokenHashes(u).filter((x) => x !== h);
+      if (dh) { const stale = mcSessions(u).filter((x) => x.deviceHash === dh).map((x) => x.h);
+        hashes = hashes.filter((x) => !stale.includes(x)); }
+      hashes.push(h); if (hashes.length > 30) hashes = hashes.slice(-30);
+      u.tokenHashes = hashes; u.tokenHash = h;
       const ua = String((req.headers && req.headers['user-agent']) || '');
-      u.sessions = mcSessions(u).filter((x) => x.h !== h && u.tokenHashes.includes(x.h));
-      u.sessions.push({ sid: 'ds_' + crypto.randomBytes(6).toString('hex'), h, device: deviceFromUA(ua), model: modelFromUA(ua) || '', ip: getClientIp(req) || '', createdAt: Date.now(), lastSeen: Date.now() });
-      if (u.sessions.length > 12) u.sessions = u.sessions.slice(-12); };
+      u.sessions = mcSessions(u).filter((x) => x.h !== h && u.tokenHashes.includes(x.h) && !(dh && x.deviceHash === dh));
+      u.sessions.push({ sid: 'ds_' + crypto.randomBytes(6).toString('hex'), h, deviceHash: dh, device: deviceFromUA(ua), model: modelFromUA(ua) || '', ip: getClientIp(req) || '', createdAt: Date.now(), lastSeen: Date.now() });
+      if (u.sessions.length > 30) u.sessions = u.sessions.slice(-30);
+      if (deviceId) mcTrustDevice(u, deviceId); };
     const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.sessions = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
 
     /* ===== Web Push Notifications (Oun 2026-12-21: ដំណឹងដល់ទូរស័ព្ទ
@@ -11734,6 +11757,20 @@ async function apiRoute(req, res, urlPath) {
           if (!me) { mcLoginLog(data, { ok: false, kind: 'login', name, userId: (cands[0] || {}).id || '', reason: 'wrong-password' }); mcSave(); return sendJSON(res, 200, { ok: false, error: 'Password មិនត្រឹមត្រូវទេ' }); }
           setPw = true; /* legacy account: password is set only after the code verifies */
         }
+        /* Trusted device: this phone already passed the bell code
+           for this account once, so name+password is enough — no
+           code again, even after Log out / close / reopen. */
+        if (!setPw && mcIsTrustedDevice(me, body && body.deviceId)) {
+          const nowT = Date.now(); const tokenT = crypto.randomBytes(32).toString('hex');
+          mcAddToken(me, tokenT, body && body.deviceId); me.lastSeen = nowT;
+          me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
+          if (mcIsOwner(me)) { me.banned = false; me.bannedAt = 0; me.owner = true; }
+          mcLoginLog(data, { ok: true, kind: 'login-trusted-device', userId: me.id, name: me.name });
+          mcAudit(data, 'verify-login-trusted-device', me.name + ' (' + me.code + ')');
+          mcInviteActivity(data, me);
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, id: me.id, token: tokenT, me: mcPub(me), status: 'Completed', kind: 'login', trustedDevice: true });
+        }
         await mcVerifyProcess();
         /* A fresh Sign In supersedes any older pending login code
            for this account, so only the newest code can work. */
@@ -11804,7 +11841,7 @@ async function apiRoute(req, res, urlPath) {
           if (mcIsOwner(me)) { me.banned = false; me.bannedAt = 0; me.owner = true; }
           const nowL = Date.now();
           const tokenL = crypto.randomBytes(32).toString('hex');
-          mcAddToken(me, tokenL); me.lastSeen = nowL;
+          mcAddToken(me, tokenL, r.deviceId); me.lastSeen = nowL;
           me.lastIp = mcIp(); me.loginCount = (Number(me.loginCount) || 0) + 1; Object.assign(me, mcDevice());
           if (r.deviceId) me.deviceIdHash = mcHash(r.deviceId);
           r.status = 'Completed'; r.completed_at = nowL; r.codeHash = ''; r.codePlain = ''; r.codeExpiresAt = 0;
@@ -11826,6 +11863,7 @@ async function apiRoute(req, res, urlPath) {
           avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0,
           liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now, verifiedAt: now, pwSalt: r.pwSalt, pwHash: r.pwHash };
         const me = data.users[r.user_id];
+        mcAddToken(me, token, r.deviceId); /* session + trusted device */
         try {
           if (r.deviceId) me.deviceIdHash = mcHash(r.deviceId);
           me.registerIpHash = mcHash(mcIp()); me.activeDays = [];
