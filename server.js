@@ -10824,6 +10824,7 @@ async function apiRoute(req, res, urlPath) {
         if (!Array.isArray(mcState.data.inviteWithdrawals)) mcState.data.inviteWithdrawals = [];
         if (!Array.isArray(mcState.data.groups)) mcState.data.groups = [];
         if (!Array.isArray(mcState.data.vipSessions)) mcState.data.vipSessions = [];
+        if (!Array.isArray(mcState.data.verifyRequests)) mcState.data.verifyRequests = [];
         /* presence survives restart/redeploy: merge newest lastSeen */
         try {
           const pres = await loadKvDoc('movchat-presence', {});
@@ -11245,7 +11246,7 @@ async function apiRoute(req, res, urlPath) {
       } catch (e) {}
       const mcSt = mcSettings(data);
       if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
-          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config'].includes(urlPath)) {
+          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config', '/api/movchat/verify/register', '/api/movchat/verify/status', '/api/movchat/verify/verify'].includes(urlPath)) {
         return sendJSON(res, 200, { ok: false, maintenance: true, error: '🛠️ ' + mcSt.maintenanceMsg });
       }
 
@@ -11418,6 +11419,186 @@ async function apiRoute(req, res, urlPath) {
         await mcSave();
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me) });
       }
+
+      /* ---- Admin Bell Verification (Oun 2026-12-21, NO SMS) ----
+         Workflow: user fills name+password, taps Create/Verify ->
+         server allocates a Unique User ID (mc_ id + MC- code) and
+         stores the request as 'Pending' -> WebSocket pushes a bell
+         notification (+ unreviewed count) to the Admin Panel ->
+         Admin taps the user, taps "Send Verification Code" ->
+         server generates a 6-digit code and pushes it to that
+         user's Web App (bell red dot -> modal with the code and a
+         Copy button; the code itself is fetched over REST with the
+         request secret, never inside the WS frame) -> user copies,
+         pastes into the 6 boxes (auto-split), 6th box filled =
+         auto-verify -> account is created with the allocated ID,
+         status 'Completed', user lands on the dashboard.
+         REST polling is the fallback on both sides if WS drops.
+         HONEST: the code is delivered inside the same Web App, so
+         this is an Admin-approval gate (Admin decides who gets a
+         code), not phone-ownership proof like SMS OTP. */
+      const mcVerifyPush = (kind, payload) => { try { (globalThis.__mcVerifyPush || (() => {}))(kind, payload); } catch (e) {} };
+      const mcVerifySweep = () => { let changed = false; const now = Date.now();
+        for (const r of data.verifyRequests) {
+          if (r && (r.status === 'Pending' || r.status === 'CodeSent') && now > Number(r.expires_at || 0)) { r.status = 'Expired'; r.codePlain = ''; r.codeHash = ''; changed = true; }
+          else if (r && r.status === 'CodeSent' && r.codeExpiresAt && now > r.codeExpiresAt) { r.status = 'Pending'; r.codePlain = ''; r.codeHash = ''; r.codeExpiresAt = 0; changed = true; }
+        } return changed; };
+      const mcVerifyPub = (r) => r ? { request_id: r.id, user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, codeSentAt: r.codeSentAt || 0, expires_at: r.expires_at || 0 } : null;
+      const mcVerifyPendingCount = () => data.verifyRequests.filter((r) => r && r.status === 'Pending').length;
+      const mcVerifyBySecret = (body) => {
+        const r = data.verifyRequests.find((x) => x && x.id === String((body && body.requestId) || ''));
+        if (!r) return null;
+        const given = Buffer.from(mcHash(String((body && body.secret) || '')));
+        const want = Buffer.from(String(r.secretHash || ''));
+        if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) return null;
+        return r;
+      };
+      if (req.method === 'POST' && urlPath === '/api/movchat/verify/register') {
+        if (!mcRate('verify-register:' + mcIp(), mcSt.rate.registerPerHour, 3600000)) return sendJSON(res, 200, { ok: false, error: 'បង្កើតគណនីច្រើនពេកពី IP នេះ សូមរង់ចាំបន្តិច', rateLimited: true });
+        const body = await readJSONBody(req, 64 * 1024);
+        const name = mcClean(body && body.name, 40);
+        const gender = ['male', 'female', 'other'].includes(body && body.gender) ? body.gender : 'other';
+        const dob = /^\d{4}-\d{2}-\d{2}$/.test(String((body && body.dob) || '')) ? String(body.dob) : '';
+        let age = Math.floor(Number(body && body.age));
+        if (dob) { const b = new Date(dob + 'T00:00:00Z'), t = new Date(); age = t.getUTCFullYear() - b.getUTCFullYear(); const m = t.getUTCMonth() - b.getUTCMonth(); if (m < 0 || (m === 0 && t.getUTCDate() < b.getUTCDate())) age--; }
+        if (!name || !(age >= 5 && age <= 120)) return sendJSON(res, 200, { ok: false, error: 'សូមបំពេញឈ្មោះ និងថ្ងៃខែឆ្នាំកំណើតឲ្យត្រឹមត្រូវ' });
+        const password = String((body && body.password) || '');
+        if (password.length < 4) return sendJSON(res, 200, { ok: false, error: 'Password ត្រូវមានយ៉ាងតិច 4 តួ' });
+        if (password !== String((body && body.password2) || '')) return sendJSON(res, 200, { ok: false, error: 'Password ទាំងពីរមិនដូចគ្នាទេ' });
+        mcVerifySweep();
+        if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase()))
+          return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូម Sign in ឬដូរឈ្មោះ' });
+        if (data.verifyRequests.some((r) => r && (r.status === 'Pending' || r.status === 'CodeSent') && String(r.name || '').trim().toLowerCase() === name.toLowerCase()))
+          return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះកំពុងរង់ចាំ Admin ផ្ទៀងផ្ទាត់ សូមរង់ចាំ ឬដូរឈ្មោះផ្សេង' });
+        /* Unique User ID allocated NOW, account activated on verify */
+        const uid = 'mc_' + crypto.randomBytes(8).toString('hex');
+        let ucode = '';
+        do { ucode = 'MC-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[crypto.randomInt(32)]).join(''); }
+        while (Object.values(data.users).some((u) => u.code === ucode) || data.verifyRequests.some((r) => r && r.userCode === ucode));
+        const secret = crypto.randomBytes(32).toString('hex');
+        const now = Date.now();
+        const rq = { id: 'vr_' + crypto.randomBytes(12).toString('hex'), user_id: uid, userCode: ucode, name, gender, age, dob,
+          country: mcClean(body && body.country, 60) || 'Cambodia', countryCode: mcClean(body && body.countryCode, 3).toUpperCase() || 'KH',
+          status: 'Pending', secretHash: mcHash(secret), codeHash: '', codePlain: '', codeSentAt: 0, codeExpiresAt: 0, tries: 0,
+          inviteCode: mcClean(body && (body.inviteCode || body.add || ''), 20).toUpperCase(),
+          deviceId: mcClean(body && body.deviceId, 80), created_at: now, expires_at: now + 24 * 3600 * 1000, completed_at: 0 };
+        mcPwSet(rq, password);
+        data.verifyRequests.push(rq);
+        if (data.verifyRequests.length > 2000) data.verifyRequests = data.verifyRequests.slice(-2000);
+        mcAudit(data, 'verify-request', name + ' (' + ucode + ') Pending');
+        await mcSave();
+        /* Bell -> Admin Panel, instantly over WebSocket */
+        mcVerifyPush('admin', { type: 'verify-new', count: mcVerifyPendingCount(), request: mcVerifyPub(rq) });
+        return sendJSON(res, 200, { ok: true, requestId: rq.id, user_id: uid, code: ucode, secret, status: 'Pending', expires_at: rq.expires_at });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/verify/status') {
+        const body = await readJSONBody(req, 16 * 1024);
+        if (mcVerifySweep()) await mcSave();
+        const r = mcVerifyBySecret(body);
+        if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
+        return sendJSON(res, 200, { ok: true, status: r.status, user_id: r.user_id, code: r.userCode, name: r.name,
+          codeSent: r.status === 'CodeSent', verifyCode: r.status === 'CodeSent' ? String(r.codePlain || '') : '',
+          codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/verify/verify') {
+        const body = await readJSONBody(req, 16 * 1024);
+        if (!mcRate('verify-verify:' + mcIp(), 30, 3600000)) return sendJSON(res, 200, { ok: false, error: 'ព្យាយាមច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true });
+        if (mcVerifySweep()) await mcSave();
+        const r = mcVerifyBySecret(body);
+        if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
+        if (r.status === 'Completed') return sendJSON(res, 200, { ok: false, completed: true, error: 'គណនីនេះផ្ទៀងផ្ទាត់ហើយ សូម Sign In' });
+        if (r.status === 'Expired' || r.status === 'Rejected') return sendJSON(res, 200, { ok: false, expired: true, error: 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូមចុះឈ្មោះម្ដងទៀត' });
+        if (r.status !== 'CodeSent' || !r.codeHash) return sendJSON(res, 200, { ok: false, waiting: true, error: 'Admin មិនទាន់ផ្ញើកូដទេ សូមរង់ចាំកណ្តឹង 🔔' });
+        const code = String((body && body.code) || '').replace(/\D/g, '');
+        if (code.length !== 6) return sendJSON(res, 200, { ok: false, error: 'សូមដាក់កូដ 6 ខ្ទង់ឲ្យត្រឹមត្រូវ' });
+        const given = Buffer.from(mcHash(r.id + ':' + code));
+        const want = Buffer.from(String(r.codeHash || ''));
+        if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
+          r.tries = (Number(r.tries) || 0) + 1;
+          if (r.tries >= 5) { r.status = 'Pending'; r.codeHash = ''; r.codePlain = ''; r.codeExpiresAt = 0; r.tries = 0; await mcSave();
+            mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
+            return sendJSON(res, 200, { ok: false, error: 'ដាក់កូដខុសច្រើនដងពេក កូដចាស់លែងប្រើបាន សូមរង់ចាំ Admin ផ្ញើកូដថ្មី' }); }
+          await mcSave();
+          return sendJSON(res, 200, { ok: false, error: 'កូដមិនត្រឹមត្រូវទេ នៅសល់ ' + (5 - r.tries) + ' ដងទៀត' });
+        }
+        if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === r.name.toLowerCase()))
+          return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូម Sign in ឬដូរឈ្មោះ' });
+        const now = Date.now();
+        const token = crypto.randomBytes(32).toString('hex');
+        data.users[r.user_id] = { id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, dob: r.dob || '',
+          country: r.country || 'Cambodia', countryCode: r.countryCode || 'KH', city: '', avatar: '', bio: '', interests: [],
+          tokenHash: mcHash(token), tokenHashes: [mcHash(token)], friends: [], requestsIn: [], requestsOut: [],
+          liveCoins: 500, liveDiamonds: 0, ownedFrames: [], frameGrants: {}, frameFreeClaimed: [], framePrev: '',
+          avatarFrame: 'free3d', frameBeforeFree: '', heartsReceived: 0, giftsReceivedTotal: 0, giftsSentTotal: 0,
+          liveMinutes: 0, messagesSent: 0, lastSeen: now, createdAt: now, verifiedAt: now, pwSalt: r.pwSalt, pwHash: r.pwHash };
+        const me = data.users[r.user_id];
+        try {
+          if (r.deviceId) me.deviceIdHash = mcHash(r.deviceId);
+          me.registerIpHash = mcHash(mcIp()); me.activeDays = [];
+          const inviter = r.inviteCode ? Object.values(data.users).find((u) => u && u.id !== me.id && String(u.code || '').toUpperCase() === r.inviteCode) : null;
+          if (inviter) {
+            me.invitedBy = inviter.id; me.invitedByCode = inviter.code;
+            const sameDevice = !!(r.deviceId && inviter.deviceIdHash && inviter.deviceIdHash === mcHash(r.deviceId));
+            const sameIp = !!(inviter.lastIp && inviter.lastIp === mcIp());
+            if (!mcInviteRefs(data).some((x) => x && x.inviteeId === me.id))
+              mcInviteRefs(data).push({ id: 'inv_' + crypto.randomBytes(6).toString('hex'), inviterId: inviter.id, inviteeId: me.id, code: inviter.code, at: now,
+                status: (sameDevice || sameIp) ? 'blocked' : 'pending',
+                reason: sameDevice ? 'ឧបករណ៍តែមួយ (same device)' : sameIp ? 'IP តែមួយ (same IP)' : '', creditedAt: 0 });
+          }
+        } catch (e) {}
+        Object.assign(me, { lastIp: mcIp(), loginCount: 1 }, mcDevice());
+        r.status = 'Completed'; r.completed_at = now; r.codeHash = ''; r.codePlain = ''; r.codeExpiresAt = 0;
+        mcLoginLog(data, { ok: true, kind: 'admin-verify', userId: me.id, name: me.name });
+        mcAudit(data, 'verify-completed', me.name + ' (' + me.code + ')');
+        mcInviteActivity(data, me);
+        await mcSave();
+        mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
+        return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), status: 'Completed' });
+      }
+      if (req.method === 'GET' && urlPath === '/api/movchat/admin/verify-requests') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        if (mcVerifySweep()) await mcSave();
+        const list = data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent'))
+          .sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map(mcVerifyPub);
+        return sendJSON(res, 200, { ok: true, count: mcVerifyPendingCount(), requests: list });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-send') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 16 * 1024);
+        if (mcVerifySweep()) await mcSave();
+        const r = data.verifyRequests.find((x) => x && x.id === String((body && body.requestId) || ''));
+        if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
+        if (r.status !== 'Pending' && r.status !== 'CodeSent')
+          return sendJSON(res, 200, { ok: false, error: 'សំណើនេះ ' + r.status + ' ហើយ ផ្ញើកូដមិនបានទេ', request: mcVerifyPub(r) });
+        const code = String(crypto.randomInt(100000, 1000000));
+        r.codeHash = mcHash(r.id + ':' + code); r.codePlain = code;
+        r.codeSentAt = Date.now(); r.codeExpiresAt = Date.now() + 15 * 60 * 1000; r.tries = 0; r.status = 'CodeSent';
+        mcAudit(data, 'verify-code-sent', r.name + ' (' + r.userCode + ')');
+        await mcSave();
+        /* Bell red dot -> user's Web App, instantly over WebSocket.
+           The code itself is NOT in this frame; the app fetches it
+           via /verify/status with its request secret. */
+        mcVerifyPush('user:' + r.id, { type: 'verify-code-sent', request_id: r.id });
+        mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
+        return sendJSON(res, 200, { ok: true, request: mcVerifyPub(r), count: mcVerifyPendingCount() });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/admin/verify-reject') {
+        const a = await adminKeyOk(req);
+        if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
+        const body = await readJSONBody(req, 16 * 1024);
+        const r = data.verifyRequests.find((x) => x && x.id === String((body && body.requestId) || ''));
+        if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
+        if (r.status === 'Completed') return sendJSON(res, 200, { ok: false, error: 'គណនីនេះ Completed ហើយ បដិសេធមិនបានទេ' });
+        r.status = 'Rejected'; r.codeHash = ''; r.codePlain = ''; r.codeExpiresAt = 0;
+        mcAudit(data, 'verify-rejected', r.name + ' (' + r.userCode + ')');
+        await mcSave();
+        mcVerifyPush('user:' + r.id, { type: 'verify-rejected', request_id: r.id });
+        mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
+        return sendJSON(res, 200, { ok: true, request: mcVerifyPub(r), count: mcVerifyPendingCount() });
+      }
+
       /* ---- Call provider config (Oun 2026-12-21) ----
          Default = own WebRTC (peer-to-peer, STUN + TURN from /ice),
          which works today with no paid key. Agora / Twilio Video are
@@ -12980,6 +13161,7 @@ async function apiRoute(req, res, urlPath) {
           premiumActive: users.filter((u) => u.premium).length,
           storageActive: users.filter((u) => u.storageActive).length,
           pendingOrders: orders.filter((o) => o.status === 'pending').length,
+          pendingVerify: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && r.status === 'Pending').length,
           pendingWithdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).filter((w) => w && w.status === 'pending').length,
           pendingInviteWithdrawals: mcInviteWds(data).filter((w) => w && w.status === 'pending').length,
           inviteTotal: mcInviteRefs(data).length, inviteCredited: mcInviteRefs(data).filter((r) => r && r.status === 'credited').length,
@@ -12992,7 +13174,7 @@ async function apiRoute(req, res, urlPath) {
           storageUsedBytes: files.reduce((a2, f) => a2 + (Number(f && f.size) || 0), 0),
           storageQuotaBytes: users.reduce((a2, u) => a2 + (u.storageQuotaBytes || 0), 0),
         };
-        return sendJSON(res, 200, { ok: true, now, stats, users, orders, withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
+        return sendJSON(res, 200, { ok: true, now, stats, users, orders, verifyRequests: (Array.isArray(data.verifyRequests) ? data.verifyRequests : []).filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map((r) => ({ request_id: r.id, user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, codeSentAt: r.codeSentAt || 0, expires_at: r.expires_at || 0 })), withdrawals: (Array.isArray(data.withdrawals) ? data.withdrawals : []).slice().reverse(), inviteWithdrawals: mcInviteWds(data).slice().reverse(), shield: mcShield(data), settings: mcSettingsPub(data), ringtones: (data.ringtones || []).map((r) => Object.assign(mcRingPub(r), { ownerId: r.ownerId || '', ownerName: r.ownerId && data.users[r.ownerId] ? data.users[r.ownerId].name : '' })), ringtoneDefaults: { incoming: mcSt.ringtoneDefaultIn, outgoing: mcSt.ringtoneDefaultOut } });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/user-action') {
         const a = await adminKeyOk(req);
@@ -24936,6 +25118,70 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
     res.end(data);
   });
+});
+
+
+/* ---- Admin Bell Verification WebSocket (Oun 2026-12-21) ----
+   Minimal RFC6455 server (no dependency): pushes bell events to
+   the Admin Panel (role=admin, Admin Key in query, checked against
+   the real key) and to a pending user's Web App
+   (role=user&requestId=vr_..., unguessable id; frames carry NO
+   code — the app fetches the code over REST with its secret).
+   REST polling on both sides is the fallback if WS drops. */
+const __mcVerifyWs = globalThis.__mcVerifyWs || (globalThis.__mcVerifyWs = { admins: new Set(), users: new Map() });
+function __mcWsSend(sock, obj) {
+  try {
+    const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+    let head;
+    if (payload.length < 126) { head = Buffer.from([0x81, payload.length]); }
+    else if (payload.length < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(payload.length, 2); }
+    else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeUInt32BE(0, 2); head.writeUInt32BE(payload.length, 6); }
+    sock.write(Buffer.concat([head, payload]));
+  } catch (e) {}
+}
+globalThis.__mcVerifyPush = (kind, payload) => {
+  try {
+    if (kind === 'admin') { for (const s of __mcVerifyWs.admins) __mcWsSend(s, payload); return; }
+    if (String(kind).startsWith('user:')) {
+      const set = __mcVerifyWs.users.get(String(kind).slice(5));
+      if (set) for (const s of set) __mcWsSend(s, payload);
+    }
+  } catch (e) {}
+};
+server.on('upgrade', async (req, socket) => {
+  try {
+    const u = new URL(req.url, 'http://localhost');
+    if (u.pathname !== '/api/movchat/verify-ws') { socket.destroy(); return; }
+    const role = u.searchParams.get('role') || '';
+    if (role === 'admin') {
+      const k = await currentAdminKey();
+      if (!k || u.searchParams.get('key') !== k) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+    } else if (role === 'user') {
+      if (!/^vr_[0-9a-f]{24}$/.test(u.searchParams.get('requestId') || '')) { socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.destroy(); return; }
+    } else { socket.destroy(); return; }
+    const wsKey = String(req.headers['sec-websocket-key'] || '');
+    if (!wsKey) { socket.destroy(); return; }
+    const accept = crypto.createHash('sha1').update(wsKey + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+    socket.setNoDelay(true);
+    const requestId = u.searchParams.get('requestId') || '';
+    if (role === 'admin') __mcVerifyWs.admins.add(socket);
+    else { if (!__mcVerifyWs.users.has(requestId)) __mcVerifyWs.users.set(requestId, new Set()); __mcVerifyWs.users.get(requestId).add(socket); }
+    __mcWsSend(socket, { type: 'hello', role });
+    const ping = setInterval(() => { try { socket.write(Buffer.from([0x89, 0])); } catch (e) {} }, 25000);
+    const cleanup = () => { clearInterval(ping); __mcVerifyWs.admins.delete(socket);
+      const set = __mcVerifyWs.users.get(requestId); if (set) { set.delete(socket); if (!set.size) __mcVerifyWs.users.delete(requestId); } };
+    socket.on('data', (buf) => {
+      try {
+        if (!buf || !buf.length) return;
+        const op = buf[0] & 0x0f;
+        if (op === 0x8) { try { socket.write(Buffer.from([0x88, 0])); } catch (e) {} socket.end(); cleanup(); }
+        else if (op === 0x9) { try { socket.write(Buffer.from([0x8a, 0])); } catch (e) {} }
+      } catch (e) {}
+    });
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+  } catch (e) { try { socket.destroy(); } catch (e2) {} }
 });
 
 // Plan-expiry sweep: when a bought package reaches its expiry date, notify
