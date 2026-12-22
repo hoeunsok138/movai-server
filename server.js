@@ -11156,15 +11156,15 @@ async function apiRoute(req, res, urlPath) {
          instead of stacking sessions until the cap evicts a live one
          (a root cause of being signed out). Cap raised 12 -> 30. */
       const dh = deviceId ? mcHash(String(deviceId).slice(0, 80)) : '';
+      /* PERMANENT sessions (Oun 2026-12-22): never replace same-device
+         token, never cap/evict, never expire. Only manual Log out /
+         explicit device revoke / admin ban removes a session. */
       let hashes = mcTokenHashes(u).filter((x) => x !== h);
-      if (dh) { const stale = mcSessions(u).filter((x) => x.deviceHash === dh).map((x) => x.h);
-        hashes = hashes.filter((x) => !stale.includes(x)); }
-      hashes.push(h); if (hashes.length > 100) hashes = hashes.slice(-100);
+      hashes.push(h);
       u.tokenHashes = hashes; u.tokenHash = h;
       const ua = String((req.headers && req.headers['user-agent']) || '');
-      u.sessions = mcSessions(u).filter((x) => x.h !== h && u.tokenHashes.includes(x.h) && !(dh && x.deviceHash === dh));
+      u.sessions = mcSessions(u).filter((x) => x.h !== h && u.tokenHashes.includes(x.h));
       u.sessions.push({ sid: 'ds_' + crypto.randomBytes(6).toString('hex'), h, deviceHash: dh, device: deviceFromUA(ua), model: modelFromUA(ua) || '', ip: getClientIp(req) || '', createdAt: Date.now(), lastSeen: Date.now() });
-      if (u.sessions.length > 100) u.sessions = u.sessions.slice(-100);
       if (deviceId) mcTrustDevice(u, deviceId); };
     const mcRevokeTokens = (u) => { if (!u) return; u.tokenHashes = []; u.sessions = []; u.tokenHash = mcHash(crypto.randomBytes(32).toString('hex')); };
 
