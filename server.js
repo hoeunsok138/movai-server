@@ -10934,7 +10934,7 @@ async function apiRoute(req, res, urlPath) {
     };
     const _helloCache={len:-1,map:null};
     const mcHelloCounts=(data,myId)=>{if(_helloCache.len!==data.messages.length){const map={};for(const m of data.messages){if(m&&m.from){(map[m.from]=map[m.from]||{});map[m.from][m.to]=(map[m.from][m.to]||0)+1}}_helloCache.len=data.messages.length;_helloCache.map=map}return (_helloCache.map&&_helloCache.map[myId])||{}};
-    const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); return run; };
+    const mcSave = () => { const run = mcState.queue.then(() => saveKvDoc('movchat', mcState.data, 'movchat.json')); mcState.queue = run.catch(() => {}); try { if (globalThis.__mcSyncNotify) globalThis.__mcSyncNotify(); } catch (e) {} return run; };
     const mcHash = (t) => crypto.createHash('sha256').update(String(t || '')).digest('hex');
     /* Owner account above all (Oun 2026-12-20: his account, Lv above
        everyone, everything above everyone). Display privilege only:
@@ -26146,6 +26146,18 @@ const server = http.createServer((req, res) => {
    code — the app fetches the code over REST with its secret).
    REST polling on both sides is the fallback if WS drops. */
 const __mcVerifyWs = globalThis.__mcVerifyWs || (globalThis.__mcVerifyWs = { admins: new Set(), users: new Map() });
+/* Full-refactor sync WebSocket (Oun 2026-12-22): persistent connection is
+   the primary sync; any movchat save broadcasts one debounced {type:'sync'}
+   and clients fetch state once. Polling remains only as fallback when the
+   socket is closed. Call signaling/media paths are untouched. */
+const __mcSyncWs = globalThis.__mcSyncWs || (globalThis.__mcSyncWs = { byUser: new Map(), timer: null });
+globalThis.__mcSyncNotify = () => {
+  if (__mcSyncWs.timer) return;
+  __mcSyncWs.timer = setTimeout(() => {
+    __mcSyncWs.timer = null;
+    for (const set of __mcSyncWs.byUser.values()) for (const sock of set) __mcWsSend(sock, { type: 'sync', at: Date.now() });
+  }, 250);
+};
 function __mcWsSend(sock, obj) {
   try {
     const payload = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -26168,8 +26180,22 @@ globalThis.__mcVerifyPush = (kind, payload) => {
 server.on('upgrade', async (req, socket) => {
   try {
     const u = new URL(req.url, 'http://localhost');
-    if (u.pathname !== '/api/movchat/verify-ws') { socket.destroy(); return; }
-    const role = u.searchParams.get('role') || '';
+    const isSync = u.pathname === '/api/movchat/sync-ws';
+    if (u.pathname !== '/api/movchat/verify-ws' && !isSync) { socket.destroy(); return; }
+    const role = isSync ? 'sync' : (u.searchParams.get('role') || '');
+    let syncUserId = '';
+    if (isSync) {
+      const id = String(u.searchParams.get('id') || '');
+      const token = String(u.searchParams.get('token') || '');
+      const st = globalThis.__movchat;
+      const data = (st && st.data) ? st.data : await loadKvDoc('movchat', { users: {}, messages: [] });
+      const usr = data && data.users ? data.users[id] : null;
+      const hash = crypto.createHash('sha256').update(token).digest('hex');
+      const hashes = usr ? [...(Array.isArray(usr.tokenHashes) ? usr.tokenHashes : []), usr.tokenHash].filter(Boolean) : [];
+      if (!usr || !token || !hashes.includes(hash)) { socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return; }
+      syncUserId = id;
+      if (st) { if (!st.presence) st.presence = {}; st.presence[id] = Date.now(); }
+    }
     if (role === 'admin') {
       // One-time 30s ticket only (issued to a Google Admin session).
       // No Admin Key and no long session token in the WebSocket URL.
@@ -26188,17 +26214,24 @@ server.on('upgrade', async (req, socket) => {
     socket.setNoDelay(true);
     const requestId = u.searchParams.get('requestId') || '';
     if (role === 'admin') __mcVerifyWs.admins.add(socket);
+    else if (role === 'sync') { if (!__mcSyncWs.byUser.has(syncUserId)) __mcSyncWs.byUser.set(syncUserId, new Set()); __mcSyncWs.byUser.get(syncUserId).add(socket); }
     else { if (!__mcVerifyWs.users.has(requestId)) __mcVerifyWs.users.set(requestId, new Set()); __mcVerifyWs.users.get(requestId).add(socket); }
     __mcWsSend(socket, { type: 'hello', role });
     const ping = setInterval(() => { try { socket.write(Buffer.from([0x89, 0])); } catch (e) {} }, 25000);
     const cleanup = () => { clearInterval(ping); __mcVerifyWs.admins.delete(socket);
-      const set = __mcVerifyWs.users.get(requestId); if (set) { set.delete(socket); if (!set.size) __mcVerifyWs.users.delete(requestId); } };
+      const set = __mcVerifyWs.users.get(requestId); if (set) { set.delete(socket); if (!set.size) __mcVerifyWs.users.delete(requestId); }
+      const sset = __mcSyncWs.byUser.get(syncUserId); if (sset) { sset.delete(socket); if (!sset.size) __mcSyncWs.byUser.delete(syncUserId); } };
     socket.on('data', (buf) => {
       try {
         if (!buf || !buf.length) return;
         const op = buf[0] & 0x0f;
         if (op === 0x8) { try { socket.write(Buffer.from([0x88, 0])); } catch (e) {} socket.end(); cleanup(); }
         else if (op === 0x9) { try { socket.write(Buffer.from([0x8a, 0])); } catch (e) {} }
+        else if (op === 0x1 && role === 'sync') {
+          /* client heartbeat over the socket replaces the 60s REST heartbeat */
+          const st = globalThis.__movchat; if (st) { if (!st.presence) st.presence = {}; st.presence[syncUserId] = Date.now(); const usr = st.data && st.data.users ? st.data.users[syncUserId] : null; if (usr) usr.lastSeen = Date.now(); }
+          __mcWsSend(socket, { type: 'pong', at: Date.now() });
+        }
       } catch (e) {}
     });
     socket.on('close', cleanup);
