@@ -12101,7 +12101,7 @@ async function apiRoute(req, res, urlPath) {
         const today = mcDay();
         data.stories = data.stories.filter((s) => s && Date.now() - s.at < 24 * 3600 * 1000);
         const _myGids = new Set(mcGroups(data).filter((g) => mcInGroup(g, me.id)).map((g) => g.id));
-        const msgs = data.messages.filter((m) => m && (m.from === me.id || m.to === me.id || (m.groupId && _myGids.has(m.groupId)))).slice(-600).map(mcMsgOut);
+        const msgs = data.messages.filter((m) => m && !(Array.isArray(m.hiddenBy) && m.hiddenBy.includes(me.id)) && (m.from === me.id || m.to === me.id || (m.groupId && _myGids.has(m.groupId)))).slice(-600).map(mcMsgOut);
         const stories = data.stories.map((s) => {
           const views = Array.isArray(s.views) ? s.views : [];
           const likes = Array.isArray(s.likes) ? s.likes : [];
@@ -12516,7 +12516,7 @@ async function apiRoute(req, res, urlPath) {
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (grp ? x.groupId === grp.id : ((x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)))); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
         const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
-        mcPushMsg(data, me, other, typeof grp !== 'undefined' ? grp : null, msg);
+        mcPushMsg(data, me, other, fgrp, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, message: msg });
@@ -12571,10 +12571,35 @@ async function apiRoute(req, res, urlPath) {
         const mid = String((body && body.messageId) || '');
         const idx = data.messages.findIndex((m) => m && m.id === mid);
         if (idx < 0) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
-        if (data.messages[idx].from !== me.id) return sendJSON(res, 200, { ok: false, error: 'លុបបានតែសាររបស់ខ្លួនឯងទេ' });
+        const dm = data.messages[idx];
+        if (body && body.scope === 'me') { if (!Array.isArray(dm.hiddenBy)) dm.hiddenBy = []; if (!dm.hiddenBy.includes(me.id)) dm.hiddenBy.push(me.id); me.lastSeen = Date.now(); await mcSave(); return sendJSON(res, 200, { ok: true, scope: 'me' }); }
+        if (dm.from !== me.id) return sendJSON(res, 200, { ok: false, error: 'លុបទាំងអស់គ្នាបានតែសាររបស់ខ្លួនឯងទេ' });
         data.messages.splice(idx, 1);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/edit-message') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
+        if (!m || m.from !== me.id) return sendJSON(res, 200, { ok: false, error: 'កែបានតែសាររបស់ខ្លួនឯងទេ' });
+        if (m.kind !== 'text') return sendJSON(res, 200, { ok: false, error: 'កែបានតែសារអក្សរទេ' });
+        const text = mcClean(body.text, 4000);
+        if (!text) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរសារជាមុនសិន' });
+        m.text = text; m.editedAt = Date.now();
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, message: m });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/pin-message') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
+        const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
+        if (!m || (m.from !== me.id && m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
+        m.pinned = !m.pinned; m.pinnedAt = m.pinned ? Date.now() : 0; m.pinnedBy = m.pinned ? me.id : '';
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, pinned: !!m.pinned });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/react') {
         const body = await readJSONBody(req, 64 * 1024);
@@ -12582,7 +12607,7 @@ async function apiRoute(req, res, urlPath) {
         if (!me) return sendJSON(res, 200, { ok: false, error: 'គណនីមិនត្រឹមត្រូវទេ' });
         const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
         if (!m || (m.from !== me.id && m.to !== me.id && !(m.groupId && mcInGroup(mcGroupById(data, m.groupId), me.id)))) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
-        const emoji = ['❤️','👍','😂','😮','😢','🙏'].includes(body.emoji) ? body.emoji : '❤️';
+        const emoji = ['😁','❤️','👍','👎','🔥','🥰','👏','😂','😮','😢','🙏','😍','🎉'].includes(body.emoji) ? body.emoji : '❤️';
         if (!Array.isArray(m.reactions)) m.reactions = [];
         const ix = m.reactions.findIndex((r) => r && r.userId === me.id);
         if (ix >= 0 && m.reactions[ix].emoji === emoji) m.reactions.splice(ix, 1);
@@ -12594,13 +12619,15 @@ async function apiRoute(req, res, urlPath) {
       if (req.method === 'POST' && urlPath === '/api/movchat/forward') {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
-        const other = data.users[String((body && body.to) || '')];
+        const fgrp = body && body.groupId ? mcGroupById(data, body.groupId) : null;
+        if (body && body.groupId && (!me || !fgrp || !mcInGroup(fgrp, me.id))) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញទេ' });
+        const other = fgrp ? { id: fgrp.id, name: fgrp.name } : data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
         const src = data.messages.find((x) => x && x.id === String((body && body.messageId) || '') && (x.from === me.id || x.to === me.id || (x.groupId && mcInGroup(mcGroupById(data, x.groupId), me.id))));
         if (!src) return sendJSON(res, 200, { ok: false, error: 'រកសារមិនឃើញទេ' });
-        const isFriend = (me.friends || []).includes(other.id) && (other.friends || []).includes(me.id);
+        const isFriend = fgrp ? true : ((me.friends || []).includes(other.id) && (other.friends || []).includes(me.id));
         if (!isFriend) return sendJSON(res, 200, { ok: false, error: 'Forward បានតែទៅមិត្តភក្តិទេ' });
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, kind: src.kind, text: src.text || '', url: src.url || '', name: src.name || '', size: src.size || 0, mime: src.mime || '', lat: src.lat != null ? src.lat : null, lng: src.lng != null ? src.lng : null, code: src.code || '', dur: src.dur || 0, at: Date.now(), read: false, listened: false, reactions: [], replyTo: null, forwarded: true };
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: fgrp ? fgrp.id : '', kind: src.kind, text: src.text || '', url: src.url || '', name: src.name || '', size: src.size || 0, mime: src.mime || '', lat: src.lat != null ? src.lat : null, lng: src.lng != null ? src.lng : null, code: src.code || '', dur: src.dur || 0, at: Date.now(), read: false, listened: false, reactions: [], replyTo: null, forwarded: true };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
         mcPushMsg(data, me, other, typeof grp !== 'undefined' ? grp : null, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
