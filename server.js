@@ -12240,7 +12240,7 @@ async function apiRoute(req, res, urlPath) {
           /* Oun 2026-12-22: frames 1-3 Free 7 days, frames 4-9 Verify/package 30 days; expiry auto-removes (mcPub hides expired). */
           if (_n >= 1 && _n <= 9 && (_n <= 3 || mcVerified(me) || mcPremium(me) || mcIsOwner(me))) { me.ringFrame = _n; me.ringFrameUntil = Date.now() + (_n <= 3 ? 7 : 30) * 86400000; }
           else if (_n === 0) { me.ringFrame = 0; me.ringFrameUntil = 0; } }
-        if (body.themeColor !== undefined) me.themeColor = ['violet','cyan','pink','green','sunset'].includes(body.themeColor) ? body.themeColor : 'violet';
+        if (body.themeColor !== undefined) me.themeColor = ['classic-light','soft-blue','lavender-pastel','midnight-dark','fresh-mint','warm-sunset','ocean-cyan','holographic-light','cosmic-indigo','champagne-gold','violet','cyan','pink','green','sunset'].includes(body.themeColor) ? body.themeColor : 'classic-light';
         if (!me.defaultChatBg || typeof me.defaultChatBg !== 'object') me.defaultChatBg = { style: 0, blur: 0, image: '' };
         if (body.clearDefaultChatBg) me.defaultChatBg = { style: 0, blur: 0, image: '' };
         if (body.defaultChatBgStyle !== undefined) me.defaultChatBg.style = Math.min(15, Math.max(0, Math.floor(Number(body.defaultChatBgStyle) || 0)));
