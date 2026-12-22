@@ -10960,7 +10960,7 @@ async function apiRoute(req, res, urlPath) {
        iPhone+Android. Applied on upload AND on serve (old messages). */
     const mcPlayableAudioUrl=(url)=>{const u=String(url||'');if(!/res\.cloudinary\.com\//.test(u)||!/\.webm($|\?)/i.test(u)&&!/\.ogg($|\?)/i.test(u)&&!/\.opus($|\?)/i.test(u)&&!/\.amr($|\?)/i.test(u)&&!/\.3gp($|\?)/i.test(u))return u;if(u.includes('/video/upload/'))return u.replace('/video/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');if(u.includes('/raw/upload/'))return u.replace('/raw/upload/','/video/upload/f_mp3/').replace(/\.(webm|ogg|opus|amr|3gp)(\?|$)/i,'.mp3$2');return u};
     const mcMsgOut=(m)=>{if(!m||m.kind!=='voice'||!m.url)return m;const u2=mcPlayableAudioUrl(m.url);return u2===m.url?m:Object.assign({},m,{url:u2,mime:'audio/mpeg'})};
-    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', avatarChoice: (u.avatarChoice===0||u.avatarChoice)?u.avatarChoice:'', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), verified: mcVerified(u), verifiedUntil: mcIsOwner(u) ? 4102444800000 : (mcVerified(u) ? Number(u.verifiedUntil) : 0), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
+    const mcPub = (u) => u ? { id: u.id, code: u.code, name: u.name, gender: u.gender, age: u.age, country: u.locationVisibility === 'private' ? '' : (u.country || ''), countryCode: u.locationVisibility === 'private' ? '' : (u.countryCode || ''), city: u.locationVisibility === 'private' ? '' : (u.city || ''), phone: u.phoneVisibility === 'public' ? (u.phone || '') : '', avatar: u.avatar || '', avatarChoice: (u.avatarChoice===0||u.avatarChoice)?u.avatarChoice:'', bio: u.bio || '', interests: mcInterests(u.interests), isNew: mcIsNew(u), newUntil: Number(u.createdAt)?Number(u.createdAt)+3*86400000:0, lastSeen: mcLastSeen(u), online: Date.now()-mcLastSeen(u)<90000, createdAt: u.createdAt || 0, hasPassword: !!u.pwHash, owner: mcIsOwner(u), verified: mcVerified(u), verifiedUntil: mcIsOwner(u) ? 4102444800000 : (mcVerified(u) ? Number(u.verifiedUntil) : 0), premium: mcPremium(u), premiumUntil: mcIsOwner(u) ? 4102444800000 : (mcPremium(u) ? Number(u.premiumUntil) : 0), premiumTheme: mcPremium(u) ? (u.premiumTheme || 'default') : 'default', avatarEffect: ['glow','spin','sparkle','pulse','gold','float','none'].includes(u.avatarEffect) ? u.avatarEffect : 'sparkle', avatarFrame: mcFrameOf(u), profileColor: u.profileColor||'', callColor: u.callColor||'', onlineColor: u.onlineColor||'', ringFrame: Number(u.ringFrame)||0, level: mcLevelInfo(u).level, levelMax: mcLevelInfo(u).level>=150, frameExpiry: mcFrameExpiryOf(u, mcFrameOf(u)), liveRoomId: (mcLiveOf(u.id)||{}).roomId || '', liveRole: (mcLiveOf(u.id)||{}).role || '' } : null;
 
     /* MovChat Cards wallet (Oun 2026-12-20 Bigo economy): buy 45 cards=$1,
        gift 1 unit=1 card any quantity, received cards sell 65=$0.50.
@@ -12235,10 +12235,14 @@ async function apiRoute(req, res, urlPath) {
         }
         /* Settings (Oun 2026-12-21): appearance colour + default chat
            background (8 styles / own upload / blur / delete). */
+        for (const _k of ['profileColor','callColor','onlineColor']) if (body[_k] !== undefined) me[_k] = /^#[0-9a-f]{6}$/i.test(String(body[_k])) ? String(body[_k]).toLowerCase() : '';
+        if (body.ringFrame !== undefined) { const _n = Math.floor(Number(body.ringFrame) || 0);
+          if (_n >= 1 && _n <= 9 && (_n <= 3 || mcVerified(me) || mcPremium(me) || mcIsOwner(me))) me.ringFrame = _n;
+          else if (_n === 0) me.ringFrame = 0; }
         if (body.themeColor !== undefined) me.themeColor = ['violet','cyan','pink','green','sunset'].includes(body.themeColor) ? body.themeColor : 'violet';
         if (!me.defaultChatBg || typeof me.defaultChatBg !== 'object') me.defaultChatBg = { style: 0, blur: 0, image: '' };
         if (body.clearDefaultChatBg) me.defaultChatBg = { style: 0, blur: 0, image: '' };
-        if (body.defaultChatBgStyle !== undefined) me.defaultChatBg.style = Math.min(7, Math.max(0, Math.floor(Number(body.defaultChatBgStyle) || 0)));
+        if (body.defaultChatBgStyle !== undefined) me.defaultChatBg.style = Math.min(15, Math.max(0, Math.floor(Number(body.defaultChatBgStyle) || 0)));
         if (body.defaultChatBgBlur !== undefined) me.defaultChatBg.blur = Math.min(20, Math.max(0, Math.round(Number(body.defaultChatBgBlur) || 0)));
         if (body.defaultChatBgImage !== undefined && !body.defaultChatBgData) { const di = String(body.defaultChatBgImage || ''); me.defaultChatBg.image = /^https:\/\/res\.cloudinary\.com\//.test(di) ? di : ''; }
         const dbgB64 = String(body.defaultChatBgData || '').replace(/\s/g, '');
@@ -12553,7 +12557,7 @@ async function apiRoute(req, res, urlPath) {
           if (!stored || !stored.url) return sendJSON(res, 200, { ok: false, error: 'ផ្ទុករូបផ្ទៃក្រោយមិនបានទេ សូមព្យាយាមម្ដងទៀត' });
           image = stored.url;
         } else if (image && !/^https:\/\/res\.cloudinary\.com\//.test(image)) image = cur.image || '';
-        const style = Math.min(7, Math.max(0, Math.floor(Number(body && body.style) || 0)));
+        const style = Math.min(15, Math.max(0, Math.floor(Number(body && body.style) || 0)));
         const blur = Math.min(20, Math.max(0, Math.round(Number(body && body.blur) || 0)));
         data.chatBgs[key] = { style, blur, image, by: me.id, at: Date.now() };
         me.lastSeen = Date.now(); await mcSave();
