@@ -11453,7 +11453,7 @@ async function apiRoute(req, res, urlPath) {
       } catch (e) {}
       const mcSt = mcSettings(data);
       if (mcSt.maintenance && !urlPath.startsWith('/api/movchat/admin/') &&
-          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config', '/api/movchat/verify/register', '/api/movchat/verify/login', '/api/movchat/verify/status', '/api/movchat/verify/verify'].includes(urlPath)) {
+          !['/api/movchat/state', '/api/movchat/heartbeat', '/api/movchat/login', '/api/movchat/otp/send', '/api/movchat/otp/verify', '/api/movchat/otp/register', '/api/movchat/otp/status', '/api/movchat/call-config', '/api/movchat/verify/register', '/api/movchat/verify/login', '/api/movchat/verify/status', '/api/movchat/verify/verify', '/api/movchat/verify/resend'].includes(urlPath)) {
         return sendJSON(res, 200, { ok: false, maintenance: true, error: '🛠️ ' + mcSt.maintenanceMsg });
       }
 
@@ -11654,7 +11654,7 @@ async function apiRoute(req, res, urlPath) {
         return { uid, ucode };
       };
       const mcVerifyPub = (r) => r ? { request_id: r.id, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, name: r.name, gender: r.gender, age: r.age, country: r.country || '', status: r.status, created_at: r.created_at, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeSentAt: r.codeSentAt || 0, codeExpiresAt: r.codeExpiresAt || 0, expires_at: r.expires_at || 0 } : null;
-      const mcVerifyPendingCount = () => data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent')).length;
+      const mcVerifyPendingCount = () => data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent' || r.status === 'CodeExpired')).length;
       const mcVerifySendCode = (r, now) => {
         const code = String(crypto.randomInt(100000, 1000000));
         r.codeHash = mcHash(r.id + ':' + code); r.codePlain = code;
@@ -11678,24 +11678,14 @@ async function apiRoute(req, res, urlPath) {
           }
         } catch (e) {}
       };
-      const mcVerifyRotate = (r, now) => {
-        if (r.kind === 'login') {
-          /* Sign In: account already exists — its ID/code must stay
-             (friends/messages point at it). Only a NEW 6-digit code
-             is auto-sent after another 5-10 seconds. */
-          r.generation = (Number(r.generation) || 1) + 1;
-          r.status = 'Pending'; r.codeHash = ''; r.codePlain = ''; r.codeSentAt = 0; r.codeExpiresAt = 0; r.tries = 0;
-          r.autoSendAt = now + mcVerifyDelay(); r.expires_at = r.autoSendAt + MC_VERIFY_CODE_TTL_MS;
-          mcAudit(data, 'verify-login-expired-new-code', r.name + ' (' + r.userCode + ') gen ' + r.generation);
-          return;
-        }
-        const oldCode = r.userCode;
-        const next = mcVerifyAllocId(r);
-        r.user_id = next.uid; r.userCode = next.ucode;
-        r.generation = (Number(r.generation) || 1) + 1;
-        r.status = 'Pending'; r.codeHash = ''; r.codePlain = ''; r.codeSentAt = 0; r.codeExpiresAt = 0; r.tries = 0;
-        r.autoSendAt = now + mcVerifyDelay(); r.expires_at = r.autoSendAt + MC_VERIFY_CODE_TTL_MS;
-        mcAudit(data, 'verify-expired-new-id', r.name + ' ' + oldCode + ' -> ' + r.userCode + ' gen ' + r.generation);
+      /* Oun 2026-12-22: timer hits 0 -> code expires and STOPS.
+         No auto resend, no new ID/code rotation. The request stays
+         CodeExpired with red expired text on the phone until the
+         user taps the manual Resend button (or Admin sends). */
+      const mcVerifyExpire = (r, now, reason) => {
+        r.status = 'CodeExpired'; r.codeHash = ''; r.codePlain = '';
+        r.autoSendAt = 0; r.codeExpiresAt = 0; r.expires_at = 0; r.expiredAt = now;
+        mcAudit(data, 'verify-code-expired', r.name + ' (' + r.userCode + ') gen ' + (Number(r.generation) || 1) + (reason ? ' ' + reason : ''));
       };
       let mcVerifyProcessRef = null;
       const mcVerifySchedule = (r) => {
@@ -11722,8 +11712,8 @@ async function apiRoute(req, res, urlPath) {
             const cap = Number(r.codeSentAt || now) + MC_VERIFY_CODE_TTL_MS;
             if (!r.codeExpiresAt || r.codeExpiresAt > cap) { r.codeExpiresAt = cap; r.expires_at = cap; changed = true; }
             if (now >= r.codeExpiresAt) {
-              mcVerifyRotate(r, now); changed = true;
-              pushes.push(['user:' + r.id, { type: 'verify-expired-new-id', request_id: r.id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt }]);
+              mcVerifyExpire(r, now); changed = true;
+              pushes.push(['user:' + r.id, { type: 'verify-code-expired', request_id: r.id, code: r.userCode, generation: r.generation }]);
               pushes.push(['admin', { type: 'verify-count', count: mcVerifyPendingCount() }]);
             }
           } else if (!r.autoSendAt) {
@@ -11768,6 +11758,9 @@ async function apiRoute(req, res, urlPath) {
         await mcVerifyProcess();
         if (Object.values(data.users).some((u) => String(u.name || '').trim().toLowerCase() === name.toLowerCase()))
           return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះមានគេប្រើហើយ សូម Sign in ឬដូរឈ្មោះ' });
+        for (const old of data.verifyRequests) {
+          if (old && old.status === 'CodeExpired' && String(old.name || '').trim().toLowerCase() === name.toLowerCase()) old.status = 'Expired';
+        }
         if (data.verifyRequests.some((r) => r && (r.status === 'Pending' || r.status === 'CodeSent') && String(r.name || '').trim().toLowerCase() === name.toLowerCase()))
           return sendJSON(res, 200, { ok: false, error: 'ឈ្មោះនេះកំពុងរង់ចាំ Admin ផ្ទៀងផ្ទាត់ សូមរង់ចាំ ឬដូរឈ្មោះផ្សេង' });
         /* Unique User ID allocated NOW, account activated on verify */
@@ -11819,7 +11812,7 @@ async function apiRoute(req, res, urlPath) {
         /* A fresh Sign In supersedes any older pending login code
            for this account, so only the newest code can work. */
         for (const old of data.verifyRequests) {
-          if (old && old.kind === 'login' && old.user_id === me.id && (old.status === 'Pending' || old.status === 'CodeSent')) {
+          if (old && old.kind === 'login' && old.user_id === me.id && (old.status === 'Pending' || old.status === 'CodeSent' || old.status === 'CodeExpired')) {
             old.status = 'Expired'; old.codeHash = ''; old.codePlain = ''; old.codeExpiresAt = 0;
           }
         }
@@ -11863,8 +11856,8 @@ async function apiRoute(req, res, urlPath) {
         const beforeGen = beforeReq ? (Number(beforeReq.generation) || 1) : 0;
         await mcVerifyProcess();
         const r = mcVerifyBySecret(body);
-        if (r && beforeGen && (Number(r.generation) || 1) !== beforeGen)
-          return sendJSON(res, 200, { ok: false, expired: true, rotated: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt || 0, serverNow: Date.now(), error: r.kind === 'login' ? 'កូដផុតកំណត់ 60 វិនាទីហើយ កូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' : 'កូដផុតកំណត់ 60 វិនាទីហើយ ID និងកូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' });
+        if (r && r.status === 'CodeExpired')
+          return sendJSON(res, 200, { ok: false, expired: true, codeExpired: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: Number(r.generation) || 1, serverNow: Date.now(), error: 'កូដផុតកំណត់ហើយ សូមចុចផ្ញើកូដម្ដងទៀត 🔔' });
         if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
         if (r.status === 'Completed') return sendJSON(res, 200, { ok: false, completed: true, error: r.kind === 'login' ? 'ចូលរួចហើយ សូម Sign In ម្ដងទៀត' : 'គណនីនេះផ្ទៀងផ្ទាត់ហើយ សូម Sign In' });
         if (r.status === 'Expired' || r.status === 'Rejected') return sendJSON(res, 200, { ok: false, expired: true, error: r.kind === 'login' ? 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូម Sign In ម្ដងទៀត' : 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូមចុះឈ្មោះម្ដងទៀត' });
@@ -11875,10 +11868,10 @@ async function apiRoute(req, res, urlPath) {
         const want = Buffer.from(String(r.codeHash || ''));
         if (given.length !== want.length || !crypto.timingSafeEqual(given, want)) {
           r.tries = (Number(r.tries) || 0) + 1;
-          if (r.tries >= 5) { mcVerifyRotate(r, Date.now()); await mcSave(); mcVerifySchedule(r);
-            mcVerifyPush('user:' + r.id, { type: 'verify-expired-new-id', request_id: r.id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt });
+          if (r.tries >= 5) { mcVerifyExpire(r, Date.now(), 'too-many-tries'); await mcSave();
+            mcVerifyPush('user:' + r.id, { type: 'verify-code-expired', request_id: r.id, code: r.userCode, generation: r.generation });
             mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
-            return sendJSON(res, 200, { ok: false, expired: true, rotated: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt, serverNow: Date.now(), error: r.kind === 'login' ? 'ដាក់កូដខុសច្រើនដងពេក កូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' : 'ដាក់កូដខុសច្រើនដងពេក ID និងកូដថ្មីកំពុងផ្ញើស្វ័យប្រវត្តិ សូមរង់ចាំកណ្តឹង 🔔' }); }
+            return sendJSON(res, 200, { ok: false, expired: true, codeExpired: true, status: r.status, user_id: r.user_id, code: r.userCode, generation: Number(r.generation) || 1, serverNow: Date.now(), error: 'ដាក់កូដខុសច្រើនដងពេក កូដផុតកំណត់ហើយ សូមចុចផ្ញើកូដម្ដងទៀត 🔔' }); }
           await mcSave();
           return sendJSON(res, 200, { ok: false, error: 'កូដមិនត្រឹមត្រូវទេ នៅសល់ ' + (5 - r.tries) + ' ដងទៀត' });
         }
@@ -11936,6 +11929,30 @@ async function apiRoute(req, res, urlPath) {
         mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
         return sendJSON(res, 200, { ok: true, id: me.id, token, me: mcPub(me), status: 'Completed' });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/verify/resend') {
+        /* Manual Resend ONLY (Oun 2026-12-22): after the 60s timer
+           hits 0 nothing is auto-sent. The user taps Resend, then a
+           new code is sent after the same irregular 10-17s. */
+        if (!mcRate('verify-resend:' + mcIp(), 20, 3600000)) return sendJSON(res, 200, { ok: false, error: 'ផ្ញើកូដម្ដងទៀតច្រើនពេក សូមរង់ចាំបន្តិច', rateLimited: true });
+        const body = await readJSONBody(req, 64 * 1024);
+        const r0 = mcVerifyBySecret(body);
+        if (r0 && body && body.pushSubscription) { const ps = mcCleanPushSub(body.pushSubscription); if (ps) r0.pushSub = ps; }
+        await mcVerifyProcess();
+        const r = mcVerifyBySecret(body);
+        if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
+        if (r.status === 'Pending' || r.status === 'CodeSent')
+          return sendJSON(res, 200, { ok: true, status: r.status, kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, generation: Number(r.generation) || 1, autoSendAt: r.autoSendAt || 0, codeExpiresAt: r.codeExpiresAt || 0, serverNow: Date.now() });
+        if (r.status !== 'CodeExpired')
+          return sendJSON(res, 200, { ok: false, expired: true, error: r.kind === 'login' ? 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូម Sign In ម្ដងទៀត' : 'សំណើនេះផុតកំណត់/ត្រូវបានបដិសេធ សូមចុះឈ្មោះម្ដងទៀត' });
+        const now = Date.now();
+        r.generation = (Number(r.generation) || 1) + 1;
+        r.status = 'Pending'; r.codeHash = ''; r.codePlain = ''; r.codeSentAt = 0; r.codeExpiresAt = 0; r.tries = 0; r.expiredAt = 0;
+        r.autoSendAt = now + mcVerifyDelay(); r.expires_at = r.autoSendAt + MC_VERIFY_CODE_TTL_MS;
+        mcAudit(data, 'verify-manual-resend', r.name + ' (' + r.userCode + ') gen ' + r.generation);
+        await mcSave(); mcVerifySchedule(r);
+        mcVerifyPush('admin', { type: 'verify-count', count: mcVerifyPendingCount() });
+        return sendJSON(res, 200, { ok: true, status: 'Pending', kind: r.kind || 'register', user_id: r.user_id, code: r.userCode, generation: r.generation, autoSendAt: r.autoSendAt, codeTtlSeconds: 60, serverNow: Date.now(), expires_at: r.expires_at });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/admin/ws-ticket') {
         const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 401, { ok: false, error: a.error });
@@ -11947,7 +11964,7 @@ async function apiRoute(req, res, urlPath) {
         const a = await movchatAdminOk(req, data, mcAuth, mcIsOwner);
         if (!a.ok) return sendJSON(res, 200, { ok: false, error: a.error });
         await mcVerifyProcess();
-        const list = data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent'))
+        const list = data.verifyRequests.filter((r) => r && (r.status === 'Pending' || r.status === 'CodeSent' || r.status === 'CodeExpired'))
           .sort((x, y) => Number(y.created_at) - Number(x.created_at)).slice(0, 200).map(mcVerifyPub);
         return sendJSON(res, 200, { ok: true, count: mcVerifyPendingCount(), requests: list });
       }
@@ -11958,7 +11975,7 @@ async function apiRoute(req, res, urlPath) {
         await mcVerifyProcess();
         const r = data.verifyRequests.find((x) => x && x.id === String((body && body.requestId) || ''));
         if (!r) return sendJSON(res, 200, { ok: false, error: 'រកសំណើផ្ទៀងផ្ទាត់មិនឃើញទេ' });
-        if (r.status !== 'Pending' && r.status !== 'CodeSent')
+        if (r.status !== 'Pending' && r.status !== 'CodeSent' && r.status !== 'CodeExpired')
           return sendJSON(res, 200, { ok: false, error: 'សំណើនេះ ' + r.status + ' ហើយ ផ្ញើកូដមិនបានទេ', request: mcVerifyPub(r) });
         /* Manual endpoint kept only as an API fallback; normal flow
            is automatic and Admin never needs to tap it. */
