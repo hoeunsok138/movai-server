@@ -12516,7 +12516,7 @@ async function apiRoute(req, res, urlPath) {
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (grp ? x.groupId === grp.id : ((x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)))); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
         const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
-        mcPushMsg(data, me, other, fgrp, msg);
+        mcPushMsg(data, me, other, grp, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, message: msg });
