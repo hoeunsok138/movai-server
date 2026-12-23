@@ -13555,6 +13555,59 @@ async function apiRoute(req, res, urlPath) {
         await mcSave();
         return sendJSON(res, 200, { ok: true, configured: true, sfu: mcSfuPub(data) });
       }
+
+      /* Live Video room (Oun 2026-12-23): like a video call, but a room —
+         host creates, invites friends, everyone joins and talks face to
+         face. Media via existing LiveKit SFU (special server), tokens
+         minted here with mcLiveKitToken; no keys ever leave the server. */
+      if (req.method === 'POST' && urlPath.startsWith('/api/movchat/live-video/')) {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false, error: 'សូម Sign In ម្តងទៀត' });
+        if (!Array.isArray(data.liveVideoRooms)) data.liveVideoRooms = [];
+        data.liveVideoRooms = data.liveVideoRooms.filter((r) => r && !r.endedAt && Date.now() - (Number(r.createdAt) || 0) < 12 * 3600 * 1000).slice(-200);
+        const cfg = mcSfuCfg(data);
+        const configured = !!(cfg.url && cfg.apiKey && cfg.apiSecret);
+        const act = urlPath.slice('/api/movchat/live-video/'.length);
+        const roomPub = (r) => ({ id: r.id, hostId: r.hostId, hostName: (data.users[r.hostId] || {}).name || '', title: r.title || '', invited: r.invited || [], createdAt: r.createdAt });
+        const tokenFor = (r) => configured ? { url: cfg.url, token: mcLiveKitToken(cfg, 'movchet-live-' + r.id, me.id, me.name, true) } : {};
+        if (act === 'create') {
+          if (!configured) return sendJSON(res, 200, { ok: false, configured: false, error: 'SFU មិនទាន់រៀបចំទេ' });
+          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex'), hostId: me.id, title: mcClean(body.title, 80), invited: [], createdAt: Date.now(), endedAt: 0 };
+          data.liveVideoRooms.push(r); me.lastSeen = Date.now(); await mcSave();
+          return sendJSON(res, 200, Object.assign({ ok: true, configured: true, room: roomPub(r) }, tokenFor(r)));
+        }
+        const r = data.liveVideoRooms.find((x) => x.id === String((body && body.roomId) || ''));
+        if (!r) return sendJSON(res, 200, { ok: false, configured, error: 'បន្ទប់ឡាយនេះចប់ហើយ' });
+        const isHost = r.hostId === me.id;
+        const isInvited = isHost || (r.invited || []).includes(me.id);
+        if (act === 'join') {
+          if (!configured) return sendJSON(res, 200, { ok: false, configured: false, error: 'SFU មិនទាន់រៀបចំទេ' });
+          if (!isInvited) return sendJSON(res, 200, { ok: false, configured: true, error: 'អ្នកមិនត្រូវបានអញ្ជើញចូលបន្ទប់នេះទេ' });
+          me.lastSeen = Date.now();
+          return sendJSON(res, 200, Object.assign({ ok: true, configured: true, room: roomPub(r) }, tokenFor(r)));
+        }
+        if (act === 'invite') {
+          if (!isInvited) return sendJSON(res, 200, { ok: false, error: 'អ្នកមិននៅក្នុងបន្ទប់នេះទេ' });
+          const other = data.users[String((body && body.to) || '')];
+          if (!other || other.id === me.id || other.banned) return sendJSON(res, 200, { ok: false, error: 'រកមិត្តមិនឃើញទេ' });
+          if (!r.invited.includes(other.id)) r.invited.push(other.id);
+          const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: '', kind: 'liveinvite', roomId: r.id, text: '🔴 ' + me.name + ' អញ្ជើញចូលឡាយវីដេអូ', url: '', name: '', size: 0, mime: '', lat: null, lng: null, code: '', dur: 0, at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo: null };
+          data.messages.push(msg);
+          if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
+          me.lastSeen = Date.now(); await mcSave();
+          try { mcPushSend(data, other.id, { title: '🔴 MovChet Live', body: me.name + ' អញ្ជើញចូលឡាយវីដេអូ · ចុចចូលនិយាយលេង', url: '/movchat-app.html', tag: 'live-' + r.id, ttl: 3600, urgency: 'high' }); } catch (e) {}
+          try { if (globalThis.__mcSyncNotifyUser) globalThis.__mcSyncNotifyUser(other.id, { type: 'live-invite', roomId: r.id, from: me.id }); } catch (e) {}
+          return sendJSON(res, 200, { ok: true, room: roomPub(r), message: msg });
+        }
+        if (act === 'end') {
+          if (!isHost) return sendJSON(res, 200, { ok: false, error: 'ម្ចាស់បន្ទប់ទើបបិទបាន' });
+          r.endedAt = Date.now(); await mcSave();
+          return sendJSON(res, 200, { ok: true });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាពឡាយមិនត្រឹមត្រូវទេ' });
+      }
+
       if (req.method === 'POST' && urlPath === '/api/movchat/live/sfu-token') {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
