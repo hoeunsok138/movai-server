@@ -12548,6 +12548,38 @@ async function apiRoute(req, res, urlPath) {
         await mcSave();
         return sendJSON(res, 200, { ok: true, locAt: me.locAt, locationVisibility: me.locationVisibility === 'private' ? 'private' : 'public' });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/ip-location') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        const ip = mcIp();
+        const cache = globalThis.__mcIpLoc || (globalThis.__mcIpLoc = new Map());
+        let g = ip ? cache.get(ip) : null;
+        if (!g || Date.now() - g.at > 3600000) {
+          g = null;
+          const urls = ip ? ['https://ipapi.co/' + encodeURIComponent(ip) + '/json/', 'https://ipwho.is/' + encodeURIComponent(ip)] : [];
+          for (const u of urls) {
+            try {
+              const r = await fetch(u, { signal: AbortSignal.timeout(3500) });
+              const j = r.ok ? await r.json().catch(() => null) : null;
+              const la = Number(j && (j.latitude !== undefined ? j.latitude : j.lat));
+              const ln = Number(j && (j.longitude !== undefined ? j.longitude : j.lon));
+              if (isFinite(la) && isFinite(ln) && Math.abs(la) <= 90 && Math.abs(ln) <= 180) {
+                g = { lat: la, lng: ln, city: String((j && j.city) || '').slice(0, 80), country: String((j && (j.country_name || j.country)) || '').slice(0, 80), countryCode: String((j && (j.country_code || j.country_code)) || '').slice(0, 8), at: Date.now() };
+                break;
+              }
+            } catch (e) {}
+          }
+          if (!g) g = { lat: 11.5564, lng: 104.9282, city: 'Phnom Penh', country: 'Cambodia', countryCode: 'KH', at: Date.now(), fallback: true };
+          if (ip) cache.set(ip, g);
+        }
+        me.lat = g.lat; me.lng = g.lng; me.locAt = Date.now(); me.locSource = 'ip'; me.lastSeen = Date.now();
+        if (g.city) me.city = g.city;
+        if (g.country) me.country = g.country;
+        if (g.countryCode) me.countryCode = g.countryCode;
+        await mcSave();
+        return sendJSON(res, 200, { ok: true, lat: g.lat, lng: g.lng, city: g.city, country: g.country, approximate: true, fallback: !!g.fallback, locAt: me.locAt });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/live-location') {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
