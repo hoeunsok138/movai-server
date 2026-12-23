@@ -10952,7 +10952,7 @@ async function apiRoute(req, res, urlPath) {
     /* Live sign next to name (Oun 2026-12-20): hosting/seated in a Live
        room right now -> liveRoomId+liveRole in mcPub so every name in
        the app shows a small LIVE badge; cleared on leave/end/prune. */
-    const mcLiveOf=(uid)=>{const L=globalThis.__movchatLive;if(!L||!uid)return null;const now=Date.now();for(const r of Object.values(L.rooms||{})){const m=r.members&&r.members[uid];if(!m||m.bot)continue;if(now-(Number(m.lastSeen)||0)>25000)continue;const role=r.hostId===uid?'host':(Array.isArray(r.seats)&&r.seats.includes(uid)?'seat':'');if(role)return{roomId:r.id,role}}return null};
+    const mcLiveOf=(uid)=>{if(!uid)return null;const now=Date.now();try{for(const r of (data.liveVideoRooms||[])){if(!r||r.endedAt)continue;const m=r.members&&r.members[uid];if(m&&now-(Number(m.at)||0)<25000)return{roomId:r.id,role:r.hostId===uid?'host':'guest',kind:'video'}}}catch(e){}const L=globalThis.__movchatLive;if(!L)return null;for(const r of Object.values(L.rooms||{})){const m=r.members&&r.members[uid];if(!m||m.bot)continue;if(now-(Number(m.lastSeen)||0)>25000)continue;const role=r.hostId===uid?'host':(Array.isArray(r.seats)&&r.seats.includes(uid)?'seat':'');if(role)return{roomId:r.id,role}}return null};
     /* Voice playable everywhere (Oun 2026-12-20): Android records
        webm/opus (also ogg/amr/3gp) which iPhone Safari cannot play
        ('ចាក់សំឡេងមិនបានទេ'). Cloudinary stored it as resource_type
@@ -12459,6 +12459,28 @@ async function apiRoute(req, res, urlPath) {
         }
         if (act === 'join') { const c = mcGroupCalls[g.id]; if (c && !(c.joined || []).includes(me.id)) c.joined.push(me.id); return sendJSON(res, 200, { ok: true }); }
         if (act === 'decline') { const c = mcGroupCalls[g.id]; if (c && !(c.declined || []).includes(me.id)) c.declined.push(me.id); return sendJSON(res, 200, { ok: true }); }
+        if (act === 'heartbeat') {
+          if (!isInvited) return sendJSON(res, 200, { ok: false, error: 'អ្នកមិននៅក្នុងបន្ទប់នេះទេ' });
+          if (!r.members) r.members = {};
+          r.members[me.id] = { at: Date.now(), cam: body.cam !== false, mic: body.mic !== false };
+          me.lastSeen = Date.now();
+          return sendJSON(res, 200, { ok: true, room: roomPub(r), coins: mcCards(me) });
+        }
+        if (act === 'gift') {
+          if (!isInvited) return sendJSON(res, 200, { ok: false, error: 'អ្នកមិននៅក្នុងបន្ទប់នេះទេ' });
+          const g = LV_GIFTS[String((body && body.gift) || '')];
+          if (!g) return sendJSON(res, 200, { ok: false, error: 'អំណោយមិនត្រឹមត្រូវទេ' });
+          const target = data.users[r.hostId];
+          if (!target) return sendJSON(res, 200, { ok: false, error: 'រកម្ចាស់ឡាយមិនឃើញទេ' });
+          if (mcCards(me) < g.coins) return sendJSON(res, 200, { ok: false, needCoins: true, coins: mcCards(me), error: 'កាក់មិនគ្រប់ទេ (ត្រូវ ' + g.coins.toLocaleString() + ' កាក់ = $' + (g.coins / 50) + ', មាន ' + mcCards(me).toLocaleString() + ' កាក់)' });
+          me.liveCoins = mcCards(me) - g.coins;
+          target.liveDiamonds = mcReceived(target) + g.coins;
+          target.giftsReceivedTotal = (Number(target.giftsReceivedTotal) || 0) + g.coins;
+          me.giftsSentTotal = (Number(me.giftsSentTotal) || 0) + g.coins;
+          r.giftsTotal = (Number(r.giftsTotal) || 0) + g.coins;
+          await mcSave();
+          return sendJSON(res, 200, { ok: true, gift: { icon: g.icon, name: g.name, coins: g.coins, usd: g.coins / 50 }, coins: mcCards(me), diamonds: mcReceived(me) });
+        }
         if (act === 'end') { const c = mcGroupCalls[g.id]; if (c && c.hostId === me.id) delete mcGroupCalls[g.id]; return sendJSON(res, 200, { ok: true }); }
         if (act === 'token') {
           const cfg = mcSfuCfg(data);
@@ -13569,13 +13591,14 @@ async function apiRoute(req, res, urlPath) {
         const cfg = mcSfuCfg(data);
         const configured = !!(cfg.url && cfg.apiKey && cfg.apiSecret);
         const act = urlPath.slice('/api/movchat/live-video/'.length);
-        const roomPub = (r) => ({ id: r.id, hostId: r.hostId, hostName: (data.users[r.hostId] || {}).name || '', title: r.title || '', invited: r.invited || [], createdAt: r.createdAt });
+        const LV_GIFTS = { rose: { icon: '🌹', name: 'Rose', coins: 50 }, heart: { icon: '❤️', name: 'Heart', coins: 100 }, star: { icon: '⭐', name: 'Star', coins: 250 }, crown: { icon: '👑', name: 'Crown', coins: 500 }, diamond: { icon: '💎', name: 'Diamond', coins: 1000 }, rocket: { icon: '🚀', name: 'Rocket', coins: 1500 }, castle: { icon: '🏰', name: 'Castle', coins: 2500 }, galaxy: { icon: '🌌', name: 'Galaxy', coins: 3300 } }; /* 50 coins = $1, top gift $66 (Oun 2026-12-24) */
+        const roomPub = (r) => ({ id: r.id, hostId: r.hostId, hostName: (data.users[r.hostId] || {}).name || '', title: r.title || '', invited: r.invited || [], createdAt: r.createdAt, members: Object.keys(r.members || {}).filter((uid) => Date.now() - (Number(r.members[uid].at) || 0) < 25000) });
         const tokenFor = (r) => configured ? { url: cfg.url, token: mcLiveKitToken(cfg, 'movchet-live-' + r.id, me.id, me.name, true) } : {};
         if (act === 'create') {
           if (!configured) return sendJSON(res, 200, { ok: false, configured: false, error: 'SFU មិនទាន់រៀបចំទេ' });
-          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex'), hostId: me.id, title: mcClean(body.title, 80), invited: [], createdAt: Date.now(), endedAt: 0 };
+          const r = { id: 'lv_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex'), hostId: me.id, title: mcClean(body.title, 80), invited: [], members: { [me.id]: { at: Date.now(), cam: true, mic: true } }, createdAt: Date.now(), endedAt: 0 };
           data.liveVideoRooms.push(r); me.lastSeen = Date.now(); await mcSave();
-          return sendJSON(res, 200, Object.assign({ ok: true, configured: true, room: roomPub(r) }, tokenFor(r)));
+          return sendJSON(res, 200, Object.assign({ ok: true, configured: true, room: roomPub(r), coins: mcCards(me), gifts: LV_GIFTS }, tokenFor(r)));
         }
         const r = data.liveVideoRooms.find((x) => x.id === String((body && body.roomId) || ''));
         if (!r) return sendJSON(res, 200, { ok: false, configured, error: 'បន្ទប់ឡាយនេះចប់ហើយ' });
@@ -13583,9 +13606,14 @@ async function apiRoute(req, res, urlPath) {
         const isInvited = isHost || (r.invited || []).includes(me.id);
         if (act === 'join') {
           if (!configured) return sendJSON(res, 200, { ok: false, configured: false, error: 'SFU មិនទាន់រៀបចំទេ' });
-          if (!isInvited) return sendJSON(res, 200, { ok: false, configured: true, error: 'អ្នកមិនត្រូវបានអញ្ជើញចូលបន្ទប់នេះទេ' });
-          me.lastSeen = Date.now();
-          return sendJSON(res, 200, Object.assign({ ok: true, configured: true, room: roomPub(r) }, tokenFor(r)));
+          const hostU = data.users[r.hostId];
+          const isFriend = hostU && ((hostU.friends || []).includes(me.id) || (me.friends || []).includes(r.hostId));
+          if (!isInvited && !isFriend) return sendJSON(res, 200, { ok: false, configured: true, error: 'អ្នកមិនត្រូវបានអញ្ជើញចូលបន្ទប់នេះទេ' });
+          if (!r.invited.includes(me.id) && !isHost) r.invited.push(me.id);
+          if (!r.members) r.members = {};
+          r.members[me.id] = { at: Date.now(), cam: true, mic: true };
+          me.lastSeen = Date.now(); await mcSave();
+          return sendJSON(res, 200, Object.assign({ ok: true, configured: true, room: roomPub(r), coins: mcCards(me), gifts: LV_GIFTS }, tokenFor(r)));
         }
         if (act === 'invite') {
           if (!isInvited) return sendJSON(res, 200, { ok: false, error: 'អ្នកមិននៅក្នុងបន្ទប់នេះទេ' });
