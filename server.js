@@ -12460,7 +12460,7 @@ async function apiRoute(req, res, urlPath) {
         const other = grp ? { id: grp.id, name: grp.name, friends: [me && me.id] } : data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
         const isFriend = grp ? true : ((me.friends || []).includes(other.id) && (other.friends || []).includes(me.id));
-        const kind = ['text', 'voice', 'image', 'video', 'sticker', 'music', 'file', 'location', 'contact'].includes(body.kind) ? body.kind : 'text';
+        const kind = ['text', 'voice', 'image', 'video', 'sticker', 'music', 'file', 'location', 'liveloc', 'contact'].includes(body.kind) ? body.kind : 'text';
         if (!isFriend) {
           /* Hello before friend (owner 2026-12-19): only 2 messages
              (text/image/sticker) until the other accepts Add Friend. */
@@ -12488,7 +12488,7 @@ async function apiRoute(req, res, urlPath) {
           }
         }
         let fileName = '', fileSize = 0, fileMime = '', locLat = null, locLng = null, contactCode = '';
-        if (kind === 'location') {
+        if (kind === 'location' || kind === 'liveloc') {
           locLat = Number(body.lat); locLng = Number(body.lng);
           if (!isFinite(locLat) || !isFinite(locLng) || Math.abs(locLat) > 90 || Math.abs(locLng) > 180) return sendJSON(res, 200, { ok: false, error: 'ទីតាំងមិនត្រឹមត្រូវទេ' });
         }
@@ -12531,12 +12531,25 @@ async function apiRoute(req, res, urlPath) {
         }
         let replyTo = null;
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (grp ? x.groupId === grp.id : ((x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)))); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, liveUntil: kind === 'liveloc' ? Math.min(Date.now() + 4 * 3600000, Math.max(Date.now(), Number(body.liveUntil) || Date.now() + 3600000)) : 0, liveAt: kind === 'liveloc' ? Date.now() : 0, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
         mcPushMsg(data, me, other, grp, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, message: msg });
+      }
+      if (req.method === 'POST' && urlPath === '/api/movchat/live-location') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const me = mcAuth(data, body && body.id, body && body.token);
+        if (!me) return sendJSON(res, 200, { ok: false });
+        const m = data.messages.find((x) => x && x.id === String((body && body.messageId) || ''));
+        if (!m || m.kind !== 'liveloc' || m.from !== me.id) return sendJSON(res, 200, { ok: false, error: 'រកទីតាំងផ្ទាល់មិនឃើញទេ' });
+        if (body.stop) { m.liveUntil = Date.now(); m.liveAt = Date.now(); }
+        else { const la = Number(body.lat), ln = Number(body.lng);
+          if (!isFinite(la) || !isFinite(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) return sendJSON(res, 200, { ok: false, error: 'ទីតាំងមិនត្រឹមត្រូវទេ' });
+          m.lat = la; m.lng = ln; m.liveAt = Date.now(); if (Number(m.liveUntil) < Date.now()) m.liveUntil = Date.now() + 3600000; }
+        me.lastSeen = Date.now(); await mcSave();
+        return sendJSON(res, 200, { ok: true, message: m });
       }
       if (req.method === 'POST' && urlPath === '/api/movchat/read') {
         const body = await readJSONBody(req, 64 * 1024);
