@@ -12332,6 +12332,21 @@ async function apiRoute(req, res, urlPath) {
         me.lastSeen = Date.now(); await mcSave();
         return sendJSON(res, 200, { ok: true, devices: data.pushSubs[me.id].length, publicKey: mcVapid(data).publicKey });
       }
+      if (req.method === 'POST' && urlPath === '/api/movchat/push/resubscribe') {
+        const body = await readJSONBody(req, 64 * 1024);
+        const sub = mcCleanPushSub(body && body.subscription);
+        const oldEp = String((body && body.oldEndpoint) || '');
+        if (!sub || !oldEp || !data.pushSubs) return sendJSON(res, 200, { ok: false });
+        let swapped = false;
+        for (const uid of Object.keys(data.pushSubs)) {
+          if (!Array.isArray(data.pushSubs[uid])) continue;
+          const i = data.pushSubs[uid].findIndex((x) => x.endpoint === oldEp);
+          if (i >= 0) { data.pushSubs[uid][i] = Object.assign({}, data.pushSubs[uid][i], sub, { at: Date.now() }); swapped = true; }
+          else data.pushSubs[uid] = data.pushSubs[uid].filter((x) => x.endpoint !== sub.endpoint);
+        }
+        if (swapped) await mcSave();
+        return sendJSON(res, 200, { ok: swapped });
+      }
       if (req.method === 'POST' && urlPath === '/api/movchat/push/unsubscribe') {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
@@ -12459,6 +12474,9 @@ async function apiRoute(req, res, urlPath) {
         if (body && body.groupId && (!me || !grp || !mcInGroup(grp, me.id))) return sendJSON(res, 200, { ok: false, error: 'រកក្រុមមិនឃើញ ឬអ្នកមិននៅក្នុងក្រុមនេះទេ' });
         const other = grp ? { id: grp.id, name: grp.name, friends: [me && me.id] } : data.users[String((body && body.to) || '')];
         if (!me || !other) return sendJSON(res, 200, { ok: false, error: 'រកអ្នកប្រើមិនឃើញទេ' });
+        const clientId = mcClean(body && body.clientId, 60);
+        if (clientId) { const dup = data.messages.find((m) => m && m.from === me.id && m.clientId === clientId);
+          if (dup) return sendJSON(res, 200, { ok: true, message: dup, deduped: true }); }
         const isFriend = grp ? true : ((me.friends || []).includes(other.id) && (other.friends || []).includes(me.id));
         const kind = ['text', 'voice', 'image', 'video', 'sticker', 'music', 'file', 'location', 'liveloc', 'contact'].includes(body.kind) ? body.kind : 'text';
         if (!isFriend) {
@@ -12531,7 +12549,7 @@ async function apiRoute(req, res, urlPath) {
         }
         let replyTo = null;
         if (body.replyTo) { const rm = data.messages.find((x) => x && x.id === String(body.replyTo) && (grp ? x.groupId === grp.id : ((x.from === me.id || x.to === me.id) && (x.from === other.id || x.to === other.id)))); if (rm) replyTo = { id: rm.id, from: rm.from, kind: rm.kind, text: mcClean(rm.text, 160), name: mcClean(rm.name, 80) }; }
-        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, liveUntil: kind === 'liveloc' ? Math.min(Date.now() + 4 * 3600000, Math.max(Date.now(), Number(body.liveUntil) || Date.now() + 3600000)) : 0, liveAt: kind === 'liveloc' ? Date.now() : 0, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
+        const msg = { id: 'mm_' + Date.now().toString(36) + crypto.randomBytes(4).toString('hex'), clientId, from: me.id, to: other.id, groupId: grp ? grp.id : '', kind, text: ['voice', 'image', 'video', 'music', 'file'].includes(kind) ? mcClean(body.caption, 500) : text, url, name: fileName, size: fileSize, mime: fileMime, lat: locLat, lng: locLng, liveUntil: kind === 'liveloc' ? Math.min(Date.now() + 4 * 3600000, Math.max(Date.now(), Number(body.liveUntil) || Date.now() + 3600000)) : 0, liveAt: kind === 'liveloc' ? Date.now() : 0, code: contactCode, dur: Math.min(3600, Math.max(0, Number(body.dur) || 0)), at: Date.now(), read: false, readBy: [me.id], listened: false, listenedBy: [], reactions: [], replyTo };
         data.messages.push(msg); me.messagesSent = (Number(me.messagesSent) || 0) + 1;
         mcPushMsg(data, me, other, grp, msg);
         if (data.messages.length > 20000) data.messages = data.messages.slice(-20000);
@@ -13333,6 +13351,10 @@ async function apiRoute(req, res, urlPath) {
             await mcSave();
           }
         }
+        try { if (globalThis.__mcSyncNotifyUser) globalThis.__mcSyncNotifyUser(other.id, { type: 'call', callId, sigType: type, at: Date.now() }); } catch (e) {}
+        if (['end','reject','busy'].includes(type)) { const inv0 = mcCalls.signals.find((x) => x && x.callId === callId && x.type === 'invite');
+          const answered0 = mcCalls.signals.some((x) => x && x.callId === callId && x.type === 'answer');
+          if (inv0 && !answered0 && inv0.from === me.id) mcPushSend(data, other.id, { title: me.name, body: 'ខលបានបញ្ចប់', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 60, urgency: 'high', kind: 'call-end', callId }); }
         if (type === 'invite' && !mcCalls.signals.some((y) => y && y.callId === callId && y.type === 'invite' && y.seq < sig.seq)) mcPushSend(data, other.id, { title: me.name + (sig.kind === 'video' ? ' 🎥' : ' 📞'), body: sig.kind === 'video' ? 'កំពុងខលវីដេអូមកអ្នក · 1:35 — ចុចទទួល' : 'កំពុងខលមកអ្នក · 1:35 — ចុចទទួល', url: '/movchat-app.html?chat=' + encodeURIComponent(me.id), tag: 'movchat-call-' + callId, ttl: 95, urgency: 'high', kind: 'call', callKind: sig.kind === 'video' ? 'video' : 'voice', callId, icon: (me.avatar && /^https:\/\//.test(me.avatar)) ? me.avatar : '' });
         me.lastSeen = Date.now();
         return sendJSON(res, 200, { ok: true, seq: sig.seq, calleeOnline: Date.now() - mcLastSeen(other) < 90000, calleeLastSeen: mcLastSeen(other) });
@@ -26240,6 +26262,10 @@ function __mcWsSend(sock, obj) {
     sock.write(Buffer.concat([head, payload]));
   } catch (e) {}
 }
+globalThis.__mcSyncNotifyUser = (userId, obj) => {
+  try { const set = __mcSyncWs.byUser.get(String(userId || ''));
+    if (set) for (const sock of set) __mcWsSend(sock, obj || { type: 'sync', at: Date.now() }); } catch (e) {}
+};
 globalThis.__mcVerifyPush = (kind, payload) => {
   try {
     if (kind === 'admin') { for (const s of __mcVerifyWs.admins) __mcWsSend(s, payload); return; }
