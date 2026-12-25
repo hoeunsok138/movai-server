@@ -15896,7 +15896,7 @@ async function apiRoute(req, res, urlPath) {
     const arr = (Array.isArray(h[email]) ? h[email] : []).filter((it) => { const k = histKey(it); return k && !tombs.history[k]; }).filter(sellIsSongItem);
     const songs = arr.slice(0, 300).map((it) => {
       const url = typeof it.url === 'string' ? it.url.trim() : (typeof it.src === 'string' ? it.src.trim() : '');
-      const ts = numOr(it.ts, 0);
+      const ts = numOr(it.ts, 0) || Date.parse(it.createdAt || it.date || '') || 0;
       return {
         id: typeof it.id === 'string' ? it.id : '',
         title: typeof it.title === 'string' ? it.title.trim().slice(0, 200) : '',
@@ -36896,11 +36896,11 @@ async function apiRoute(req, res, urlPath) {
         const url = (typeof it.url === 'string' ? it.url.trim() : (typeof it.src === 'string' ? it.src.trim() : ''));
         if (!url || seen.has(url)) continue; seen.add(url);
         const ts = numOr(it.ts, 0);
-        songs.push({ id: typeof it.id === 'string' ? it.id : url, title: (typeof it.title === 'string' && it.title.trim()) ? it.title.trim().slice(0,200) : 'MovAi', name: 'បងមូវ', url: url.slice(0,2000), cover: typeof it.cover === 'string' ? it.cover.trim().slice(0,2000) : (typeof it.image === 'string' ? it.image.trim().slice(0,2000) : ''), style: typeof it.style === 'string' ? it.style.trim().slice(0,300) : '', duration: numOr(it.duration,0), ts, createdAt: typeof it.createdAt === 'string' ? it.createdAt : (ts ? new Date(ts).toISOString() : '') });
+        songs.push({ id: typeof it.id === 'string' ? it.id : url, title: (typeof it.title === 'string' && it.title.trim()) ? it.title.trim().slice(0,200) : 'MovAi', name: 'បងមូវ', url: url.slice(0,2000), cover: typeof it.cover === 'string' ? it.cover.trim().slice(0,2000) : (typeof it.image === 'string' ? it.image.trim().slice(0,2000) : ''), style: [it.style,it.genre,it.tags].filter(v=>typeof v==='string').join(' ').trim().slice(0,300), duration: numOr(it.duration,0), ts, createdAt: typeof it.createdAt === 'string' ? it.createdAt : (ts ? new Date(ts).toISOString() : '') });
       }
     }
     songs.sort((a,b)=>(b.ts||0)-(a.ts||0));
-    return sendJSON(res, 200, { ok: true, total: songs.length, songs });
+    return sendJSON(res, 200, { ok: true, total: songs.length, latestTs: songs.length ? (songs[0].ts||0) : 0, generatedAt: new Date().toISOString(), songs });
   }
   // POST /api/public/like — PUBLIC. {postId} (or {id}). v2.2.48:
   // INCREMENT-ONLY (owner 15:06, like YouTube views): every call = +1,
