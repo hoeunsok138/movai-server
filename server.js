@@ -36881,6 +36881,27 @@ async function apiRoute(req, res, urlPath) {
     try { maybeSweepBrokenPosts(); } catch (e) {}
     return sendJSON(res, 200, { ok: true, posts: out, deletedIds, deletedUrls });
   }
+  // GET /api/public/pandy-music — PUBLIC. Owner order 2026-12-25:
+  // ALL of Oun's own AI songs he created on MovAi (history_items under
+  // his own accounts) collected for the PANDY Music channel. Only his
+  // accounts, only song items with an audio URL, deduped by URL.
+  if (req.method === 'GET' && urlPath === '/api/public/pandy-music') {
+    const OWNERS = ['hoeunsok138@gmail.com','sokhoeun7788@gmail.com','sokhoeun356@gmail.com'];
+    const h = await loadHistory();
+    const tombs = await loadDeletedItems();
+    const seen = new Set(); const songs = [];
+    for (const email of OWNERS) {
+      const arr = (Array.isArray(h[email]) ? h[email] : []).filter((it) => { const k = histKey(it); return k && !tombs.history[k]; }).filter(sellIsSongItem);
+      for (const it of arr) {
+        const url = (typeof it.url === 'string' ? it.url.trim() : (typeof it.src === 'string' ? it.src.trim() : ''));
+        if (!url || seen.has(url)) continue; seen.add(url);
+        const ts = numOr(it.ts, 0);
+        songs.push({ id: typeof it.id === 'string' ? it.id : url, title: (typeof it.title === 'string' && it.title.trim()) ? it.title.trim().slice(0,200) : 'MovAi', name: 'បងមូវ', url: url.slice(0,2000), cover: typeof it.cover === 'string' ? it.cover.trim().slice(0,2000) : (typeof it.image === 'string' ? it.image.trim().slice(0,2000) : ''), style: typeof it.style === 'string' ? it.style.trim().slice(0,300) : '', duration: numOr(it.duration,0), ts, createdAt: typeof it.createdAt === 'string' ? it.createdAt : (ts ? new Date(ts).toISOString() : '') });
+      }
+    }
+    songs.sort((a,b)=>(b.ts||0)-(a.ts||0));
+    return sendJSON(res, 200, { ok: true, total: songs.length, songs });
+  }
   // POST /api/public/like — PUBLIC. {postId} (or {id}). v2.2.48:
   // INCREMENT-ONLY (owner 15:06, like YouTube views): every call = +1,
   // tapping again = +1 more, NO toggle-off, NO decrement, NEVER down.
