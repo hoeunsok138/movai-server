@@ -83,7 +83,7 @@ function sendJSON(res, code, obj, opts) {
     // CORS: the MovAi website and the MovAi Admin app are separate origins.
     // Without these headers the browser blocks every API call (preflight).
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-MovChet-API-Key, X-MovChat-Id';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-MovChet-API-Key, X-MovChat-Id';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
   }
   /* Speed (Oun): gzip large JSON (MovChat state poll) on weak 4G */
@@ -36880,6 +36880,37 @@ async function apiRoute(req, res, urlPath) {
     // Fire-and-forget broken-post check (throttled inside).
     try { maybeSweepBrokenPosts(); } catch (e) {}
     return sendJSON(res, 200, { ok: true, posts: out, deletedIds, deletedUrls });
+  }
+
+  // PANDY Channel owner API proxy (Oun 2026-12-26): external AI posts a
+  // video into PANDY Channel under the owner account with a server-
+  // generated API key (never the account password). Public endpoint is
+  // this Render server; the PANDY Worker/D1 stays behind the scenes.
+  //   GET  /api/pandy-channel/me     (X-API-Key) connection/login test
+  //   POST /api/pandy-channel/videos (X-API-Key) post a video
+  //   GET  /api/pandy-channel/videos public channel video list
+  if (urlPath === '/api/pandy-channel/me' || urlPath === '/api/pandy-channel/videos') {
+    (async () => {
+      try {
+        const target = 'https://pandy-api.hoeunsok138.workers.dev/channel/' + (urlPath.endsWith('/me') ? 'me' : 'videos');
+        const headers = { 'Content-Type': 'application/json' };
+        if (req.headers['x-api-key']) headers['X-API-Key'] = String(req.headers['x-api-key']);
+        if (req.headers.authorization) headers.Authorization = String(req.headers.authorization);
+        let bodyText;
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          const chunks = []; let total = 0;
+          for await (const chunk of req) { total += chunk.length; if (total > 64 * 1024) return sendJSON(res, 413, { ok: false, error: 'body too large' }); chunks.push(chunk); }
+          bodyText = Buffer.concat(chunks).toString('utf8');
+        }
+        const r = await fetch(target, { method: req.method, headers, body: bodyText, signal: AbortSignal.timeout(30000) });
+        const text = await r.text();
+        let data; try { data = JSON.parse(text); } catch (e) { data = { ok: false, error: 'PANDY Channel API upstream error' }; }
+        return sendJSON(res, r.status, data);
+      } catch (e) {
+        return sendJSON(res, 502, { ok: false, error: 'PANDY Channel API unreachable, please retry' });
+      }
+    })();
+    return;
   }
   // GET /api/public/pandy-music/artwork/<genre>.jpg — PUBLIC. Lock Screen
   // artwork (Oun 2026-12-25): iOS Now Playing ignores data-URI/WebP artwork,
