@@ -37021,6 +37021,31 @@ async function apiRoute(req, res, urlPath) {
     res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=604800', 'Access-Control-Allow-Origin': '*' });
     return res.end(buf);
   }
+  // POST /api/pandy-music/post — OWNER ONLY (Oun 2026-12-26): a song the
+  // owner created in PANDY AI Agent (Suno or Magic series) can be posted
+  // into PANDY Music by the owner only; other users have no such place.
+  // Verified by the PANDY session token; adds the song to the owner
+  // history the Music list reads, deduped by URL.
+  if (req.method === 'POST' && urlPath === '/api/pandy-music/post') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      const id = await pandyResolveAiIdentity(req);
+      if (!id || id.error) return sendJSON(res, 401, { ok: false, error: (id && id.error) || 'សូមចូលគណនីម្ចាស់ PANDY សិន' });
+      if (!id.isOwner) return sendJSON(res, 403, { ok: false, error: 'មានតែម្ចាស់ PANDY ទេដែលផុសចូល Music បាន' });
+      const url = typeof body.url === 'string' ? body.url.trim().slice(0, 2000) : '';
+      if (!/^https:\/\//i.test(url)) return sendJSON(res, 400, { ok: false, error: 'លីង់បទចម្រៀងមិនត្រឹមត្រូវទេ' });
+      const h = await loadHistory();
+      const email = PANDY_OWNER_MOVAI_EMAIL;
+      if (!Array.isArray(h[email])) h[email] = [];
+      const exists = h[email].some((it) => it && (it.url === url || it.src === url));
+      if (!exists) {
+        const now = Date.now();
+        h[email].unshift({ id: 'pandy-music-' + now.toString(36), mode: 'song', type: 'song', title: (typeof body.title === 'string' && body.title.trim()) ? body.title.trim().slice(0, 200) : 'PANDY AI Song', url, style: typeof body.style === 'string' ? body.style.trim().slice(0, 300) : '', ts: now, createdAt: new Date(now).toISOString(), origin: 'created' });
+        await saveHistory(h); scheduleBackup('history.json');
+      }
+      return sendJSON(res, 200, { ok: true, posted: true, already: exists });
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
   // GET /api/public/pandy-music — PUBLIC. Owner order 2026-12-25:
   // ALL of Oun's own AI songs he created on MovAi (history_items under
   // his own accounts) collected for the PANDY Music channel. Only his
