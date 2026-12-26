@@ -9736,7 +9736,10 @@ async function apiRoute(req, res, urlPath) {
                   j.downloads.forEach((d) => { if (d && typeof d.url === 'string' && d.url) songs.push({ url: d.url, title: typeof j.name === 'string' ? j.name : '' }); });
                 }
                 if (songs.length) return { status: 'done', songs };
-                return { status: 'done', songs: [], raw: j };
+                // Complete but downloads not attached yet: keep the
+                // client polling instead of 'done' with no song, which
+                // stranded PANDY Create Song until its 300s timeout.
+                return { status: 'working', providerStatus: 'saving' };
               }
               if (st === 'error') throw rotErr('Magic Hour: ' + genErrText(j, 'បង្កើតមិនបានទេ'), r.status);
               if (st === 'canceled') throw rotErr('Magic Hour: បទត្រូវបានលុបចោល', r.status);
