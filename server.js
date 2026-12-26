@@ -83,7 +83,7 @@ function sendJSON(res, code, obj, opts) {
     // CORS: the MovAi website and the MovAi Admin app are separate origins.
     // Without these headers the browser blocks every API call (preflight).
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-MovChet-API-Key, X-MovChat-Id';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-MovChet-API-Key, X-MovChat-Id, X-Pandy-Token';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
   }
   /* Speed (Oun): gzip large JSON (MovChat state poll) on weak 4G */
@@ -1303,6 +1303,63 @@ async function notifyOutOfCredit(email, kind, balance, cost) {
     const uid = u && u.id ? u.id : '—';
     await addNotification('out-of-credit', em, '⚠️ Credit អស់ · Out of credit', (u && u.name ? u.name : em) + ' · ' + em + ' · ID: ' + uid + ' — ' + (kind === 'media' ? 'Image.Video' : 'Song') + ' Credit មិនគ្រប់ (នៅសល់ ' + Math.floor(numOr(balance, 0)) + ' / ត្រូវការ ' + Math.floor(numOr(cost, 0)) + ')');
   } catch (e) {}
+}
+
+/* PANDY AI Agent identity bridge (Oun 2026-12-26): a logged-in PANDY
+   account must create from ITS OWN MovAi credits. The old client sent
+   a fabricated pandy.<name>@pandy.movai.app email for accounts without
+   Google; that account does not exist here, so image creation failed
+   with "Please sign in first" even for the logged-in owner, and song
+   deduction treated an unknown email as a free guest. Now the client
+   sends its PANDY session token, this server verifies it against the
+   PANDY Worker /me, and resolves the real MovAi account:
+   Google-linked -> that Gmail's MovAi account/credits; owner without
+   Google -> the owner's primary MovAi account; normal PANDY account
+   -> a stable account keyed by the PANDY user id (created 0/0, gift
+   rules unchanged). A forged email alone never gains credits. */
+const PANDY_WORKER_BASE = (process.env.PANDY_API_BASE || 'https://pandy-api.hoeunsok138.workers.dev').replace(/\/$/, '');
+const PANDY_OWNER_MOVAI_EMAIL = 'hoeunsok138@gmail.com';
+async function pandyResolveAiIdentity(req) {
+  const tok = String((req.headers && req.headers['x-pandy-token']) || '').trim();
+  if (!tok) return null;
+  let data = null;
+  try {
+    const r = await fetch(PANDY_WORKER_BASE + '/me', { headers: { Authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(20000) });
+    data = await r.json().catch(() => null);
+    if (!r.ok || !data || !data.ok || !data.user || !data.user.id) {
+      return { error: 'គណនី PANDY ក្នុងទូរស័ព្ទនៅមាន តែ Server session ផុតកំណត់ សូមចូលគណនីម្ដងទៀត · PANDY session expired, please sign in again', needLogin: true };
+    }
+  } catch (e) {
+    return { error: 'ភ្ជាប់ Server PANDY មិនបាន សូមព្យាយាមម្ដងទៀត · Could not verify your PANDY account, please retry' };
+  }
+  const pu = data.user;
+  let googleEmail = normEmail(pu.google_email || '');
+  if (!googleEmail) {
+    try {
+      const lr = await fetch(PANDY_WORKER_BASE + '/account/links', { headers: { Authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(20000) });
+      const lj = await lr.json().catch(() => null);
+      const gl = lj && Array.isArray(lj.links) ? lj.links.find((x) => x && x.provider === 'google') : null;
+      if (gl) googleEmail = normEmail(gl.email || '');
+    } catch (e) {}
+  }
+  const email = googleEmail || (pu.is_owner ? PANDY_OWNER_MOVAI_EMAIL
+    : 'pandy.' + crypto.createHash('sha256').update(String(pu.id)).digest('hex').slice(0, 24) + '@pandy.movai.app');
+  const users = await loadUsers();
+  let u = users[email];
+  let changed = false;
+  if (!u) {
+    const now = new Date().toISOString();
+    const takenIds = new Set(Object.values(users).map((x) => x && x.id).filter(Boolean));
+    u = { id: genUserId(takenIds), email, name: pu.google_name || pu.name || '', credits: 0, songCredits: 0, balance: 0, earnBalance: 0, giftClaimed: false, freeDlUsed: 0, freeMvUsed: 0, freeVsUsed: 0, freePostUsed: 0, freePostUsedByType: { song: 0, image: 0, video: 0, '3d': 0 }, mvLeft: 0, vsLeft: 0, plan: '', songPlan: '', createdAt: now, updatedAt: now, pandyUserId: String(pu.id), pandyUsername: String(pu.username || '') };
+    users[email] = u; changed = true;
+  } else {
+    if (u.pandyUserId !== String(pu.id)) { u.pandyUserId = String(pu.id); changed = true; }
+    if (pu.username && u.pandyUsername !== String(pu.username)) { u.pandyUsername = String(pu.username); changed = true; }
+    if (!u.name && (pu.google_name || pu.name)) { u.name = pu.google_name || pu.name; changed = true; }
+    if (changed) u.updatedAt = new Date().toISOString();
+  }
+  if (changed) { await saveUsers(users); scheduleBackup('users.json'); }
+  return { email, pandyUserId: String(pu.id), isOwner: !!pu.is_owner, googleEmail };
 }
 async function deductForGeneration(email, mediaCost, songCost, reason) {
   const em = normEmail(email);
@@ -7989,6 +8046,9 @@ async function apiRoute(req, res, urlPath) {
       }
       try {
         if (!body || typeof body.prompt !== 'string' || !body.prompt.trim()) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរ prompt ជាមុនសិន' });
+        const _pandyId = await pandyResolveAiIdentity(req);
+        if (_pandyId && _pandyId.error) return sendJSON(res, 200, { ok: false, error: _pandyId.error, needLogin: !!_pandyId.needLogin });
+        if (_pandyId) { body.email = _pandyId.email; genCtx.email = _pandyId.email; }
         const _wtGuestReq = body.brand === 'war-teacher' && body.isThumbnail === true && !normEmail(body.email);
         if (!normEmail(body.email) && !_wtGuestReq) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
         const provider = _wtGuestReq ? 'auto' : body.provider;
@@ -9147,6 +9207,9 @@ async function apiRoute(req, res, urlPath) {
       }
       try {
         if (!body || (typeof body.prompt !== 'string' && typeof body.title !== 'string' && typeof body.lyrics !== 'string' && typeof body.style !== 'string')) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរ prompt ជាមុនសិន' });
+        const _pandyId = await pandyResolveAiIdentity(req);
+        if (_pandyId && _pandyId.error) return sendJSON(res, 200, { ok: false, error: _pandyId.error, needLogin: !!_pandyId.needLogin });
+        if (_pandyId) { body.email = _pandyId.email; genCtx.email = _pandyId.email; }
         const provider = body.provider;
         const _gateErr = await genFairnessGate(normEmail(body.email), provider);
         if (_gateErr) return sendJSON(res, 200, { ok: false, error: _gateErr });
@@ -37578,7 +37641,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'OPTIONS' && urlPath.startsWith('/api/')) {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-MovChet-API-Key, X-MovChat-Id',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-MovChet-API-Key, X-MovChat-Id, X-Pandy-Token',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Access-Control-Max-Age': '86400',
     });
