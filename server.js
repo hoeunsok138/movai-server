@@ -7934,10 +7934,10 @@ async function apiRoute(req, res, urlPath) {
     if (i === -1) return null;
     return cloudUrl.slice(0, i + 14) + tr + '/' + cloudUrl.slice(i + 14);
   }
-  async function movaiWatermarkFreeImage(imageUrl) {
+  async function movaiWatermarkFreeImage(imageUrl, fast) {
     try {
       if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) return null;
-      const r = await fetch(imageUrl, { signal: AbortSignal.timeout(60000) });
+      const r = await fetch(imageUrl, { signal: AbortSignal.timeout(fast ? 15000 : 60000) });
       if (!r.ok) return null;
       const buf = Buffer.from(await r.arrayBuffer());
       if (!buf.length || buf.length > 15 * 1024 * 1024) return null;
@@ -7950,7 +7950,7 @@ async function apiRoute(req, res, urlPath) {
       // Verify the transformed URL actually serves (the account must allow
       // fetch overlays); otherwise fall back to the plain stored URL.
       try {
-        const v = await fetch(wm, { method: 'GET', headers: { Range: 'bytes=0-1023' }, signal: AbortSignal.timeout(30000) });
+        const v = await fetch(wm, { method: 'GET', headers: { Range: 'bytes=0-1023' }, signal: AbortSignal.timeout(fast ? 4000 : 30000) });
         if (!v.ok) return stored.url;
       } catch (e) { return stored.url; }
       return wm;
@@ -8103,7 +8103,7 @@ async function apiRoute(req, res, urlPath) {
         // of the requested content. English prompts pass through
         // untouched; a failed translation never blocks the image.
         if (/[^\x00-\x7F]/.test(prompt)) {
-          const _en = await translateImgPromptToEnglish(prompt);
+          const _en = body.fast === true ? await Promise.race([translateImgPromptToEnglish(prompt), new Promise((r) => setTimeout(() => r(null), 6000))]) : await translateImgPromptToEnglish(prompt);
           if (_en) prompt = _en.slice(0, 2000);
         }
         // Quality suffix (v2.1.37): make the image vivid and detailed so
@@ -8206,9 +8206,9 @@ async function apiRoute(req, res, urlPath) {
           for (const _rr of _ratios) { const _d = Math.abs(Math.log(_ar / _rr[1])); if (_d < _bd) { _bd = _d; _r = _rr[0]; } }
           return _r;
         }
-        async function _tryAgnesAuto(model, promptOverride) {
+        async function _tryAgnesAuto(model, promptOverride, externalSignal) {
           return await withProviderKeyRotation('agnes', async (k) => {
-            const r = await fetch('https://apihub.agnes-ai.com/v1/images/generations', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, prompt: promptOverride || prompt, size: '1K', ratio: _autoAgnesRatio(), n: 1 }), signal: AbortSignal.timeout(60000) });
+            const r = await fetch('https://apihub.agnes-ai.com/v1/images/generations', { method: 'POST', headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' }, body: JSON.stringify({ model, prompt: promptOverride || prompt, size: '1K', ratio: _autoAgnesRatio(), n: 1 }), signal: externalSignal ? AbortSignal.any([AbortSignal.timeout(45000), externalSignal]) : AbortSignal.timeout(60000) });
             const j = await r.json().catch(() => null);
             const url = j && j.data && (Array.isArray(j.data) ? (j.data[0] && (j.data[0].url || j.data[0].image_url)) : (j.data.url || j.data.image_url));
             if (url) return { done: true, imageUrl: url };
@@ -8277,9 +8277,39 @@ async function apiRoute(req, res, urlPath) {
             // All variations failed: fall through to Magic Hour /
             // NovAI single-image fallback below (quota still once).
           }
-          for (const _m of (_wtVarN > 1 ? [] : _autoOrder)) {
-            try { _autoOut = await _tryAgnesAuto(_m); _autoProv = 'agnes'; _autoModel = _m; break; }
-            catch (e) { _autoErr = e; if (e && e.noKey) break; }
+          if (_wtVarN <= 1 && body.fast === true) {
+            // PANDY fast path: hedge Agnes models. Start the first at
+            // once; if it is slow, start the next after 6s (then 12s)
+            // and take whichever finishes first, aborting the losers.
+            // This removes the old worst case of waiting through slow
+            // models one after another (up to 60s each).
+            const _hedge = await new Promise((resolve) => {
+              const _ctrls = _autoOrder.map(() => new AbortController());
+              let _started = 0, _failed = 0, _done = false;
+              const _finish = (v) => { if (_done) return; _done = true; _ctrls.forEach((c) => { try { c.abort(); } catch (_) {} }); resolve(v); };
+              const _start = (i) => {
+                if (_done || i >= _autoOrder.length) return;
+                _started++;
+                _tryAgnesAuto(_autoOrder[i], null, _ctrls[i].signal)
+                  .then((out) => _finish({ out, model: _autoOrder[i] }))
+                  .catch((e) => {
+                    if (_done) return;
+                    _autoErr = e; _failed++;
+                    if (e && e.noKey) { _finish(null); return; }
+                    if (_started < _autoOrder.length) _start(_started);
+                    else if (_failed >= _started) _finish(null);
+                  });
+              };
+              _start(0);
+              setTimeout(() => _start(1), 6000);
+              setTimeout(() => _start(2), 12000);
+            });
+            if (_hedge && _hedge.out) { _autoOut = _hedge.out; _autoProv = 'agnes'; _autoModel = _hedge.model; }
+          } else {
+            for (const _m of (_wtVarN > 1 ? [] : _autoOrder)) {
+              try { _autoOut = await _tryAgnesAuto(_m); _autoProv = 'agnes'; _autoModel = _m; break; }
+              catch (e) { _autoErr = e; if (e && e.noKey) break; }
+            }
           }
           if (!_autoOut) {
             const _uu = _wtGuestReq ? null : (await loadUsers())[normEmail(body.email)];
@@ -8321,7 +8351,7 @@ async function apiRoute(req, res, urlPath) {
           }
           if (_autoOut.done) {
             let _wmUrl = _autoOut.imageUrl;
-            if ((_autoProv === 'agnes' || _autoProv === 'novai') && !(body.brand === 'war-teacher' && body.isThumbnail === true)) { const _wm = await movaiWatermarkFreeImage(_autoOut.imageUrl); if (_wm) _wmUrl = _wm; }
+            if ((_autoProv === 'agnes' || _autoProv === 'novai') && !(body.brand === 'war-teacher' && body.isThumbnail === true)) { const _wm = await movaiWatermarkFreeImage(_autoOut.imageUrl, body.fast === true); if (_wm) _wmUrl = _wm; }
             return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wmUrl, provider: _autoProv, model: _autoModel, imageModel: _autoModel, imgFree: _imgFree, imageCost: _autoCost, isTest: _autoProv === 'magichour' });
           }
           return sendJSON(res, 200, { ok: true, jobId: _autoOut.jobId, provider: _autoProv, model: _autoModel, imageModel: _autoModel, imgFree: _imgFree, imageCost: _autoCost, credits: _autoCredits, songCredits: _autoSongCredits, isTest: _autoProv === 'magichour' });
@@ -8371,7 +8401,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ NovAI Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'NovAI: request failed' });
           }
-          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
+          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl, body.fast === true); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, imgFree: _imgFree });
         }
         if (provider === 'agnes') {
@@ -8410,7 +8440,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Agnes Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Agnes: request failed' });
           }
-          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
+          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl, body.fast === true); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, imgFree: _imgFree });
         }
         if (provider === 'cloudflare') {
@@ -8489,7 +8519,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ NovAI Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'NovAI: request failed' });
           }
-          if (out.status === 'done' && out.imageUrl) { const _wm3 = await movaiWatermarkFreeImage(out.imageUrl); if (_wm3) out.imageUrl = _wm3; }
+          if (out.status === 'done' && out.imageUrl) { const _wm3 = await movaiWatermarkFreeImage(out.imageUrl, body.fast === true); if (_wm3) out.imageUrl = _wm3; }
           return sendJSON(res, 200, Object.assign({ ok: true }, out));
         }
         if (provider === 'agnes') {
