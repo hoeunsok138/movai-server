@@ -7925,16 +7925,17 @@ async function apiRoute(req, res, urlPath) {
   // Cloudinary fetch-overlay at delivery time, so no image library is needed
   // on the server. If anything fails, the original URL is returned unchanged.
   const MOVAI_WATERMARK_URL = 'https://movai-78r6.onrender.com/movai-watermark.png';
-  function movaiWatermarkedUrl(cloudUrl) {
+  const PANDY_WATERMARK_URL = 'https://movai-78r6.onrender.com/pandy-watermark.svg';
+  function movaiWatermarkedUrl(cloudUrl, brand) {
     if (!cloudUrl || cloudUrl.indexOf('res.cloudinary.com/') === -1) return null;
     if (cloudUrl.indexOf('/image/upload/l_fetch:') !== -1) return cloudUrl;
-    const b64 = Buffer.from(MOVAI_WATERMARK_URL).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    const b64 = Buffer.from(brand === 'pandy' ? PANDY_WATERMARK_URL : MOVAI_WATERMARK_URL).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     const tr = 'l_fetch:' + b64 + ',w_180,g_south_east,x_20,y_20';
     const i = cloudUrl.indexOf('/image/upload/');
     if (i === -1) return null;
     return cloudUrl.slice(0, i + 14) + tr + '/' + cloudUrl.slice(i + 14);
   }
-  async function movaiWatermarkFreeImage(imageUrl, fast) {
+  async function movaiWatermarkFreeImage(imageUrl, fast, brand) {
     try {
       if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) return null;
       const r = await fetch(imageUrl, { signal: AbortSignal.timeout(fast ? 15000 : 60000) });
@@ -7945,7 +7946,7 @@ async function apiRoute(req, res, urlPath) {
       if (mime && !/^image\//.test(mime)) return null;
       const stored = await cloudinaryStoreImage('data:' + (mime || 'image/jpeg') + ';base64,' + buf.toString('base64'), 'movai/chat-wm/' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8));
       if (!stored || !stored.url) return null;
-      const wm = movaiWatermarkedUrl(stored.url);
+      const wm = movaiWatermarkedUrl(stored.url, brand);
       if (!wm) return null;
       // Verify the transformed URL actually serves (the account must allow
       // fetch overlays); otherwise fall back to the plain stored URL.
@@ -8351,7 +8352,7 @@ async function apiRoute(req, res, urlPath) {
           }
           if (_autoOut.done) {
             let _wmUrl = _autoOut.imageUrl;
-            if ((_autoProv === 'agnes' || _autoProv === 'novai') && !(body.brand === 'war-teacher' && body.isThumbnail === true)) { const _wm = await movaiWatermarkFreeImage(_autoOut.imageUrl, body.fast === true); if (_wm) _wmUrl = _wm; }
+            if ((_autoProv === 'agnes' || _autoProv === 'novai') && !(body.brand === 'war-teacher' && body.isThumbnail === true)) { const _wm = await movaiWatermarkFreeImage(_autoOut.imageUrl, body.fast === true, body.brand); if (_wm) _wmUrl = _wm; }
             return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wmUrl, provider: _autoProv, model: _autoModel, imageModel: _autoModel, imgFree: _imgFree, imageCost: _autoCost, isTest: _autoProv === 'magichour' });
           }
           return sendJSON(res, 200, { ok: true, jobId: _autoOut.jobId, provider: _autoProv, model: _autoModel, imageModel: _autoModel, imgFree: _imgFree, imageCost: _autoCost, credits: _autoCredits, songCredits: _autoSongCredits, isTest: _autoProv === 'magichour' });
@@ -8401,7 +8402,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ NovAI Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'NovAI: request failed' });
           }
-          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl, body.fast === true); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
+          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl, body.fast === true, body.brand); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, imgFree: _imgFree });
         }
         if (provider === 'agnes') {
@@ -8440,7 +8441,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Agnes Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Agnes: request failed' });
           }
-          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl, body.fast === true); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
+          if (out.done) { const _wm2 = (body.brand === 'war-teacher' && body.isThumbnail === true) ? null : await movaiWatermarkFreeImage(out.imageUrl, body.fast === true, body.brand); return sendJSON(res, 200, { ok: true, done: true, imageUrl: _wm2 || out.imageUrl, imgFree: _imgFree }); }
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, imgFree: _imgFree });
         }
         if (provider === 'cloudflare') {
@@ -8519,7 +8520,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ NovAI Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'NovAI: request failed' });
           }
-          if (out.status === 'done' && out.imageUrl) { const _wm3 = await movaiWatermarkFreeImage(out.imageUrl, body.fast === true); if (_wm3) out.imageUrl = _wm3; }
+          if (out.status === 'done' && out.imageUrl) { const _wm3 = await movaiWatermarkFreeImage(out.imageUrl, body.fast === true, body.brand); if (_wm3) out.imageUrl = _wm3; }
           return sendJSON(res, 200, Object.assign({ ok: true }, out));
         }
         if (provider === 'agnes') {
