@@ -9248,10 +9248,10 @@ async function apiRoute(req, res, urlPath) {
         if (_blkErr) return sendJSON(res, 200, { ok: false, error: _blkErr });
         const reqKey = typeof body.key === 'string' ? body.key : '';
         const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
-        const lyrics = typeof body.lyrics === 'string' ? body.lyrics.trim().slice(0, 10000) : '';
+        const lyrics = typeof body.lyrics === 'string' ? body.lyrics.trim().slice(0, 30000) : '';
         const style = typeof body.style === 'string' ? body.style.trim().slice(0, 500) : '';
         const voice = body.voice === 'male' || body.voice === 'female' ? body.voice : 'random';
-        const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 10000) : '';
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 30000) : '';
         const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 50) : 'v6';
         if (!title && !lyrics && !style && !prompt) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរ prompt ជាមុនសិន' });
         // Require a logged-in account: without an email the server cannot
@@ -9289,7 +9289,11 @@ async function apiRoute(req, res, urlPath) {
           let _secs = 120;
           if (_d > 0 && _d <= 5) _secs = Math.round(_d * 60);
           else if (_d >= 15 && _d <= 300) _secs = Math.round(_d);
-          SONG_COST = Math.max(15, Math.min(300, _secs));
+          // Oun 2026-12-26: in PANDY the Magic series is FREE for users -
+          // no user Credit limit/deduction at all. It runs on the Magic
+          // Hour provider credits already stored on Oun's server. MovAi
+          // main site keeps its existing per-second media pricing.
+          SONG_COST = _pandyId ? 0 : Math.max(15, Math.min(300, _secs));
           SONG_POOL = 'media';
         }
         const _songEm = normEmail(body.email);
@@ -9493,7 +9497,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Magic Hour Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Magic Hour: request failed' });
           }
-          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits });
+          return sendJSON(res, 200, { ok: true, jobId: out.jobId, provider: 'magichour', free: SONG_COST === 0, cost: SONG_COST, duration: mhDuration, credits: _ded.credits, songCredits: _ded.songCredits });
         }
         return sendJSON(res, 200, { ok: false, error: 'Provider មិនស្គាល់ទេ' });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ហៅ API មិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
