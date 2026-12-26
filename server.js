@@ -9312,7 +9312,7 @@ async function apiRoute(req, res, urlPath) {
             if (style) tagsParts.push(style);
             if (voice === 'male') tagsParts.push('male vocals');
             else if (voice === 'female') tagsParts.push('female vocals');
-            reqBody = { custom_mode: true, mv: 'sonic-v6', prompt: lyrics.slice(0, 5000), tags: tagsParts.join(', ').slice(0, 1000) };
+            reqBody = { custom_mode: true, mv: 'sonic-v6', prompt: lyrics.slice(0, 30000), tags: tagsParts.join(', ').slice(0, 1000) };
             if (title) reqBody.title = title.slice(0, 80);
             if (voice === 'male') reqBody.vocal_gender = 'm';
             else if (voice === 'female') reqBody.vocal_gender = 'f';
@@ -9371,7 +9371,7 @@ async function apiRoute(req, res, urlPath) {
             callBackUrl: SUNO_CALLBACK_URL,
             model: sunoApiModel(model),
             style: (style || 'pop').slice(0, 1000),
-            lyrics: _sunoInstr ? '' : (lyrics || prompt || '').slice(0, 5000),
+            lyrics: _sunoInstr ? '' : (lyrics || prompt || '').slice(0, 30000),
             title: title.slice(0, 80),
           };
           if (voice === 'male') genBody.vocalGender = 'm';
@@ -9472,7 +9472,7 @@ async function apiRoute(req, res, urlPath) {
             duration: mhDuration,
             style: {
               instrumental: instrumental,
-              lyrics: lyrics.slice(0, 5000),
+              lyrics: lyrics.slice(0, 30000),
               prompt: mhPrompt,
             },
           };
@@ -10148,7 +10148,7 @@ async function apiRoute(req, res, urlPath) {
         let coverMaxMode = body.maxMode === true;
         const style = typeof body.style === 'string' ? body.style.slice(0, 1000) : '';
         const title = typeof body.title === 'string' ? body.title.slice(0, 80) : '';
-        let lyrics = typeof body.lyrics === 'string' ? body.lyrics.slice(0, 5000) : '';
+        let lyrics = typeof body.lyrics === 'string' ? body.lyrics.slice(0, 30000) : '';
         const instrumental = body.instrumental === true;
         // v2.2.48: Instrumental ON = MUSIC ONLY (owner 15:26). Never send
         // lyrics (typed or transcribed) and never attach a voice persona
@@ -10299,7 +10299,7 @@ async function apiRoute(req, res, urlPath) {
         const model = sunoApiModel(body.model || 'v6');
         const style = typeof body.style === 'string' ? body.style.slice(0, 1000) : '';
         const title = typeof body.title === 'string' ? body.title.slice(0, 80) : '';
-        let lyrics = typeof body.lyrics === 'string' ? body.lyrics.slice(0, 5000) : '';
+        let lyrics = typeof body.lyrics === 'string' ? body.lyrics.slice(0, 30000) : '';
         const instrumental = body.instrumental === true;
         // v2.2.48: Instrumental ON = MUSIC ONLY (owner 15:26) — see
         // cover-check. Dropped here, before the transcribe and the reuse
@@ -10377,7 +10377,7 @@ async function apiRoute(req, res, urlPath) {
           try {
             const _tr0 = await mvLyricsTranscribeSong(uploadUrl);
             if (_tr0 && _tr0.ok && Array.isArray(_tr0.lyrics) && _tr0.lyrics.length) {
-              const _txt0 = _tr0.lyrics.map((x) => (x && x.text) || '').filter(Boolean).join('\n').trim().slice(0, 5000);
+              const _txt0 = _tr0.lyrics.map((x) => (x && x.text) || '').filter(Boolean).join('\n').trim().slice(0, 30000);
               if (_txt0.replace(/[^\p{L}]/gu, '').length >= 10) lyrics = _txt0;
             }
           } catch (e) {}
@@ -10396,7 +10396,7 @@ async function apiRoute(req, res, urlPath) {
             const _arr = (_d && _d.response && Array.isArray(_d.response.sunoData)) ? _d.response.sunoData : [];
             const _clip = _arr.find((c) => c && c.id === audioId) || _arr[0];
             const _lyr = _clip && (typeof _clip.lyric === 'string' ? _clip.lyric : (typeof _clip.lyrics === 'string' ? _clip.lyrics : ''));
-            if (_lyr && _lyr.replace(/[^\p{L}]/gu, '').length >= 10) lyrics = _lyr.trim().slice(0, 5000);
+            if (_lyr && _lyr.replace(/[^\p{L}]/gu, '').length >= 10) lyrics = _lyr.trim().slice(0, 30000);
           } catch (e) {}
         }
         const _reuseId = typeof body.reuseJobId === 'string' ? body.reuseJobId.trim() : '';
@@ -18126,7 +18126,7 @@ async function apiRoute(req, res, urlPath) {
           return apiV1PostErr(res, apiV1ChargeStatus(charge.error), charge.error);
         }
         await saveApiKeys(keyList);
-        const genBody = { customMode: true, instrumental, callBackUrl: SUNO_CALLBACK_URL, model: sunoApiModel(model), style: (style || 'pop').slice(0, 1000), lyrics: instrumental ? '' : (lyrics || prompt || '').slice(0, 5000), title: title.slice(0, 80) };
+        const genBody = { customMode: true, instrumental, callBackUrl: SUNO_CALLBACK_URL, model: sunoApiModel(model), style: (style || 'pop').slice(0, 1000), lyrics: instrumental ? '' : (lyrics || prompt || '').slice(0, 30000), title: title.slice(0, 80) };
         if (maxMode) genBody.maxMode = true;
         if (voice === 'male') genBody.vocalGender = 'm';
         else if (voice === 'female') genBody.vocalGender = 'f';
