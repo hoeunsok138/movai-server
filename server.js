@@ -1318,19 +1318,25 @@ async function notifyOutOfCredit(email, kind, balance, cost) {
    -> a stable account keyed by the PANDY user id (created 0/0, gift
    rules unchanged). A forged email alone never gains credits. */
 const PANDY_WORKER_BASE = (process.env.PANDY_API_BASE || 'https://pandy-api.hoeunsok138.workers.dev').replace(/\/$/, '');
+const PANDY_DB3_BASE = (process.env.PANDY_DB3_BASE || 'https://pandy-ai.skhoeun75.workers.dev').replace(/\/$/, '');
 const PANDY_OWNER_MOVAI_EMAIL = 'hoeunsok138@gmail.com';
 async function pandyResolveAiIdentity(req) {
   const tok = String((req.headers && req.headers['x-pandy-token']) || '').trim();
   if (!tok) return null;
   let data = null;
-  try {
-    const r = await fetch(PANDY_WORKER_BASE + '/me', { headers: { Authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(20000) });
-    data = await r.json().catch(() => null);
-    if (!r.ok || !data || !data.ok || !data.user || !data.user.id) {
-      return { error: 'គណនី PANDY ក្នុងទូរស័ព្ទនៅមាន តែ Server session ផុតកំណត់ សូមចូលគណនីម្ដងទៀត · PANDY session expired, please sign in again', needLogin: true };
-    }
-  } catch (e) {
-    return { error: 'ភ្ជាប់ Server PANDY មិនបាន សូមព្យាយាមម្ដងទៀត · Could not verify your PANDY account, please retry' };
+  // Oun 2026-12-29 web225: DB3 replaces old DB for non-video work.
+  // Primary D1 daily-limited made /me fail, so direct fast image path
+  // rejected DB3 sessions and fell into the 10-minute queue (>30 min).
+  // Verify the same token against DB3 when primary cannot.
+  for (const base of [PANDY_WORKER_BASE, PANDY_DB3_BASE]) {
+    try {
+      const r = await fetch(base + '/me', { headers: { Authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(8000) });
+      const d = await r.json().catch(() => null);
+      if (r.ok && d && d.ok && d.user && d.user.id) { data = d; break; }
+    } catch (e) {}
+  }
+  if (!data) {
+    return { error: 'គណនី PANDY ក្នុងទូរស័ព្ទនៅមាន តែ Server session ផុតកំណត់ សូមចូលគណនីម្ដងទៀត · PANDY session expired, please sign in again', needLogin: true };
   }
   const pu = data.user;
   let googleEmail = normEmail(pu.google_email || '');
