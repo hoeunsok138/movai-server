@@ -49,6 +49,13 @@ class Supabase3{
    {method:'POST',query:'on_conflict=user_id',prefer:'resolution=merge-duplicates,return=representation',body:row})));
   if(!out.some(x=>x.status==='fulfilled'))throw out[0]?.reason||new Error('directory failed');
   return {...row,saved_on:this.shards.filter((s,i)=>out[i].status==='fulfilled').map(s=>s.id)}}
+ // Small directory replicated all 3: merge+dedupe so old/new users
+ // find each other through the one head, never split worlds.
+ async listDirectory(limit=200){const all=await Promise.allSettled(this.shards.map(s=>
+   this.req(s,'pandy_directory',{query:'select=*&order=updated_at.desc&limit='+Math.min(500,limit)})));
+  const seen={},out=[];for(const x of all){if(x.status==='fulfilled'&&Array.isArray(x.value))
+   for(const r of x.value){const k=String(r.username||r.user_id).toLowerCase();if(!seen[k]){seen[k]=1;out.push(r)}}}
+  return out}
  async findDirectory(username){return this.rotate(s=>this.req(s,'pandy_directory',
   {query:'username=eq.'+encodeURIComponent(username)+'&select=*&limit=1'}))}
  // Heavy record: home shard only, never copied to all 3.

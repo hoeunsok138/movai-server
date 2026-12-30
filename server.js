@@ -11049,7 +11049,17 @@ async function apiRoute(req, res, urlPath) {
       if (user.username) { try { await sb.upsertDirectory({user_id:uid,username:user.username,display_name:user.name||''}); } catch(e){} }
       if (method === 'GET' || method === 'HEAD') {
         let records=[]; try { records = await sb.listRecords(uid, 'rotate7:'+path.split('?')[0], 20); } catch(e){}
-        return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:false,items:records||[],records:records||[],videos:[],posts:[],messages:[],notifications:[],friends:[],people:[]});
+        /* One head, one path out: search/people/friends/chat resolve
+           through replicated directory, old+new users find each other. */
+        let people=[];
+        if (/search|people|friend|chat|profile|qr/.test(path)) {
+          try { const dir = await sb.listDirectory(300);
+            const q = decodeURIComponent((path.split('q=')[1]||'').split('&')[0]||'').toLowerCase();
+            people = (dir||[]).filter(r=>!q||String(r.username+' '+r.display_name).toLowerCase().includes(q))
+              .map(r=>({id:r.user_id,serverId:r.user_id,username:r.username,user:r.username,name:r.display_name||r.username,avatar:r.avatar_url||'',photo:r.avatar_url||'',home_shard:r.home_shard,real:true}));
+          } catch(e){}
+        }
+        return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:false,items:people.length?people:(records||[]),records:records||[],videos:[],posts:[],messages:[],notifications:[],friends:people,people:people,users:people});
       }
       const jobId = crypto.randomUUID();
       const saved = await sb.submitJob(uid, 'rotate7', {path,method,body:inner,at:Date.now()}, jobId);
