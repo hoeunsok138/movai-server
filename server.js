@@ -11005,7 +11005,7 @@ async function apiRoute(req, res, urlPath) {
   // signup and kept on the device.
   // GET /api/movchat/apk is handled by the public APK handler below —
   // exclude it here or this router returns "unknown endpoint" first.
-  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/movchet/') || urlPath.startsWith('/api/vip/')) && !(req.method === 'GET' && (urlPath === '/api/movchat/apk' || urlPath === '/api/movchat/webclip' || urlPath === '/api/movchat/logo.png'))) {
+  if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/movchet/') || urlPath.startsWith('/api/vip/') || urlPath.startsWith('/api/pandy/live/')) && !(req.method === 'GET' && (urlPath === '/api/movchat/apk' || urlPath === '/api/movchat/webclip' || urlPath === '/api/movchat/logo.png'))) {
     const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
       if (!mcState.data) {
