@@ -13667,6 +13667,62 @@ async function apiRoute(req, res, urlPath) {
          host creates, invites friends, everyone joins and talks face to
          face. Media via existing LiveKit SFU (special server), tokens
          minted here with mcLiveKitToken; no keys ever leave the server. */
+
+      /* PANDY Live (Oun 2026-12-30): like before SFU, NO seats/guests.
+         Host alone publishes camera+voice+music; listeners canPublish=false
+         in their LiveKit token, only comment/heart/gift via data channel.
+         PANDY identity verified against DB4 then DB3 /me; LiveKit secret
+         stays on this server, never returned. */
+      if (req.method === 'POST' && urlPath.startsWith('/api/pandy/live/')) {
+        const body = await readJSONBody(req, 64 * 1024);
+        const ptok = String((body && body.pandyToken) || '').trim();
+        if (!ptok) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនី PANDY សិន' });
+        let puser = null;
+        for (const base of ['https://pandy-db4.hoeunsok138.workers.dev', 'https://pandy-ai.skhoeun75.workers.dev']) {
+          try {
+            const rr = await fetch(base + '/me', { headers: { Authorization: 'Bearer ' + ptok }, signal: AbortSignal.timeout(7000) });
+            const jj = await rr.json().catch(() => ({}));
+            if (rr.ok && jj && jj.user && jj.user.id) { puser = jj.user; break; }
+          } catch (e) {}
+        }
+        if (!puser) return sendJSON(res, 200, { ok: false, error: 'គណនី PANDY ផុតកំណត់ សូមបើក App វិញម្ដង' });
+        if (!Array.isArray(data.pandyLiveRooms)) data.pandyLiveRooms = [];
+        data.pandyLiveRooms = data.pandyLiveRooms.filter((r) => r && !r.endedAt && Date.now() - (Number(r.hostSeen) || Number(r.createdAt) || 0) < 90000).slice(-100);
+        const cfg = mcSfuCfg(data);
+        const configured = !!(cfg.url && cfg.apiKey && cfg.apiSecret);
+        const act = urlPath.slice('/api/pandy/live/'.length);
+        const pub = (r) => ({ id: r.id, hostId: r.hostId, hostName: r.hostName || '', hostUser: r.hostUser || '', hostAvatar: r.hostAvatar || '', title: r.title || '', createdAt: r.createdAt, listeners: Object.keys(r.listeners || {}).filter((uid) => Date.now() - (Number(r.listeners[uid]) || 0) < 30000).length, hearts: Number(r.hearts) || 0, gifts: Number(r.gifts) || 0 });
+        if (act === 'list') return sendJSON(res, 200, { ok: true, configured, rooms: data.pandyLiveRooms.map(pub) });
+        if (!configured) return sendJSON(res, 200, { ok: false, configured: false, error: 'Server Live (SFU) មិនទាន់រៀបចំទេ' });
+        if (act === 'create') {
+          const r = { id: 'pl_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex'), hostId: String(puser.id), hostName: String(puser.name || 'PANDY').slice(0, 80), hostUser: String(puser.username || '').slice(0, 60), hostAvatar: String(puser.avatar || '').slice(0, 500), title: mcClean(body.title, 80), listeners: {}, hearts: 0, gifts: 0, createdAt: Date.now(), hostSeen: Date.now(), endedAt: 0 };
+          data.pandyLiveRooms.push(r); await mcSave();
+          return sendJSON(res, 200, { ok: true, configured: true, host: true, room: pub(r), url: cfg.url, token: mcLiveKitToken(cfg, 'pandy-live-' + r.id, 'pandy-' + puser.id, r.hostName, true) });
+        }
+        const r = data.pandyLiveRooms.find((x) => x.id === String((body && body.roomId) || ''));
+        if (!r) return sendJSON(res, 200, { ok: false, configured, error: 'Live នេះចប់ហើយ' });
+        const isHost = r.hostId === String(puser.id);
+        if (act === 'join') {
+          if (!isHost) { if (!r.listeners) r.listeners = {}; r.listeners[String(puser.id)] = Date.now(); }
+          return sendJSON(res, 200, { ok: true, configured: true, host: isHost, room: pub(r), url: cfg.url, token: mcLiveKitToken(cfg, 'pandy-live-' + r.id, 'pandy-' + puser.id, String(puser.name || 'PANDY'), isHost) });
+        }
+        if (act === 'heartbeat') {
+          if (isHost) r.hostSeen = Date.now(); else { if (!r.listeners) r.listeners = {}; r.listeners[String(puser.id)] = Date.now(); }
+          return sendJSON(res, 200, { ok: true, room: pub(r) });
+        }
+        if (act === 'react') {
+          if (body.kind === 'heart') r.hearts = (Number(r.hearts) || 0) + 1;
+          if (body.kind === 'gift') r.gifts = (Number(r.gifts) || 0) + 1;
+          return sendJSON(res, 200, { ok: true, room: pub(r) });
+        }
+        if (act === 'end') {
+          if (!isHost) return sendJSON(res, 200, { ok: false, error: 'ម្ចាស់ Live ទើបបិទបាន' });
+          r.endedAt = Date.now(); await mcSave();
+          return sendJSON(res, 200, { ok: true });
+        }
+        return sendJSON(res, 200, { ok: false, error: 'សកម្មភាព Live មិនត្រឹមត្រូវទេ' });
+      }
+
       if (req.method === 'POST' && urlPath.startsWith('/api/movchat/live-video/')) {
         const body = await readJSONBody(req, 64 * 1024);
         const me = mcAuth(data, body && body.id, body && body.token);
