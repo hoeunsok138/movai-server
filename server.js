@@ -11029,6 +11029,33 @@ async function apiRoute(req, res, urlPath) {
       res.end(cache.buf); return;
     } catch (e) { return sendJSON(res, 502, { ok: false, error: 'download failed, try again' }); }
   }
+
+  /* Oun 2026-12-31 web322: central rotate7 gateway. Website already
+     tried DB1-DB4; if all stuck, Supabase 1-3 serve here. Writes are
+     saved as partitioned jobs (home shard only, never duplicated x3)
+     + small directory index on all 3, so account/data recognised and
+     nothing is lost. Reads return saved fallback records. Keys stay
+     in Render env only. */
+  if (urlPath === '/api/pandy/rotate7' && req.method === 'POST') {
+    try {
+      const body = await readJSONBody(req, 512 * 1024);
+      const path = String((body && body.path) || '/').slice(0, 500);
+      const method = String((body && body.method) || 'GET').toUpperCase();
+      let inner = {}; try { inner = body && body.body ? JSON.parse(body.body) : {}; } catch(e) { inner = { raw: String(body.body||'').slice(0,20000) }; }
+      const user = (body && body.user) || {};
+      const uid = String(user.id || inner.user_id || inner.account_key || inner.username || user.username || 'guest').slice(0,120);
+      const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+      if (!sb.enabled()) return sendJSON(res,503,{ok:false,error:'supabase not configured',rotate7:true});
+      if (user.username) { try { await sb.upsertDirectory({user_id:uid,username:user.username,display_name:user.name||''}); } catch(e){} }
+      if (method === 'GET' || method === 'HEAD') {
+        let records=[]; try { records = await sb.listRecords(uid, 'rotate7:'+path.split('?')[0], 20); } catch(e){}
+        return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:false,items:records||[],records:records||[],videos:[],posts:[],messages:[],notifications:[],friends:[],people:[]});
+      }
+      const jobId = crypto.randomUUID();
+      const saved = await sb.submitJob(uid, 'rotate7', {path,method,body:inner,at:Date.now()}, jobId);
+      return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:true,id:jobId,saved_on:(saved&&saved[0]&&saved[0].run_shard)||null});
+    } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e),rotate7:true}); }
+  }
   if (urlPath === '/api/pandy/supabase3/status' && req.method === 'GET') {
     try { const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
       return sendJSON(res,200,{ok:true,total:3,configured:sb.status().configured,healthy:sb.status().healthy,keys_in_website:false});
