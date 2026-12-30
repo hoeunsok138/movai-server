@@ -27,3 +27,9 @@ alter table public.pandy_jobs3 enable row level security;
 revoke all on public.pandy_directory from anon,authenticated;
 revoke all on public.pandy_records3 from anon,authenticated;
 revoke all on public.pandy_jobs3 from anon,authenticated;
+-- web324 fix: server secret key role needs table privileges (RLS on,
+-- anon/authenticated still denied). Without this writes failed with
+-- "permission denied for table pandy_jobs3" on all 3 shards.
+grant select,insert,update,delete on public.pandy_directory to service_role;
+grant select,insert,update,delete on public.pandy_records3 to service_role;
+grant select,insert,update,delete on public.pandy_jobs3 to service_role;

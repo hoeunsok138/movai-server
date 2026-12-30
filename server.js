@@ -11071,6 +11071,31 @@ async function apiRoute(req, res, urlPath) {
      Website). Real probe only when panel opened: old DB1-DB4 health,
      Supabase 1-3 configured/healthy/parked, last real rotation.
      No keys, no fake status. */
+  /* web324: test ALL 7 for real - old4 health + each Supabase shard
+     directory read. Evidence per server, no keys. */
+  if (urlPath === '/api/pandy/rotate7/test' && req.method === 'GET') {
+    try {
+      const {Supabase3}=require('./pandy-supabase3');
+      const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
+      const OLD=[['db1','https://pandy-api.hoeunsok138.workers.dev'],['db2','https://pandy-videos.ounlyna055.workers.dev'],['db3','https://pandy-ai.skhoeun75.workers.dev'],['db4','https://pandy-db4.hoeunsok138.workers.dev']];
+      const old=await Promise.all(OLD.map(async b=>{const t0=Date.now();
+        try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),5000);
+          const r=await fetch(b[1]+'/health',{signal:ctl.signal});clearTimeout(tm);
+          const txt=await r.text().catch(()=>'');
+          const st=(r.status===429||/limit|quota|exhaust/i.test(txt))?'quota':(r.status>=500?'busy':'free');
+          return {id:b[0],status:st,http:r.status,ms:Date.now()-t0,works:st==='free'};
+        }catch(e){return {id:b[0],status:'offline',http:0,ms:Date.now()-t0,works:false}}}));
+      const supa=await Promise.all([1,2,3].map(async id=>{const t0=Date.now();
+        const sh=(sb.shards||[]).find(x=>x.id===id);
+        if(!sh)return {id:'supabase'+id,status:'not_configured',works:false};
+        try{const rows=await sb.req(sh,'pandy_directory',{query:'select=user_id&limit=1'});
+          return {id:'supabase'+id,status:'free',works:true,ms:Date.now()-t0,directory_rows_sample:Array.isArray(rows)?rows.length:0};
+        }catch(e){return {id:'supabase'+id,status:e.status===429?'quota':'busy',works:false,ms:Date.now()-t0,error:String(e.message||e).slice(0,120)}}}));
+      const all=old.concat(supa);
+      return sendJSON(res,200,{ok:true,total:7,free:all.filter(x=>x.works).length,
+        rotation_works:all.some(x=>x.works),servers:all,keys_in_website:false,at:Date.now()});
+    } catch(e){ return sendJSON(res,200,{ok:false,total:7,servers:[],error:String(e&&e.message||e)}); }
+  }
   if (urlPath === '/api/pandy/rotate7/status' && req.method === 'GET') {
     try {
       const {Supabase3}=require('./pandy-supabase3');
@@ -11130,12 +11155,17 @@ async function apiRoute(req, res, urlPath) {
       const prompt = String((body && body.prompt) || '').slice(0, 8000).trim();
       if (!prompt) return sendJSON(res, 400, { ok: false, error: 'prompt required' });
       const job = { id: 'ac_' + now.toString(36) + crypto.randomBytes(6).toString('hex'), account_key: String((body && body.account_key) || 'guest').slice(0, 120), kind: 'aichat', prompt, payload: (body && body.payload) || {}, status: 'pending', result_text: '', created_at: now, done_at: 0 };
+      /* web324: fast chat - factual site answers instant, never slow
+         like image generation. General questions go fast queue. */
+      const q=prompt.replace(/^\[PANDY AI CHAT\][\s\S]*?សំណួរ:\s*/,'');
+      if(/(អ្នកបង្កើត|creator|who (made|created|owns)|បង្កើត.*pandy)/i.test(q)){job.status='done';job.result_text='អ្នកបង្កើត Website PANDY គឺ YEM SOKHOEUN។';job.done_at=now;}
+      else if(/^(សួស្តី|សួស្ដី|hello|hi|hey)[!។\s]*$/i.test(q.trim())){job.status='done';job.result_text='សួស្តី! សួរខ្ញុំបានភ្លាម។';job.done_at=now;}
       st.jobs.push(job);
       try { const {Supabase3}=require('./pandy-supabase3'); const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
         if(sb.enabled()){ job.sb_id=crypto.randomUUID();
           sb.submitJob(job.account_key,'aichat',{prompt:job.prompt,payload:job.payload,local_id:job.id},job.sb_id).catch(()=>{}); }
       } catch(e){}
-      return sendJSON(res, 200, { ok: true, id: job.id, status: 'pending' });
+      return sendJSON(res, 200, { ok: true, id: job.id, status: job.status, result_text: job.result_text });
     }
     if (act === 'job' && req.method === 'GET') {
       const u = new URL(req.url, 'http://x');
