@@ -11029,6 +11029,11 @@ async function apiRoute(req, res, urlPath) {
       res.end(cache.buf); return;
     } catch (e) { return sendJSON(res, 502, { ok: false, error: 'download failed, try again' }); }
   }
+  if (urlPath === '/api/pandy/supabase3/status' && req.method === 'GET') {
+    try { const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+      return sendJSON(res,200,{ok:true,total:3,configured:sb.status().configured,healthy:sb.status().healthy,keys_in_website:false});
+    } catch(e){ return sendJSON(res,200,{ok:false,total:3,configured:[],healthy:[]}); }
+  }
   if (urlPath.startsWith('/api/pandy/aichat/')) {
     const st = globalThis.__pandyAiChat || (globalThis.__pandyAiChat = { jobs: [], rate: {} });
     const now = Date.now();
@@ -11048,6 +11053,10 @@ async function apiRoute(req, res, urlPath) {
       if (!prompt) return sendJSON(res, 400, { ok: false, error: 'prompt required' });
       const job = { id: 'ac_' + now.toString(36) + crypto.randomBytes(6).toString('hex'), account_key: String((body && body.account_key) || 'guest').slice(0, 120), kind: 'aichat', prompt, payload: (body && body.payload) || {}, status: 'pending', result_text: '', created_at: now, done_at: 0 };
       st.jobs.push(job);
+      try { const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+        if(sb.enabled()){ job.sb_id=crypto.randomUUID();
+          sb.submitJob(job.account_key,'aichat',{prompt:job.prompt,payload:job.payload,local_id:job.id},job.sb_id).catch(()=>{}); }
+      } catch(e){}
       return sendJSON(res, 200, { ok: true, id: job.id, status: 'pending' });
     }
     if (act === 'job' && req.method === 'GET') {
@@ -11066,6 +11075,8 @@ async function apiRoute(req, res, urlPath) {
       const job = st.jobs.find((j) => j.id === String((body && body.id) || ''));
       if (!job) return sendJSON(res, 404, { ok: false, error: 'job not found' });
       job.status = 'done'; job.result_text = String((body && body.result_text) || '').slice(0, 20000); job.done_at = now;
+      try { if(job.sb_id){ const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+        if(sb.enabled()) sb.updateJob(job.sb_id,{status:'done',result:{text:job.result_text}}).catch(()=>{}); } } catch(e){}
       return sendJSON(res, 200, { ok: true, id: job.id, status: 'done' });
     }
     return sendJSON(res, 404, { ok: false, error: 'unknown aichat route' });
