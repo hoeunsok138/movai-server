@@ -83,7 +83,7 @@ function sendJSON(res, code, obj, opts) {
     // CORS: the MovAi website and the MovAi Admin app are separate origins.
     // Without these headers the browser blocks every API call (preflight).
     headers['Access-Control-Allow-Origin'] = '*';
-    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-MovChet-API-Key, X-MovChat-Id, X-Pandy-Token';
+    headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, X-API-Key, X-MovChet-API-Key, X-MovChat-Id, X-Pandy-Token, X-Watcher-Key';
     headers['Access-Control-Allow-Methods'] = 'GET, POST, DELETE, OPTIONS';
   }
   /* Speed (Oun): gzip large JSON (MovChat state poll) on weak 4G */
@@ -11005,6 +11005,71 @@ async function apiRoute(req, res, urlPath) {
   // signup and kept on the device.
   // GET /api/movchat/apk is handled by the public APK handler below —
   // exclude it here or this router returns "unknown endpoint" first.
+  /* PANDY Ai Chat fast queue (Oun 2026-12-30): DB3+DB4 D1 free row-read
+     quota exhausted until 07:00 ICT, greeting stuck "កំពុងធ្វើ".
+     In-memory queue on this Render server (no D1), hook wakes Muse
+     every 5s, Muse himself answers, client polls 1s. No Allow. */
+  /* PANDY direct APK download (Oun 2026-12-30): download page tap kept
+     going to website / blob download failed in app WebView. Serve real
+     APK file with attachment header from the b64 parts on static site. */
+  if (urlPath === '/api/pandy/download.apk' && req.method === 'GET') {
+    try {
+      const cache = globalThis.__pandyApk || (globalThis.__pandyApk = { buf: null, at: 0 });
+      if (!cache.buf || Date.now() - cache.at > 3600000) {
+        const vr = await fetch('https://movai-78r6.onrender.com/pandy-version.json?t=' + Date.now());
+        const v = await vr.json(); const parts = (v.apk && v.apk.parts) || [];
+        const texts = [];
+        for (const part of parts) { const r = await fetch('https://movai-78r6.onrender.com/' + part); if (!r.ok) throw new Error('part'); texts.push((await r.text()).replace(/\s+/g, '')); }
+        let buf = Buffer.from(texts.join(''), 'base64');
+        if (v.apk && v.apk.size && buf.length !== v.apk.size) buf = Buffer.concat(texts.map((t) => Buffer.from(t, 'base64')));
+        if (v.apk && v.apk.size && buf.length !== v.apk.size) throw new Error('size');
+        cache.buf = buf; cache.at = Date.now();
+      }
+      res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Length': cache.buf.length, 'Content-Disposition': 'attachment; filename="PANDY-2.1.apk"', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=3600' });
+      res.end(cache.buf); return;
+    } catch (e) { return sendJSON(res, 502, { ok: false, error: 'download failed, try again' }); }
+  }
+  if (urlPath.startsWith('/api/pandy/aichat/')) {
+    const st = globalThis.__pandyAiChat || (globalThis.__pandyAiChat = { jobs: [], rate: {} });
+    const now = Date.now();
+    st.jobs = st.jobs.filter((j) => now - j.created_at < 2 * 3600 * 1000).slice(-200);
+    const act = urlPath.slice('/api/pandy/aichat/'.length);
+    const watcherOk = () => {
+      const k = String(req.headers['x-watcher-key'] || '');
+      return !!k && crypto.createHash('sha256').update(k).digest('hex') === '939631f6bf054a6e95193ff159b7aafa88ad3b3c6c4fabae82f5a584dd31b491';
+    };
+    if (act === 'submit' && req.method === 'POST') {
+      const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'x').split(',')[0];
+      st.rate[ip] = (st.rate[ip] || []).filter((t) => now - t < 60000);
+      if (st.rate[ip].length >= 20) return sendJSON(res, 429, { ok: false, error: 'too many requests' });
+      st.rate[ip].push(now);
+      const body = await readJSONBody(req, 64 * 1024);
+      const prompt = String((body && body.prompt) || '').slice(0, 8000).trim();
+      if (!prompt) return sendJSON(res, 400, { ok: false, error: 'prompt required' });
+      const job = { id: 'ac_' + now.toString(36) + crypto.randomBytes(6).toString('hex'), account_key: String((body && body.account_key) || 'guest').slice(0, 120), kind: 'aichat', prompt, payload: (body && body.payload) || {}, status: 'pending', result_text: '', created_at: now, done_at: 0 };
+      st.jobs.push(job);
+      return sendJSON(res, 200, { ok: true, id: job.id, status: 'pending' });
+    }
+    if (act === 'job' && req.method === 'GET') {
+      const u = new URL(req.url, 'http://x');
+      const job = st.jobs.find((j) => j.id === u.searchParams.get('id') && j.account_key === (u.searchParams.get('account_key') || 'guest'));
+      if (!job) return sendJSON(res, 404, { ok: false, error: 'job not found' });
+      return sendJSON(res, 200, { ok: true, id: job.id, status: job.status, result_text: job.result_text, result_image: '' });
+    }
+    if (act === 'pending' && req.method === 'GET') {
+      if (!watcherOk()) return sendJSON(res, 401, { ok: false, error: 'watcher auth required' });
+      return sendJSON(res, 200, { ok: true, jobs: st.jobs.filter((j) => j.status === 'pending').slice(0, 20) });
+    }
+    if (act === 'complete' && req.method === 'POST') {
+      if (!watcherOk()) return sendJSON(res, 401, { ok: false, error: 'watcher auth required' });
+      const body = await readJSONBody(req, 256 * 1024);
+      const job = st.jobs.find((j) => j.id === String((body && body.id) || ''));
+      if (!job) return sendJSON(res, 404, { ok: false, error: 'job not found' });
+      job.status = 'done'; job.result_text = String((body && body.result_text) || '').slice(0, 20000); job.done_at = now;
+      return sendJSON(res, 200, { ok: true, id: job.id, status: 'done' });
+    }
+    return sendJSON(res, 404, { ok: false, error: 'unknown aichat route' });
+  }
   if ((urlPath.startsWith('/api/movchat/') || urlPath.startsWith('/api/movchet/') || urlPath.startsWith('/api/vip/') || urlPath.startsWith('/api/pandy/live/')) && !(req.method === 'GET' && (urlPath === '/api/movchat/apk' || urlPath === '/api/movchat/webclip' || urlPath === '/api/movchat/logo.png'))) {
     const mcState = globalThis.__movchat || (globalThis.__movchat = { data: null, queue: Promise.resolve(), presence: {} }); if(!mcState.presence)mcState.presence={};
     const mcLoad = async () => {
