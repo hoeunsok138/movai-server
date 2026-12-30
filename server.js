@@ -11044,7 +11044,7 @@ async function apiRoute(req, res, urlPath) {
       let inner = {}; try { inner = body && body.body ? JSON.parse(body.body) : {}; } catch(e) { inner = { raw: String(body.body||'').slice(0,20000) }; }
       const user = (body && body.user) || {};
       const uid = String(user.id || inner.user_id || inner.account_key || inner.username || user.username || 'guest').slice(0,120);
-      const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+      const {Supabase3}=require('./pandy-supabase3'); const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
       if (!sb.enabled()) return sendJSON(res,503,{ok:false,error:'supabase not configured',rotate7:true});
       if (user.username) { try { await sb.upsertDirectory({user_id:uid,username:user.username,display_name:user.name||''}); } catch(e){} }
       if (method === 'GET' || method === 'HEAD') {
@@ -11059,15 +11059,56 @@ async function apiRoute(req, res, urlPath) {
               .map(r=>({id:r.user_id,serverId:r.user_id,username:r.username,user:r.username,name:r.display_name||r.username,avatar:r.avatar_url||'',photo:r.avatar_url||'',home_shard:r.home_shard,real:true}));
           } catch(e){}
         }
-        return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:false,items:people.length?people:(records||[]),records:records||[],videos:[],posts:[],messages:[],notifications:[],friends:people,people:people,users:people});
+        globalThis.__pandyRotate7Last={at:Date.now(),path:path,method:method,via:'supabase3',queued:false};return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:false,items:people.length?people:(records||[]),records:records||[],videos:[],posts:[],messages:[],notifications:[],friends:people,people:people,users:people});
       }
       const jobId = crypto.randomUUID();
       const saved = await sb.submitJob(uid, 'rotate7', {path,method,body:inner,at:Date.now()}, jobId);
-      return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:true,id:jobId,saved_on:(saved&&saved[0]&&saved[0].run_shard)||null});
+      globalThis.__pandyRotate7Last={at:Date.now(),path:path,method:method,via:'supabase3',queued:true,saved_on:(saved&&saved[0]&&saved[0].run_shard)||null};return sendJSON(res,200,{ok:true,rotate7:true,via:'supabase3',queued:true,id:jobId,saved_on:(saved&&saved[0]&&saved[0].run_shard)||null});
     } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e),rotate7:true}); }
   }
+
+  /* Oun 2026-12-31 web323: visible Rotate7 panel status (Admin +
+     Website). Real probe only when panel opened: old DB1-DB4 health,
+     Supabase 1-3 configured/healthy/parked, last real rotation.
+     No keys, no fake status. */
+  if (urlPath === '/api/pandy/rotate7/status' && req.method === 'GET') {
+    try {
+      const {Supabase3}=require('./pandy-supabase3');
+      const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
+      const OLD=[['db1','Database 1 · Video','https://pandy-api.hoeunsok138.workers.dev'],
+        ['db2','Database 2 · Video','https://pandy-videos.ounlyna055.workers.dev'],
+        ['db3','Database 3 · Website','https://pandy-ai.skhoeun75.workers.dev'],
+        ['db4','Database 4 · Website','https://pandy-db4.hoeunsok138.workers.dev']];
+      const probe=async(b)=>{const t0=Date.now();
+        try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),4000);
+          const r=await fetch(b[2]+'/health',{signal:ctl.signal});clearTimeout(tm);
+          const txt=await r.text().catch(()=>'');
+          let st='free';
+          if(r.status===429||/limit|quota|exhaust/i.test(txt))st='quota';
+          else if(r.status>=500)st='busy';
+          return {id:b[0],name:b[1],kind:'old',status:st,http:r.status,ms:Date.now()-t0};
+        }catch(e){return {id:b[0],name:b[1],kind:'old',status:'offline',http:0,ms:Date.now()-t0}}};
+      const old=await Promise.all(OLD.map(probe));
+      const now=Date.now();
+      const supa=[1,2,3].map(id=>{const sh=(sb.shards||[]).find(x=>x.id===id);
+        if(!sh)return {id:'supabase'+id,name:'Supabase '+id,kind:'supabase',status:'not_configured'};
+        return {id:'supabase'+id,name:'Supabase '+id,kind:'supabase',
+          status:sh.badUntil>now?'quota':(sh.inflight>0?'busy':'free'),
+          inflight:sh.inflight,parked_until:sh.badUntil>now?sh.badUntil:0,
+          avg_ms:Math.round(sh.ewmaMs||0)};});
+      const all=old.concat(supa);
+      return sendJSON(res,200,{ok:true,total:7,head:'ក្បាលម៉ាស៊ីន 1 · Website PANDY',
+        servers:all,free:all.filter(x=>x.status==='free').length,
+        last_rotation:globalThis.__pandyRotate7Last||null,
+        groups:['Account / Profile','Feed / Post','Chat / Call','Friend / Notification / Search / QR',
+          'Ai Chat / Image / Song / Video','Ai Text / Translate / CV / Dub','Builder / Games',
+          'Music / Channel','Video / Karaoke','Live / Gift','Purchase / Verify / Discount',
+          'Admin / Report / Security / Update'],
+        keys_in_website:false,at:now});
+    } catch(e){ return sendJSON(res,200,{ok:false,total:7,servers:[],error:String(e&&e.message||e)}); }
+  }
   if (urlPath === '/api/pandy/supabase3/status' && req.method === 'GET') {
-    try { const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+    try { const {Supabase3}=require('./pandy-supabase3'); const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
       return sendJSON(res,200,{ok:true,total:3,configured:sb.status().configured,healthy:sb.status().healthy,keys_in_website:false});
     } catch(e){ return sendJSON(res,200,{ok:false,total:3,configured:[],healthy:[]}); }
   }
@@ -11090,7 +11131,7 @@ async function apiRoute(req, res, urlPath) {
       if (!prompt) return sendJSON(res, 400, { ok: false, error: 'prompt required' });
       const job = { id: 'ac_' + now.toString(36) + crypto.randomBytes(6).toString('hex'), account_key: String((body && body.account_key) || 'guest').slice(0, 120), kind: 'aichat', prompt, payload: (body && body.payload) || {}, status: 'pending', result_text: '', created_at: now, done_at: 0 };
       st.jobs.push(job);
-      try { const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+      try { const {Supabase3}=require('./pandy-supabase3'); const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
         if(sb.enabled()){ job.sb_id=crypto.randomUUID();
           sb.submitJob(job.account_key,'aichat',{prompt:job.prompt,payload:job.payload,local_id:job.id},job.sb_id).catch(()=>{}); }
       } catch(e){}
@@ -11112,7 +11153,7 @@ async function apiRoute(req, res, urlPath) {
       const job = st.jobs.find((j) => j.id === String((body && body.id) || ''));
       if (!job) return sendJSON(res, 404, { ok: false, error: 'job not found' });
       job.status = 'done'; job.result_text = String((body && body.result_text) || '').slice(0, 20000); job.done_at = now;
-      try { if(job.sb_id){ const {Supabase3}=require('./pandy-supabase3'); const sb=new Supabase3();
+      try { if(job.sb_id){ const {Supabase3}=require('./pandy-supabase3'); const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
         if(sb.enabled()) sb.updateJob(job.sb_id,{status:'done',result:{text:job.result_text}}).catch(()=>{}); } } catch(e){}
       return sendJSON(res, 200, { ok: true, id: job.id, status: 'done' });
     }
