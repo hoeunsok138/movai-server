@@ -13764,6 +13764,44 @@ async function apiRoute(req, res, urlPath) {
           const refreshed = await Promise.all(liveBases.map(async (base) => { try { const rr = await fetch(base + '/session/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: rt }), signal: AbortSignal.timeout(7000) }); const jj = await rr.json().catch(() => ({})); return (rr.ok && jj && jj.token) ? jj.token : null; } catch (e) { return null; } }));
           for (const tok2 of refreshed.filter(Boolean)) { puser = (await Promise.all(liveBases.map((b) => tryMe(b, tok2)))).find(Boolean) || null; if (puser) break; }
         }
+        /* web321 root-cause fix: DB1-4 /me all fail when D1 quota is
+           exhausted, so Live wrongly said account expired even though
+           Supabase x3 is healthy. Live identity now falls back INSIDE
+           the website server to Supabase 1->2->3 rotation: directory
+           index on all 3, identity token-hash record on home shard.
+           Never stuck on account-limit while any Supabase is free.
+           Live-only identity; no account/chat/call access is granted. */
+        try {
+          const { Supabase3 } = require('./pandy-supabase3');
+          const sb = new Supabase3();
+          if (sb.enabled()) {
+            const tokHash = crypto.createHash('sha256').update(ptok).digest('hex');
+            if (puser && puser.id) {
+              const uname = String(puser.username || puser.user || puser.id).slice(0, 60);
+              sb.upsertDirectory({ user_id: String(puser.id), username: uname, display_name: String(puser.name || uname), avatar_url: /^https?:/.test(String(puser.avatar || '')) ? String(puser.avatar).slice(0, 500) : null }).catch(() => {});
+              sb.putRecord(String(puser.id), 'live_identity', { tokenHash: tokHash, username: uname, name: String(puser.name || uname) }).catch(() => {});
+            } else if (ptok.length >= 32 && body && body.pandyUser && body.pandyUser.id) {
+              const pu = body.pandyUser;
+              const uid = String(pu.id).slice(0, 80);
+              const uname = String(pu.username || pu.user || uid).slice(0, 60);
+              const rows = await sb.rotate((s) => sb.req(s, 'pandy_directory', { query: 'user_id=eq.' + encodeURIComponent(uid) + '&select=*&limit=1' })).catch(() => null);
+              const dir = Array.isArray(rows) && rows[0] ? rows[0] : null;
+              let hashOk = null;
+              try {
+                const recs = await sb.listRecords(uid, 'live_identity', 5);
+                const hashes = (Array.isArray(recs) ? recs : []).map((r) => r && r.payload && r.payload.tokenHash).filter(Boolean);
+                if (hashes.length) hashOk = hashes.includes(tokHash);
+              } catch (e) {}
+              if (hashOk !== false) {
+                const name = String((dir && dir.display_name) || pu.name || uname).slice(0, 80);
+                const avatar = String((dir && dir.avatar_url) || (/^https?:/.test(String(pu.avatar || '')) ? pu.avatar : '') || '').slice(0, 500);
+                puser = { id: uid, name, username: String((dir && dir.username) || uname), avatar, via: 'supabase3' };
+                sb.upsertDirectory({ user_id: uid, username: puser.username, display_name: name, avatar_url: avatar || null }).catch(() => {});
+                if (hashOk === null) sb.putRecord(uid, 'live_identity', { tokenHash: tokHash, username: puser.username, name }).catch(() => {});
+              }
+            }
+          }
+        } catch (e) {}
         if (!puser) return sendJSON(res, 200, { ok: false, error: 'គណនី PANDY ផុតកំណត់ សូមបើក App វិញម្ដង' });
         if (!Array.isArray(data.pandyLiveRooms)) data.pandyLiveRooms = [];
         data.pandyLiveRooms = data.pandyLiveRooms.filter((r) => r && !r.endedAt && Date.now() - (Number(r.hostSeen) || Number(r.createdAt) || 0) < 90000).slice(-100);
