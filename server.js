@@ -13736,19 +13736,22 @@ async function apiRoute(req, res, urlPath) {
       /* PANDY Live (Oun 2026-12-30): like before SFU, NO seats/guests.
          Host alone publishes camera+voice+music; listeners canPublish=false
          in their LiveKit token, only comment/heart/gift via data channel.
-         PANDY identity verified against DB4 then DB3 /me; LiveKit secret
+         PANDY identity auto-switch verified against all 4 servers /me; LiveKit secret
          stays on this server, never returned. */
       if (req.method === 'POST' && urlPath.startsWith('/api/pandy/live/')) {
         const body = await readJSONBody(req, 64 * 1024);
         const ptok = String((body && body.pandyToken) || '').trim();
         if (!ptok) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនី PANDY សិន' });
         let puser = null;
-        for (const base of ['https://pandy-db4.hoeunsok138.workers.dev', 'https://pandy-ai.skhoeun75.workers.dev']) {
-          try {
-            const rr = await fetch(base + '/me', { headers: { Authorization: 'Bearer ' + ptok }, signal: AbortSignal.timeout(7000) });
-            const jj = await rr.json().catch(() => ({}));
-            if (rr.ok && jj && jj.user && jj.user.id) { puser = jj.user; break; }
-          } catch (e) {}
+        /* web320 auto-switch built in: try all 4 servers, one fails/limited
+           -> working one serves in same tap. Parallel so no long wait. */
+        const liveBases = ['https://pandy-db4.hoeunsok138.workers.dev','https://pandy-ai.skhoeun75.workers.dev','https://pandy-api.hoeunsok138.workers.dev','https://pandy-videos.ounlyna055.workers.dev'];
+        const tryMe = async (base, tok) => { try { const rr = await fetch(base + '/me', { headers: { Authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(7000) }); const jj = await rr.json().catch(() => ({})); return (rr.ok && jj && jj.user && jj.user.id) ? jj.user : null; } catch (e) { return null; } };
+        puser = (await Promise.all(liveBases.map((b) => tryMe(b, ptok)))).find(Boolean) || null;
+        if (!puser && body && body.pandyRefresh) {
+          const rt = String(body.pandyRefresh).trim();
+          const refreshed = await Promise.all(liveBases.map(async (base) => { try { const rr = await fetch(base + '/session/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refresh_token: rt }), signal: AbortSignal.timeout(7000) }); const jj = await rr.json().catch(() => ({})); return (rr.ok && jj && jj.token) ? jj.token : null; } catch (e) { return null; } }));
+          for (const tok2 of refreshed.filter(Boolean)) { puser = (await Promise.all(liveBases.map((b) => tryMe(b, tok2)))).find(Boolean) || null; if (puser) break; }
         }
         if (!puser) return sendJSON(res, 200, { ok: false, error: 'គណនី PANDY ផុតកំណត់ សូមបើក App វិញម្ដង' });
         if (!Array.isArray(data.pandyLiveRooms)) data.pandyLiveRooms = [];
