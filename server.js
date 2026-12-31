@@ -11084,19 +11084,20 @@ async function apiRoute(req, res, urlPath) {
       /* owner verify: token -> /me on DB3/DB4/DB1; verified hashes
          cached 7d so Admin still works while old DBs quota-stuck */
       const tok=String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+      const rtok=String(req.headers['x-pandy-refresh']||'');
       const tokHash=tok?crypto.createHash('sha256').update(tok).digest('hex'):'';
       const vcache=globalThis.__pandyOwnerVerified||(globalThis.__pandyOwnerVerified={});
       let owner=!!(tokHash&&vcache[tokHash]>now);
-      if(!owner&&tok){
-        for(const base of ['https://pandy-ai.skhoeun75.workers.dev','https://pandy-db4.hoeunsok138.workers.dev','https://pandy-api.hoeunsok138.workers.dev']){
-          try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),4000);
-            const r=await fetch(base+'/me',{headers:{Authorization:'Bearer '+tok},signal:ctl.signal});clearTimeout(tm);
-            const d=await r.json().catch(()=>null);const u=d&&(d.user||d);
-            if(r.ok&&u&&(u.is_owner||String(u.google_email||u.email||'').toLowerCase()==='hoeunsok138@gmail.com')){
-              owner=true;vcache[tokHash]=now+7*864e5;break}
-            if(r.ok&&u&&u.id)break; /* real non-owner */
-          }catch(e){}
-        }
+      if(!owner&&(tok||rtok)){
+        const bases=['https://pandy-db4.hoeunsok138.workers.dev','https://pandy-ai.skhoeun75.workers.dev','https://pandy-api.hoeunsok138.workers.dev'];
+        const check=async(base,t)=>{try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),6000);
+          const r=await fetch(base+'/me',{headers:{Authorization:'Bearer '+t},signal:ctl.signal});clearTimeout(tm);
+          const d=await r.json().catch(()=>null);const u=d&&(d.user||d);
+          return !!(r.ok&&u&&(u.is_owner===true||u.is_owner===1||u.isOwner===true||String(u.google_email||u.email||'').toLowerCase()==='hoeunsok138@gmail.com'));
+        }catch(e){return false}};
+        const tries=[];for(const b of bases){if(tok)tries.push(check(b,tok));if(rtok&&rtok!==tok)tries.push(check(b,rtok))}
+        owner=(await Promise.all(tries)).some(Boolean);
+        if(owner&&tokHash)vcache[tokHash]=now+7*864e5;
       }
       if(!owner)return sendJSON(res,403,{ok:false,error:'owner only',owner_only:true});
       const cache=globalThis.__pandyQuotaCache;
