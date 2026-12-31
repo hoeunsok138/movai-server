@@ -8644,11 +8644,17 @@ async function apiRoute(req, res, urlPath) {
         if (typeof body.email === 'string') genCtx.email = body.email;
       }
       try {
-        // Video Generate lock (owner order 2026-11-24): locked by
-        // default; when locked, refuse BEFORE any credit deduction
-        // or provider call.
+        // Video Generate lock (owner order 2026-11-24; web345 Oun
+        // 2026-12-31 ordered connect-and-try): Admin lock still blocks
+        // normal users, but the verified PANDY owner may test. Identity
+        // is verified from X-Pandy-Token against PANDY /me — a forged
+        // email in the body never unlocks it. Refuse locked non-owner
+        // BEFORE any credit deduction or provider call.
         const _fs = await featureSettingsLoad();
-        if (_fs.videoGenLocked) return sendJSON(res, 200, { ok: false, error: 'Video Generate ត្រូវបានបិទដោយ Admin · Video generation is disabled by the Admin', code: 'video_gen_locked' });
+        const _vidIdentity = await pandyResolveAiIdentity(req).catch(() => null);
+        const _vidOwnerTest = !!(_vidIdentity && !_vidIdentity.error && (_vidIdentity.isOwner || normEmail(_vidIdentity.email) === PANDY_OWNER_MOVAI_EMAIL || normEmail(_vidIdentity.googleEmail) === PANDY_OWNER_MOVAI_EMAIL));
+        if (_vidIdentity && !_vidIdentity.error && _vidIdentity.email && body && typeof body === 'object') body.email = _vidIdentity.email;
+        if (_fs.videoGenLocked && !_vidOwnerTest) return sendJSON(res, 200, { ok: false, error: 'Video Generate នៅបិទសម្រាប់អ្នកប្រើទូទៅ · ម្ចាស់ PANDY អាចសាកបាន · Video generation is locked for normal users; the PANDY owner can test it', code: 'video_gen_locked' });
         if (!body || typeof body.prompt !== 'string' || !body.prompt.trim()) return sendJSON(res, 200, { ok: false, error: 'សូមសរសេរ prompt ជាមុនសិន' });
         if (!normEmail(body.email)) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
         const provider = body.provider;
@@ -8759,7 +8765,7 @@ async function apiRoute(req, res, urlPath) {
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Magic Hour Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Magic Hour: request failed' });
           }
-          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _dedVid.credits, songCredits: _dedVid.songCredits, videoModel: vidModel, videoRate: vidRate, videoCost: vidCost, duration, videoKind: _vidKind });
+          return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _dedVid.credits, songCredits: _dedVid.songCredits, videoModel: vidModel, videoRate: vidRate, videoCost: vidCost, duration, videoKind: _vidKind, ownerTest: _vidOwnerTest, provider: 'magichour', origin: 'server-ai-provider' });
         }
         if (provider === 'tavus') {
           const replicaId = String(body.replicaId || '').trim();
