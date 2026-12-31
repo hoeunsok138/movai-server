@@ -11130,6 +11130,127 @@ async function apiRoute(req, res, urlPath) {
     } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e)}); }
   }
 
+
+  /* web337 Oun: Chat identity ONE head. Old DBs each held own copy:
+     sender wrote DB4, recipient synced DB3 empty -> no reply, users
+     did not recognise who is who, duplicate owner rows. Canonical
+     chat lives in Supabase records keyed by username (same account
+     on all 7), thread identical both sides, real name/photo/@user
+     carried on every message. Owner deduped to one Admin row. */
+  if (urlPath.startsWith('/api/pandy/chat/')) {
+    try {
+      const tok=String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+      const rtok=String(req.headers['x-pandy-refresh']||'');
+      const bases=['https://pandy-db4.hoeunsok138.workers.dev','https://pandy-ai.skhoeun75.workers.dev','https://pandy-api.hoeunsok138.workers.dev'];
+      const who=async(t)=>{if(!t)return null;const rs=await Promise.all(bases.map(async b=>{try{
+        const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),6000);
+        const r=await fetch(b+'/me',{headers:{Authorization:'Bearer '+t},signal:ctl.signal});clearTimeout(tm);
+        const d=await r.json().catch(()=>null);const u=d&&(d.user||d);
+        return (r.ok&&u&&(u.id||u.username))?u:null;}catch(e){return null}}));
+        return rs.find(Boolean)||null;};
+      const meUser=(await who(tok))||(rtok&&rtok!==tok?await who(rtok):null);
+      if(!meUser)return sendJSON(res,401,{ok:false,error:'login required'});
+      const myUser=String(meUser.username||meUser.user||'').trim();
+      if(!myUser)return sendJSON(res,401,{ok:false,error:'username required'});
+      const myName=String(meUser.name||meUser.display_name||myUser);
+      const myPhoto=String(meUser.photo||meUser.avatar||meUser.avatar_url||'').slice(0,200000);
+      const myOwner=meUser.is_owner===true||meUser.is_owner===1||meUser.isOwner===true||
+        String(meUser.google_email||meUser.email||'').toLowerCase()==='hoeunsok138@gmail.com';
+      const {Supabase3}=require('./pandy-supabase3');
+      const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
+      if(!sb.enabled())return sendJSON(res,503,{ok:false,error:'supabase not configured'});
+      const key=u=>'u:'+String(u||'').trim().toLowerCase();
+      try{await sb.upsertDirectory({user_id:key(myUser),username:myUser,display_name:myName,avatar_url:myPhoto||null})}catch(e){}
+      const act=urlPath.slice('/api/pandy/chat/'.length);
+      if(act==='send'&&req.method==='POST'){
+        const body=await readJSONBody(req,900*1024);
+        const toUser=String(body.to_username||'').trim();
+        if(!toUser||toUser.toLowerCase()===myUser.toLowerCase())
+          return sendJSON(res,400,{ok:false,error:'recipient required'});
+        let dir=null;try{const rows=await sb.findDirectory(toUser);dir=Array.isArray(rows)?rows[0]:null}catch(e){}
+        const msg={id:'cm_'+Date.now().toString(36)+crypto.randomBytes(6).toString('hex'),
+          client_id:String(body.client_id||''),type:String(body.type||'text'),
+          text:String(body.text||'').slice(0,4000),
+          data:String(body.data||'').length<650000?String(body.data||''):'',
+          dur:Number(body.dur||0),reply_text:String(body.reply_text||'').slice(0,500),
+          sender_username:myUser,sender_name:myName,sender_photo:myPhoto,sender_owner:myOwner,
+          recipient_username:dir?dir.username:toUser,
+          recipient_name:String((dir&&dir.display_name)||body.to_name||toUser),
+          recipient_photo:String((dir&&dir.avatar_url)||body.to_photo||'').slice(0,200000),
+          created_at:Date.now()};
+        /* idempotent retry: same client_id already stored -> same id */
+        if(msg.client_id){try{const prev=await sb.listRecords(key(myUser),'chat_msg',50);
+          const hit=(prev||[]).map(r=>r.payload).find(x=>x&&x.client_id===msg.client_id);
+          if(hit)return sendJSON(res,200,{ok:true,id:hit.id,delivered:true,via:'rotate7-chat',dedup:true});}catch(e){}}
+        await sb.putRecord(key(myUser),'chat_msg',msg);
+        await sb.putRecord(key(msg.recipient_username),'chat_msg',msg);
+        return sendJSON(res,200,{ok:true,id:msg.id,delivered:true,via:'rotate7-chat',
+          recipient:{username:msg.recipient_username,name:msg.recipient_name,photo:msg.recipient_photo}});
+      }
+      if(act==='sync'&&req.method==='GET'){
+        const since=Number(new URL(req.url,'http://x').searchParams.get('since')||0);
+        const rows=await sb.listRecords(key(myUser),'chat_msg',200).catch(()=>[]);
+        const seen={},msgs=[];
+        for(const r of rows||[]){const m=r.payload;if(!m||seen[m.id])continue;seen[m.id]=1;
+          if(since&&m.created_at<since-1000)continue;
+          msgs.push({...m,from_me:String(m.sender_username).toLowerCase()===myUser.toLowerCase()});}
+        msgs.sort((a,b)=>a.created_at-b.created_at);
+        /* read receipts: peer read records */
+        const peers=[...new Set(msgs.filter(m=>m.from_me).map(m=>m.recipient_username))].slice(0,20);
+        const reads={};
+        await Promise.all(peers.map(async pu=>{try{
+          const rr=await sb.listRecords(key(pu),'chat_read',20);
+          for(const r of rr||[]){const p=r.payload;
+            if(p&&String(p.peer_username).toLowerCase()===myUser.toLowerCase())
+              reads[pu.toLowerCase()]=Math.max(reads[pu.toLowerCase()]||0,p.at||0);}}catch(e){}}));
+        for(const m of msgs)if(m.from_me&&reads[String(m.recipient_username).toLowerCase()]>=m.created_at)
+          m.read_at=reads[String(m.recipient_username).toLowerCase()];
+        return sendJSON(res,200,{ok:true,messages:msgs,via:'rotate7-chat',me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner}});
+      }
+      if(act==='read'&&req.method==='POST'){
+        const body=await readJSONBody(req,16*1024);
+        const peer=String(body.peer_username||'').trim();
+        if(peer)await sb.putRecord(key(myUser),'chat_read',{peer_username:peer,at:Date.now()});
+        return sendJSON(res,200,{ok:true});
+      }
+      if(act==='people'&&req.method==='GET'){
+        const dir=await sb.listDirectory(300).catch(()=>[]);
+        const old=await Promise.all(bases.map(async b=>{try{
+          const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),5000);
+          const r=await fetch(b+'/chat/people',{headers:{Authorization:'Bearer '+tok},signal:ctl.signal});
+          clearTimeout(tm);const d=await r.json().catch(()=>null);
+          return (d&&d.people)||[];}catch(e){return[]}}));
+        const byKey={},out=[];
+        const isOwnerRow=(u,n,o,e)=>o===true||o===1||String(e||'').toLowerCase()==='hoeunsok138@gmail.com'||
+          String(u||'').trim()==='\u1794\u1784\u1798\u17bc\u179c'||String(n||'').trim()==='\u1794\u1784\u1798\u17bc\u179c';
+        const add=(u,n,photo,owner,online,verified)=>{
+          u=String(u||'').trim();if(!u)return;
+          if(u.toLowerCase()===myUser.toLowerCase()&&!myOwner)return;
+          const own=isOwnerRow(u,n,owner,'');
+          const k=own?'__owner__':u.toLowerCase();
+          const row={id:k==='__owner__'?'\u1794\u1784\u1798\u17bc\u179c':u,username:own?'\u1794\u1784\u1798\u17bc\u179c':u,
+            name:own?'\u1794\u1784\u1798\u17bc\u179c':(n||u),photo:photo||'',avatar:photo||'',
+            is_owner:own,admin:own,online:!!online,verified:!!verified||own,real:true};
+          const ex=byKey[k];
+          if(!ex){byKey[k]=row;out.push(row);return}
+          /* real photo wins over cartoon/empty; longer data = real upload */
+          if(row.photo&&(!ex.photo||row.photo.length>ex.photo.length)){ex.photo=row.photo;ex.avatar=row.photo}
+          if(row.online)ex.online=true;if(row.verified)ex.verified=true;
+          if(!own&&n&&ex.name===ex.username)ex.name=n;};
+        for(const r of dir||[])add(r.username,r.display_name,r.avatar_url,false,false,false);
+        for(const list of old)for(const x of list)
+          add(x.username||x.user,x.name,x.photo||x.avatar||x.avatarData,x.is_owner||x.isOwner,x.online,x.verified);
+        if(myOwner)add(myUser,myName,myPhoto,true,true,true);
+        const people=out.filter(x=>!(x.username.toLowerCase()===myUser.toLowerCase()&&!myOwner))
+          .filter(x=>!myOwner||x.username.toLowerCase()!==myUser.toLowerCase()||x.is_owner);
+        /* owner sees self as Admin row only once; others see owner Admin */
+        return sendJSON(res,200,{ok:true,people:people.filter(x=>x.username.toLowerCase()!==myUser.toLowerCase()),
+          me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner},via:'rotate7-chat'});
+      }
+      return sendJSON(res,404,{ok:false,error:'chat route not found'});
+    } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e)}); }
+  }
+
   if (urlPath === '/api/pandy/rotate7/status' && req.method === 'GET') {
     try {
       const now=Date.now();
@@ -11145,7 +11266,7 @@ async function apiRoute(req, res, urlPath) {
         const check=async(base,t)=>{try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),6000);
           const r=await fetch(base+'/me',{headers:{Authorization:'Bearer '+t},signal:ctl.signal});clearTimeout(tm);
           const d=await r.json().catch(()=>null);const u=d&&(d.user||d);
-          return !!(r.ok&&u&&(u.is_owner===true||u.is_owner===1||u.isOwner===true||String(u.google_email||u.email||'').toLowerCase()==='hoeunsok138@gmail.com'));
+          return !!(r.ok&&u&&(u.is_owner===true||u.is_owner===1||u.isOwner===true||String(u.google_email||u.email||'').toLowerCase()==='hoeunsok138@gmail.com'||String(u.username||'').trim()==='\u1794\u1784\u1798\u17bc\u179c'));
         }catch(e){return false}};
         const tries=[];for(const b of bases){if(tok)tries.push(check(b,tok));if(rtok&&rtok!==tok)tries.push(check(b,rtok))}
         owner=(await Promise.all(tries)).some(Boolean);
