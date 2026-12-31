@@ -9594,9 +9594,10 @@ async function apiRoute(req, res, urlPath) {
           }
           // v2.2.58: record-info is only a FALLBACK (the webhook is the
           // primary source) — throttle it to one Suno call per taskId
-          // per 12s even though the client polls every 5s.
+          // per 2.5s (web344 Oun: song finished must appear same moment;
+          // webhook state above is checked every poll with no throttle).
           var _riCached = sunoRecInfoCache.get(jobId);
-          if (_riCached && _riCached.out && Date.now() - _riCached.at < 12000) {
+          if (_riCached && _riCached.out && Date.now() - _riCached.at < 2500) {
             return sendJSON(res, 200, Object.assign({ ok: true }, _riCached.out));
           }
           let out;
@@ -9678,7 +9679,7 @@ async function apiRoute(req, res, urlPath) {
             }
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed' });
           }
-          try { sunoRecInfoCache.set(jobId, { at: Date.now(), out }); if (sunoRecInfoCache.size > 200) { const _rk = sunoRecInfoCache.keys().next().value; sunoRecInfoCache.delete(_rk); } } catch (e) {}
+          try { if (out && out.status === 'working' && out.providerStatus === 'queued') sunoRecInfoCache.set(jobId, { at: Date.now(), out }); else sunoRecInfoCache.delete(jobId); if (sunoRecInfoCache.size > 200) { const _rk = sunoRecInfoCache.keys().next().value; sunoRecInfoCache.delete(_rk); } } catch (e) {}
           return sendJSON(res, 200, Object.assign({ ok: true }, out));
         }
         if (provider === 'musicapi') {
@@ -18858,7 +18859,7 @@ async function apiRoute(req, res, urlPath) {
           if (ss && ss.status === 'generating') return sendJSON(res, 200, Object.assign({ ok: true, status: 'working', providerStatus: 'text', lyrics: ss.lyrics || '' }, modelFields));
           return apiV1Err(res, 500, (e && e.message) || 'Suno: request failed');
         }
-        try { sunoRecInfoCache.set(jobId, { at: Date.now(), out }); if (sunoRecInfoCache.size > 200) { const rk = sunoRecInfoCache.keys().next().value; sunoRecInfoCache.delete(rk); } } catch (e) {}
+        try { if (out && out.status === 'working' && out.providerStatus === 'queued') sunoRecInfoCache.set(jobId, { at: Date.now(), out }); else sunoRecInfoCache.delete(jobId); if (sunoRecInfoCache.size > 200) { const rk = sunoRecInfoCache.keys().next().value; sunoRecInfoCache.delete(rk); } } catch (e) {}
         return sendJSON(res, 200, Object.assign({ ok: true }, out, modelFields));
       } catch (e) { return apiV1Err(res, 500, 'Suno: request failed — ' + (e && e.message ? e.message : 'unknown')); }
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'Bad request', 'Bad request')));
