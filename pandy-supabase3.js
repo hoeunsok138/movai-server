@@ -83,9 +83,16 @@ class Supabase3{
    (kind?'&kind=eq.'+encodeURIComponent(kind):'')+'&select=*&order=created_at.desc&limit='+Math.min(200,limit)})}
  // New job runs on freest shard; caller supplies UUID so retry/rotate is idempotent.
  async submitJob(userId,kind,request,jobId){const home=homeShard(userId);
-  return this.rotate(s=>this.req(s,'pandy_jobs3',{method:'POST',
+  /* web340 assignments: 5=Create Image/Ai, 6=Song/Video, 7=Chat/Friend.
+     Preferred shard first, rotate fallback same call if busy/quota. */
+  const hint=String(kind+' '+JSON.stringify(request||{})).toLowerCase();
+  const pref=/chat|friend/.test(hint)?3:/song|video|music|mv/.test(hint)?2:1;
+  const order=[pref,1,2,3].filter((v,i,a)=>a.indexOf(v)===i)
+    .map(id=>this.shard(id)).filter(Boolean);
+  let last;for(const s of order){try{return await this.req(s,'pandy_jobs3',{method:'POST',
    query:'on_conflict=id',prefer:'resolution=ignore-duplicates,return=representation',
-   body:{id:jobId,user_id:String(userId),home_shard:home,run_shard:s.id,kind,request}}))}
+   body:{id:jobId,user_id:String(userId),home_shard:home,run_shard:s.id,kind,request}})}
+   catch(e){last=e}}throw last||new Error('jobs unavailable')}
  async updateJob(jobId,patch){const out=await Promise.allSettled(this.shards.map(s=>this.req(s,'pandy_jobs3',{method:'PATCH',query:'id=eq.'+jobId,body:{...patch,updated_at:new Date().toISOString()}})));return out.some(x=>x.status==='fulfilled')}
  async pendingJobs(limit=20){const all=await Promise.allSettled(this.shards.map(s=>
    this.req(s,'pandy_jobs3',{query:'status=eq.pending&select=*&order=created_at.asc&limit='+limit})));

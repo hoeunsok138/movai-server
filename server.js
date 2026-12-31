@@ -11163,14 +11163,36 @@ async function apiRoute(req, res, urlPath) {
       const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
       if(!sb.enabled())return sendJSON(res,503,{ok:false,error:'supabase not configured'});
       const key=u=>'u:'+String(u||'').trim().toLowerCase();
-      try{await sb.upsertDirectory({user_id:key(myUser),username:myUser,display_name:myName,avatar_url:myPhoto||null})}catch(e){}
+      /* web340 Oun: 7th server Supabase3 = dedicated Chat+AddFriend room.
+         Writes shard3 first, fallback 2->1 same tap. Reads merge all
+         shards (existing records migrate/sync, deduped by id). */
+      const roomOrder=[3,2,1].map(id=>sb.shard(id)).filter(Boolean);
+      const roomPut=async(uid,kind,payload)=>{let last;for(const sh of roomOrder){
+        try{return await sb.req(sh,'pandy_records3',{method:'POST',body:{user_id:String(uid),kind,payload}})}catch(e){last=e}}
+        throw last||new Error('chat room unavailable')};
+      const roomList=async(uid,kind,limit=200)=>{
+        const sets=await Promise.all(roomOrder.map(sh=>sb.req(sh,'pandy_records3',
+          {query:'user_id=eq.'+encodeURIComponent(uid)+'&kind=eq.'+encodeURIComponent(kind)+'&select=*&order=created_at.desc&limit='+limit}).catch(()=>[])));
+        const seen={},out=[];for(const r of sets.flat()){const pid=r.payload&&r.payload.id;
+          const k=pid||r.id;if(seen[k])continue;seen[k]=1;out.push(r)}return out};
+      const roomDirPut=async()=>{const row={user_id:key(myUser),username:myUser,display_name:myName,
+        avatar_url:myPhoto||null,home_shard:3,updated_at:new Date().toISOString()};
+        for(const sh of roomOrder){try{await sb.req(sh,'pandy_directory',
+          {method:'POST',query:'on_conflict=user_id',prefer:'resolution=merge-duplicates,return=representation',body:row});return}catch(e){}}};
+      const roomDirFind=async(u)=>{for(const sh of roomOrder){try{const r=await sb.req(sh,'pandy_directory',
+        {query:'username=eq.'+encodeURIComponent(u)+'&select=*&limit=1'});if(r&&r[0])return r}catch(e){}}return[]};
+      const roomDirList=async()=>{const seen={},out=[];
+        for(const sh of roomOrder){try{const r=await sb.req(sh,'pandy_directory',{query:'select=*&limit=300'});
+          for(const x of r||[]){const k=String(x.username||'').toLowerCase();if(k&&!seen[k]){seen[k]=1;out.push(x)}}}catch(e){}}
+        return out};
+      try{await roomDirPut()}catch(e){}
       const act=urlPath.slice('/api/pandy/chat/'.length);
       if(act==='send'&&req.method==='POST'){
         const body=await readJSONBody(req,900*1024);
         const toUser=canon(body.to_username||'');
         if(!toUser||toUser.toLowerCase()===myUser.toLowerCase())
           return sendJSON(res,400,{ok:false,error:'recipient required'});
-        let dir=null;try{const rows=await sb.findDirectory(toUser);dir=Array.isArray(rows)?rows[0]:null}catch(e){}
+        let dir=null;try{const rows=await roomDirFind(toUser);dir=Array.isArray(rows)?rows[0]:null}catch(e){}
         const msg={id:'cm_'+Date.now().toString(36)+crypto.randomBytes(6).toString('hex'),
           client_id:String(body.client_id||''),type:String(body.type||'text'),
           text:String(body.text||'').slice(0,4000),
@@ -11182,18 +11204,18 @@ async function apiRoute(req, res, urlPath) {
           recipient_photo:String((dir&&dir.avatar_url)||body.to_photo||'').slice(0,200000),
           created_at:Date.now()};
         /* idempotent retry: same client_id already stored -> same id */
-        if(msg.client_id){try{const prev=await sb.listRecords(key(myUser),'chat_msg',50);
+        if(msg.client_id){try{const prev=await roomList(key(myUser),'chat_msg',50);
           const hit=(prev||[]).map(r=>r.payload).find(x=>x&&x.client_id===msg.client_id);
-          if(hit)return sendJSON(res,200,{ok:true,id:hit.id,delivered:true,via:'rotate7-chat',dedup:true});}catch(e){}}
-        await sb.putRecord(key(myUser),'chat_msg',msg);
-        await sb.putRecord(key(msg.recipient_username),'chat_msg',msg);
-        return sendJSON(res,200,{ok:true,id:msg.id,delivered:true,via:'rotate7-chat',
+          if(hit)return sendJSON(res,200,{ok:true,id:hit.id,delivered:true,via:'server7-chat-room',dedup:true});}catch(e){}}
+        await roomPut(key(myUser),'chat_msg',msg);
+        await roomPut(key(msg.recipient_username),'chat_msg',msg);
+        return sendJSON(res,200,{ok:true,id:msg.id,delivered:true,via:'server7-chat-room',room:7,
           recipient:{username:msg.recipient_username,name:msg.recipient_name,photo:msg.recipient_photo}});
       }
       if(act==='sync'&&req.method==='GET'){
         const since=Number(new URL(req.url,'http://x').searchParams.get('since')||0);
         const aliasKeys=myUser===OWNER?[key(OWNER),key('hoeunsok138')]:[key(myUser)];
-        const rowSets=await Promise.all(aliasKeys.map(k=>sb.listRecords(k,'chat_msg',200).catch(()=>[])));
+        const rowSets=await Promise.all(aliasKeys.map(k=>roomList(k,'chat_msg',200).catch(()=>[])));
         const rows=rowSets.flat();
         const seen={},msgs=[];
         for(const r of rows||[]){const m=r.payload;if(!m||seen[m.id])continue;seen[m.id]=1;
@@ -11204,22 +11226,22 @@ async function apiRoute(req, res, urlPath) {
         const peers=[...new Set(msgs.filter(m=>m.from_me).map(m=>m.recipient_username))].slice(0,20);
         const reads={};
         await Promise.all(peers.map(async pu=>{try{
-          const rr=await sb.listRecords(key(pu),'chat_read',20);
+          const rr=await roomList(key(pu),'chat_read',20);
           for(const r of rr||[]){const p=r.payload;
             if(p&&String(p.peer_username).toLowerCase()===myUser.toLowerCase())
               reads[pu.toLowerCase()]=Math.max(reads[pu.toLowerCase()]||0,p.at||0);}}catch(e){}}));
         for(const m of msgs)if(m.from_me&&reads[String(m.recipient_username).toLowerCase()]>=m.created_at)
           m.read_at=reads[String(m.recipient_username).toLowerCase()];
-        return sendJSON(res,200,{ok:true,messages:msgs,via:'rotate7-chat',me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner}});
+        return sendJSON(res,200,{ok:true,messages:msgs,via:'server7-chat-room',room:7,unread:msgs.filter(m=>!m.from_me).length,me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner}});
       }
       if(act==='read'&&req.method==='POST'){
         const body=await readJSONBody(req,16*1024);
         const peer=canon(body.peer_username||'');
-        if(peer)await sb.putRecord(key(myUser),'chat_read',{peer_username:peer,at:Date.now()});
+        if(peer)await roomPut(key(myUser),'chat_read',{id:'cr_'+Date.now(),peer_username:peer,at:Date.now()});
         return sendJSON(res,200,{ok:true});
       }
       if(act==='people'&&req.method==='GET'){
-        const dir=await sb.listDirectory(300).catch(()=>[]);
+        const dir=await roomDirList().catch(()=>[]);
         const old=await Promise.all(bases.map(async b=>{try{
           const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),5000);
           const r=await fetch(b+'/chat/people',{headers:{Authorization:'Bearer '+tok},signal:ctl.signal});
@@ -11250,7 +11272,66 @@ async function apiRoute(req, res, urlPath) {
           .filter(x=>!myOwner||x.username.toLowerCase()!==myUser.toLowerCase()||x.is_owner);
         /* owner sees self as Admin row only once; others see owner Admin */
         return sendJSON(res,200,{ok:true,people:people.filter(x=>x.username.toLowerCase()!==myUser.toLowerCase()&&!(myOwner&&x.is_owner)),
-          me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner},via:'rotate7-chat'});
+          me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner},via:'server7-chat-room',room:7});
+      }
+
+      /* Add Friend in same Server7 room: request stored for both sides */
+      if(act.startsWith('friend')){
+        const loadReqs=async(u)=>{const rows=await roomList(key(u),'friend_req',200);
+          const byId={};for(const r of rows){const p=r.payload;if(!p||!p.id)continue;
+            if(!byId[p.id]||(p.updated_at||0)>(byId[p.id].updated_at||0))byId[p.id]=p}
+          return Object.values(byId)};
+        const saveReq=async(p)=>{p.updated_at=Date.now();
+          await roomPut(key(p.from_username),'friend_req',p);
+          await roomPut(key(p.to_username),'friend_req',p)};
+        const personOf=(u,n,ph)=>({id:u,username:u,user:u,name:n||u,photo:ph||'',avatarData:ph||''});
+        if(act==='friend/request'&&req.method==='POST'){
+          const body=await readJSONBody(req,16*1024);
+          const toUser=canon(body.to_username||body.to_user_id||'');
+          if(!toUser||toUser.toLowerCase()===myUser.toLowerCase())
+            return sendJSON(res,400,{ok:false,error:'recipient required'});
+          const mine=await loadReqs(myUser);
+          const ex=mine.find(p=>[p.from_username,p.to_username].map(x=>String(x).toLowerCase())
+            .includes(toUser.toLowerCase())&&p.status!=='deleted');
+          if(ex&&ex.status==='accepted')return sendJSON(res,200,{ok:true,status:'accepted',room:7});
+          if(ex&&ex.status==='pending'&&ex.to_username.toLowerCase()===myUser.toLowerCase())
+            return sendJSON(res,200,{ok:true,status:'incoming_pending',room:7});
+          if(ex&&ex.status==='pending')return sendJSON(res,200,{ok:true,status:'pending',room:7});
+          let dir=null;try{const rows=await roomDirFind(toUser);dir=rows&&rows[0]}catch(e){}
+          const p={id:'fr_'+Date.now().toString(36)+crypto.randomBytes(5).toString('hex'),
+            from_username:myUser,from_name:myName,from_photo:myPhoto,
+            to_username:dir?dir.username:toUser,to_name:toUser===OWNER?OWNER:String((dir&&dir.display_name)||body.to_name||toUser),
+            to_photo:String((dir&&dir.avatar_url)||'').slice(0,200000),status:'pending',created_at:Date.now()};
+          await saveReq(p);
+          return sendJSON(res,200,{ok:true,status:'pending',request_id:p.id,room:7,via:'server7-chat-room'});}
+        if(act==='friend/respond'&&req.method==='POST'){
+          const body=await readJSONBody(req,16*1024);
+          const mine=await loadReqs(myUser);
+          const p=mine.find(x=>x.id===String(body.request_id||''));
+          if(!p)return sendJSON(res,404,{ok:false,error:'request not found'});
+          if(p.to_username.toLowerCase()!==myUser.toLowerCase())
+            return sendJSON(res,403,{ok:false,error:'recipient only confirm'});
+          p.status=body.accept?'accepted':'deleted';await saveReq(p);
+          return sendJSON(res,200,{ok:true,status:p.status,room:7});}
+        if((act==='friend/cancel'||act==='friend/remove')&&req.method==='POST'){
+          const body=await readJSONBody(req,16*1024);
+          const toUser=canon(body.to_username||body.to_user_id||'');
+          const mine=await loadReqs(myUser);
+          const p=mine.find(x=>[x.from_username,x.to_username].map(y=>String(y).toLowerCase())
+            .includes(toUser.toLowerCase())&&x.status!=='deleted');
+          if(p){p.status='deleted';await saveReq(p)}
+          return sendJSON(res,200,{ok:true,room:7});}
+        if(act==='friend/requests'&&req.method==='GET'){
+          const mine=(await loadReqs(myUser)).filter(p=>p.status!=='deleted');
+          const incoming=mine.filter(p=>p.status==='pending'&&p.to_username.toLowerCase()===myUser.toLowerCase())
+            .map(p=>({...personOf(p.from_username,p.from_name,p.from_photo),request_id:p.id}));
+          const outgoing=mine.filter(p=>p.status==='pending'&&p.from_username.toLowerCase()===myUser.toLowerCase())
+            .map(p=>({...personOf(p.to_username,p.to_name,p.to_photo),request_id:p.id}));
+          const friends=mine.filter(p=>p.status==='accepted').map(p=>
+            p.from_username.toLowerCase()===myUser.toLowerCase()
+              ?personOf(p.to_username,p.to_name,p.to_photo)
+              :personOf(p.from_username,p.from_name,p.from_photo));
+          return sendJSON(res,200,{ok:true,incoming,outgoing,friends,room:7,via:'server7-chat-room'});}
       }
       return sendJSON(res,404,{ok:false,error:'chat route not found'});
     } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e)}); }
@@ -11343,7 +11424,7 @@ async function apiRoute(req, res, urlPath) {
       const data={ok:true,total:7,owner_only:true,head:'ក្បាលម៉ាស៊ីន 1 · Website PANDY',
         servers:all,free:all.filter(x=>x.status==='free').length,alerts,
         last_rotation:globalThis.__pandyRotate7Last||null,
-        groups:['Account / Profile','Feed / Post','Chat / Call','Friend / Notification / Search / QR',
+        assignments:[{n:1,name:'Database 1 · ចាស់',job:'Video / Karaoke'},{n:2,name:'Database 2 · ចាស់',job:'Video / Channel'},{n:3,name:'Database 3 · ចាស់',job:'Website / Account'},{n:4,name:'Database 4 · ចាស់',job:'Website / Feed / Push'},{n:5,name:'Supabase 1',job:'Create Image / Ai Jobs'},{n:6,name:'Supabase 2',job:'Song / Video Create Jobs'},{n:7,name:'Supabase 3',job:'Chat + Add Friend ដាច់ដោយឡែក'}],groups:['Account / Profile','Feed / Post','Chat / Call','Friend / Notification / Search / QR',
           'Ai Image / Song / Video','Ai Text / Translate / CV / Dub','Builder / Games',
           'Music / Channel','Video / Karaoke','Live / Gift','Purchase / Verify / Discount',
           'Admin / Report / Security / Update'],
