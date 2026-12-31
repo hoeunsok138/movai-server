@@ -11030,9 +11030,9 @@ async function apiRoute(req, res, urlPath) {
         let buf = Buffer.from(texts.join(''), 'base64');
         if (v.apk && v.apk.size && buf.length !== v.apk.size) buf = Buffer.concat(texts.map((t) => Buffer.from(t, 'base64')));
         if (v.apk && v.apk.size && buf.length !== v.apk.size) throw new Error('size');
-        cache.buf = buf; cache.at = Date.now();
+        cache.buf = buf; cache.at = Date.now(); cache.name = 'PANDY-' + ((v.apk && v.apk.versionName) || v.versionName || '2.2') + '.apk';
       }
-      res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Length': cache.buf.length, 'Content-Disposition': 'attachment; filename="PANDY-2.1.apk"', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=3600' });
+      res.writeHead(200, { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Length': cache.buf.length, 'Content-Disposition': 'attachment; filename="' + (cache.name || 'PANDY-2.2.apk') + '"', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=3600' });
       res.end(cache.buf); return;
     } catch (e) { return sendJSON(res, 502, { ok: false, error: 'download failed, try again' }); }
   }
