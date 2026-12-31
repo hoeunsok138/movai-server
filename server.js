@@ -11150,12 +11150,15 @@ async function apiRoute(req, res, urlPath) {
         return rs.find(Boolean)||null;};
       const meUser=(await who(tok))||(rtok&&rtok!==tok?await who(rtok):null);
       if(!meUser)return sendJSON(res,401,{ok:false,error:'login required'});
-      const myUser=String(meUser.username||meUser.user||'').trim();
+      const OWNER='\u1794\u1784\u1798\u17bc\u179c';
+      const canon=u=>{u=String(u||'').trim();return (u===OWNER||u.toLowerCase()==='hoeunsok138')?OWNER:u};
+      const rawUser=String(meUser.username||meUser.user||'').trim();
+      const myUser=canon(rawUser);
       if(!myUser)return sendJSON(res,401,{ok:false,error:'username required'});
-      const myName=String(meUser.name||meUser.display_name||myUser);
+      const myName=myUser===OWNER?OWNER:String(meUser.name||meUser.display_name||myUser);
       const myPhoto=String(meUser.photo||meUser.avatar||meUser.avatar_url||'').slice(0,200000);
       const myOwner=meUser.is_owner===true||meUser.is_owner===1||meUser.isOwner===true||
-        String(meUser.google_email||meUser.email||'').toLowerCase()==='hoeunsok138@gmail.com';
+        String(meUser.google_email||meUser.email||'').toLowerCase()==='hoeunsok138@gmail.com'||myUser===OWNER;
       const {Supabase3}=require('./pandy-supabase3');
       const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
       if(!sb.enabled())return sendJSON(res,503,{ok:false,error:'supabase not configured'});
@@ -11164,7 +11167,7 @@ async function apiRoute(req, res, urlPath) {
       const act=urlPath.slice('/api/pandy/chat/'.length);
       if(act==='send'&&req.method==='POST'){
         const body=await readJSONBody(req,900*1024);
-        const toUser=String(body.to_username||'').trim();
+        const toUser=canon(body.to_username||'');
         if(!toUser||toUser.toLowerCase()===myUser.toLowerCase())
           return sendJSON(res,400,{ok:false,error:'recipient required'});
         let dir=null;try{const rows=await sb.findDirectory(toUser);dir=Array.isArray(rows)?rows[0]:null}catch(e){}
@@ -11175,7 +11178,7 @@ async function apiRoute(req, res, urlPath) {
           dur:Number(body.dur||0),reply_text:String(body.reply_text||'').slice(0,500),
           sender_username:myUser,sender_name:myName,sender_photo:myPhoto,sender_owner:myOwner,
           recipient_username:dir?dir.username:toUser,
-          recipient_name:String((dir&&dir.display_name)||body.to_name||toUser),
+          recipient_name:toUser===OWNER?OWNER:String((dir&&dir.display_name)||body.to_name||toUser),
           recipient_photo:String((dir&&dir.avatar_url)||body.to_photo||'').slice(0,200000),
           created_at:Date.now()};
         /* idempotent retry: same client_id already stored -> same id */
@@ -11189,11 +11192,13 @@ async function apiRoute(req, res, urlPath) {
       }
       if(act==='sync'&&req.method==='GET'){
         const since=Number(new URL(req.url,'http://x').searchParams.get('since')||0);
-        const rows=await sb.listRecords(key(myUser),'chat_msg',200).catch(()=>[]);
+        const aliasKeys=myUser===OWNER?[key(OWNER),key('hoeunsok138')]:[key(myUser)];
+        const rowSets=await Promise.all(aliasKeys.map(k=>sb.listRecords(k,'chat_msg',200).catch(()=>[])));
+        const rows=rowSets.flat();
         const seen={},msgs=[];
         for(const r of rows||[]){const m=r.payload;if(!m||seen[m.id])continue;seen[m.id]=1;
           if(since&&m.created_at<since-1000)continue;
-          msgs.push({...m,from_me:String(m.sender_username).toLowerCase()===myUser.toLowerCase()});}
+          m.sender_username=canon(m.sender_username);m.recipient_username=canon(m.recipient_username);if(m.sender_username===OWNER)m.sender_name=OWNER;if(m.recipient_username===OWNER)m.recipient_name=OWNER;msgs.push({...m,from_me:m.sender_username.toLowerCase()===myUser.toLowerCase()});}
         msgs.sort((a,b)=>a.created_at-b.created_at);
         /* read receipts: peer read records */
         const peers=[...new Set(msgs.filter(m=>m.from_me).map(m=>m.recipient_username))].slice(0,20);
@@ -11209,7 +11214,7 @@ async function apiRoute(req, res, urlPath) {
       }
       if(act==='read'&&req.method==='POST'){
         const body=await readJSONBody(req,16*1024);
-        const peer=String(body.peer_username||'').trim();
+        const peer=canon(body.peer_username||'');
         if(peer)await sb.putRecord(key(myUser),'chat_read',{peer_username:peer,at:Date.now()});
         return sendJSON(res,200,{ok:true});
       }
@@ -11222,7 +11227,7 @@ async function apiRoute(req, res, urlPath) {
           return (d&&d.people)||[];}catch(e){return[]}}));
         const byKey={},out=[];
         const isOwnerRow=(u,n,o,e)=>o===true||o===1||String(e||'').toLowerCase()==='hoeunsok138@gmail.com'||
-          String(u||'').trim()==='\u1794\u1784\u1798\u17bc\u179c'||String(n||'').trim()==='\u1794\u1784\u1798\u17bc\u179c';
+          String(u||'').trim()==='\u1794\u1784\u1798\u17bc\u179c'||String(u||'').trim().toLowerCase()==='hoeunsok138'||String(n||'').trim()==='\u1794\u1784\u1798\u17bc\u179c';
         const add=(u,n,photo,owner,online,verified)=>{
           u=String(u||'').trim();if(!u)return;
           if(u.toLowerCase()===myUser.toLowerCase()&&!myOwner)return;
