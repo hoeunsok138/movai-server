@@ -11078,6 +11078,58 @@ async function apiRoute(req, res, urlPath) {
      token), so used = PANDY-head tracked estimate, labelled clearly;
      status free/quota is real-probed. Supabase row counts are real.
      Cached 5 min, light. Alerts at 80/90/100% or quota status. */
+  /* web334 Oun: Admin Monetize Approve failed 'admin route not found'
+     (DB3 worker missing /admin/monetize; decision must persist through
+     Rotate7). Decision stored in Supabase home shard of applicant +
+     app-id index; Admin overlays it, user status reads it. Owner/user
+     verified against old DB /me (DB4/DB3/DB1 parallel). */
+  if (urlPath === '/api/pandy/admin/decide' || urlPath === '/api/pandy/admin/decisions' || urlPath === '/api/pandy/monetize/decision-status') {
+    try {
+      const tok=String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+      const bases=['https://pandy-db4.hoeunsok138.workers.dev','https://pandy-ai.skhoeun75.workers.dev','https://pandy-api.hoeunsok138.workers.dev'];
+      const who=async()=>{const rs=await Promise.all(bases.map(async b=>{try{
+        const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),6000);
+        const r=await fetch(b+'/me',{headers:{Authorization:'Bearer '+tok},signal:ctl.signal});clearTimeout(tm);
+        const d=await r.json().catch(()=>null);const u=d&&(d.user||d);
+        return (r.ok&&u&&(u.id||u.username))?u:null;}catch(e){return null}}));
+        return rs.find(Boolean)||null;};
+      const meUser=tok?await who():null;
+      if(!meUser)return sendJSON(res,401,{ok:false,error:'login required'});
+      const isOwner=meUser.is_owner===true||meUser.is_owner===1||meUser.isOwner===true||
+        String(meUser.google_email||meUser.email||'').toLowerCase()==='hoeunsok138@gmail.com';
+      const {Supabase3}=require('./pandy-supabase3');
+      const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
+      if(!sb.enabled())return sendJSON(res,503,{ok:false,error:'supabase not configured'});
+      if(urlPath==='/api/pandy/admin/decide'&&req.method==='POST'){
+        if(!isOwner)return sendJSON(res,403,{ok:false,error:'owner only'});
+        const body=await readJSONBody(req,64*1024);
+        const kind=['monetize','verify','purchase'].includes(body.kind)?body.kind:'monetize';
+        const status=(body.action==='approve'||body.decision==='approve')?'approved':'rejected';
+        const rec={kind,id:String(body.id||''),user_id:String(body.user_id||''),tier:String(body.tier||'tier1'),
+          status,reason:String(body.reason||'').slice(0,300),at:Date.now()};
+        if(!rec.id)return sendJSON(res,400,{ok:false,error:'id required'});
+        await sb.putRecord(rec.user_id||('app:'+rec.id),'admin_decision',rec);
+        try{await sb.putRecord('app:'+rec.id,'admin_decision',rec)}catch(e){}
+        return sendJSON(res,200,{ok:true,status,via:'rotate7-supabase'});
+      }
+      if(urlPath==='/api/pandy/admin/decisions'){
+        if(!isOwner)return sendJSON(res,403,{ok:false,error:'owner only'});
+        const all=await Promise.allSettled(sb.shards.map(s=>sb.req(s,'pandy_records3',
+          {query:'kind=eq.admin_decision&select=*&order=created_at.desc&limit=200'})));
+        const rows=all.flatMap(x=>x.status==='fulfilled'&&Array.isArray(x.value)?x.value:[]);
+        const seen={},out=[];
+        for(const r of rows){const p=r.payload||{};const k=p.kind+':'+p.id;
+          if(p.id&&!seen[k]){seen[k]=1;out.push(p)}}
+        return sendJSON(res,200,{ok:true,decisions:out});
+      }
+      /* user reads own decision */
+      let rows=[];try{rows=await sb.listRecords(String(meUser.id||meUser.username),'admin_decision',50)}catch(e){}
+      const apps=(rows||[]).map(r=>r.payload).filter(p=>p&&p.kind==='monetize')
+        .map(p=>({id:p.id,tier:p.tier||'tier1',status:p.status,created_at:p.at}));
+      return sendJSON(res,200,{ok:true,apps});
+    } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e)}); }
+  }
+
   if (urlPath === '/api/pandy/rotate7/status' && req.method === 'GET') {
     try {
       const now=Date.now();
