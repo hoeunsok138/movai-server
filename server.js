@@ -11244,7 +11244,7 @@ async function apiRoute(req, res, urlPath) {
         const people=out.filter(x=>!(x.username.toLowerCase()===myUser.toLowerCase()&&!myOwner))
           .filter(x=>!myOwner||x.username.toLowerCase()!==myUser.toLowerCase()||x.is_owner);
         /* owner sees self as Admin row only once; others see owner Admin */
-        return sendJSON(res,200,{ok:true,people:people.filter(x=>x.username.toLowerCase()!==myUser.toLowerCase()),
+        return sendJSON(res,200,{ok:true,people:people.filter(x=>x.username.toLowerCase()!==myUser.toLowerCase()&&!(myOwner&&x.is_owner)),
           me:{username:myUser,name:myName,photo:myPhoto,is_owner:myOwner},via:'rotate7-chat'});
       }
       return sendJSON(res,404,{ok:false,error:'chat route not found'});
