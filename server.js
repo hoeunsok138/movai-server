@@ -11067,69 +11067,111 @@ async function apiRoute(req, res, urlPath) {
     } catch(e){ return sendJSON(res,503,{ok:false,error:String(e&&e.message||e),rotate7:true}); }
   }
 
-  /* Oun 2026-12-31 web323: visible Rotate7 panel status (Admin +
-     Website). Real probe only when panel opened: old DB1-DB4 health,
-     Supabase 1-3 configured/healthy/parked, last real rotation.
-     No keys, no fake status. */
-  /* web324: test ALL 7 for real - old4 health + each Supabase shard
-     directory read. Evidence per server, no keys. */
-  if (urlPath === '/api/pandy/rotate7/test' && req.method === 'GET') {
-    try {
-      const {Supabase3}=require('./pandy-supabase3');
-      const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
-      const OLD=[['db1','https://pandy-api.hoeunsok138.workers.dev'],['db2','https://pandy-videos.ounlyna055.workers.dev'],['db3','https://pandy-ai.skhoeun75.workers.dev'],['db4','https://pandy-db4.hoeunsok138.workers.dev']];
-      const old=await Promise.all(OLD.map(async b=>{const t0=Date.now();
-        try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),5000);
-          const r=await fetch(b[1]+'/health',{signal:ctl.signal});clearTimeout(tm);
-          const txt=await r.text().catch(()=>'');
-          const st=(r.status===429||/limit|quota|exhaust/i.test(txt))?'quota':(r.status>=500?'busy':'free');
-          return {id:b[0],status:st,http:r.status,ms:Date.now()-t0,works:st==='free'};
-        }catch(e){return {id:b[0],status:'offline',http:0,ms:Date.now()-t0,works:false}}}));
-      const supa=await Promise.all([1,2,3].map(async id=>{const t0=Date.now();
-        const sh=(sb.shards||[]).find(x=>x.id===id);
-        if(!sh)return {id:'supabase'+id,status:'not_configured',works:false};
-        try{const rows=await sb.req(sh,'pandy_directory',{query:'select=user_id&limit=1'});
-          return {id:'supabase'+id,status:'free',works:true,ms:Date.now()-t0,directory_rows_sample:Array.isArray(rows)?rows.length:0};
-        }catch(e){return {id:'supabase'+id,status:e.status===429?'quota':'busy',works:false,ms:Date.now()-t0,error:String(e.message||e).slice(0,120)}}}));
-      const all=old.concat(supa);
-      return sendJSON(res,200,{ok:true,total:7,free:all.filter(x=>x.works).length,
-        rotation_works:all.some(x=>x.works),servers:all,keys_in_website:false,at:Date.now()});
-    } catch(e){ return sendJSON(res,200,{ok:false,total:7,servers:[],error:String(e&&e.message||e)}); }
-  }
+  /* Oun 2026-12-31 web329: Rotate7 quota per server, OWNER ONLY.
+     Old DB1-4 Free (Cloudflare, per account/day, reset 00:00 UTC =
+     07:00 ICT): Workers 100,000 req/day, D1 rows read 5,000,000/day,
+     rows written 100,000/day, storage 5GB total / 500MB per DB.
+     NOTE DB1+DB4 share one Cloudflare account quota.
+     Supabase Free per project/month: DB 500MB, egress 5GB (+5GB
+     cached), file storage 1GB, 50,000 MAU, unlimited API requests.
+     Provider exact used is NOT exposed to this server (no analytics
+     token), so used = PANDY-head tracked estimate, labelled clearly;
+     status free/quota is real-probed. Supabase row counts are real.
+     Cached 5 min, light. Alerts at 80/90/100% or quota status. */
   if (urlPath === '/api/pandy/rotate7/status' && req.method === 'GET') {
     try {
+      const now=Date.now();
+      /* owner verify: token -> /me on DB3/DB4/DB1; verified hashes
+         cached 7d so Admin still works while old DBs quota-stuck */
+      const tok=String(req.headers.authorization||'').replace(/^Bearer\s+/i,'');
+      const tokHash=tok?crypto.createHash('sha256').update(tok).digest('hex'):'';
+      const vcache=globalThis.__pandyOwnerVerified||(globalThis.__pandyOwnerVerified={});
+      let owner=!!(tokHash&&vcache[tokHash]>now);
+      if(!owner&&tok){
+        for(const base of ['https://pandy-ai.skhoeun75.workers.dev','https://pandy-db4.hoeunsok138.workers.dev','https://pandy-api.hoeunsok138.workers.dev']){
+          try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),4000);
+            const r=await fetch(base+'/me',{headers:{Authorization:'Bearer '+tok},signal:ctl.signal});clearTimeout(tm);
+            const d=await r.json().catch(()=>null);const u=d&&(d.user||d);
+            if(r.ok&&u&&(u.is_owner||String(u.google_email||u.email||'').toLowerCase()==='hoeunsok138@gmail.com')){
+              owner=true;vcache[tokHash]=now+7*864e5;break}
+            if(r.ok&&u&&u.id)break; /* real non-owner */
+          }catch(e){}
+        }
+      }
+      if(!owner)return sendJSON(res,403,{ok:false,error:'owner only',owner_only:true});
+      const cache=globalThis.__pandyQuotaCache;
+      if(cache&&now-cache.at<5*60*1000&&!/[?&]fresh=1/.test(req.url||''))
+        return sendJSON(res,200,Object.assign({},cache.data,{cached:true,cache_age_s:Math.round((now-cache.at)/1000)}));
       const {Supabase3}=require('./pandy-supabase3');
       const sb=globalThis.__pandySb3||(globalThis.__pandySb3=new Supabase3());
-      const OLD=[['db1','Database 1 · Video','https://pandy-api.hoeunsok138.workers.dev'],
-        ['db2','Database 2 · Video','https://pandy-videos.ounlyna055.workers.dev'],
-        ['db3','Database 3 · Website','https://pandy-ai.skhoeun75.workers.dev'],
-        ['db4','Database 4 · Website','https://pandy-db4.hoeunsok138.workers.dev']];
-      const probe=async(b)=>{const t0=Date.now();
+      const track=globalThis.__pandyQuotaTrack||(globalThis.__pandyQuotaTrack={day:'',old:{}});
+      const dayKey=new Date(now).toISOString().slice(0,10);
+      if(track.day!==dayKey){track.day=dayKey;track.old={}}
+      const resetDay=(()=>{const d=new Date(now);d.setUTCHours(24,0,0,0);return d.getTime()})();
+      const resetMonth=(()=>{const d=new Date(now);return Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1)})();
+      const metric=(label,limit,used,unit,period,reset_at,source)=>({
+        label,limit,used:Math.round(used),remaining:Math.max(0,Math.round(limit-used)),
+        percent:limit?Math.min(100,Math.round(used/limit*1000)/10):0,
+        unit,period,reset_at,source});
+      const OLD=[['db1','Database 1 · Video','https://pandy-api.hoeunsok138.workers.dev','រួមគណនីជាមួយ Database 4'],
+        ['db2','Database 2 · Video','https://pandy-videos.ounlyna055.workers.dev',''],
+        ['db3','Database 3 · Website','https://pandy-ai.skhoeun75.workers.dev',''],
+        ['db4','Database 4 · Website','https://pandy-db4.hoeunsok138.workers.dev','រួមគណនីជាមួយ Database 1']];
+      const probe=async(b)=>{const t0=Date.now();let st='offline',http=0;
         try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),4000);
-          const r=await fetch(b[2]+'/health',{signal:ctl.signal});clearTimeout(tm);
+          const r=await fetch(b[2]+'/health',{signal:ctl.signal});clearTimeout(tm);http=r.status;
           const txt=await r.text().catch(()=>'');
-          let st='free';
-          if(r.status===429||/limit|quota|exhaust/i.test(txt))st='quota';
-          else if(r.status>=500)st='busy';
-          return {id:b[0],name:b[1],kind:'old',status:st,http:r.status,ms:Date.now()-t0};
-        }catch(e){return {id:b[0],name:b[1],kind:'old',status:'offline',http:0,ms:Date.now()-t0}}};
+          st=(r.status===429||/limit|quota|exhaust/i.test(txt))?'quota':(r.status>=500?'busy':'free');
+        }catch(e){}
+        const tr=track.old[b[0]]||(track.old[b[0]]={probes:0});
+        tr.probes++;
+        /* estimate: head probes + rotations served; direct phone calls
+           to old DBs are not visible here - labelled estimate */
+        const est=tr.probes;
+        const quota=[
+          metric('សំណើ Workers / ថ្ងៃ',100000,st==='quota'?100000:est,'សំណើ','day',resetDay,st==='quota'?'ជាប់កំណត់ពិត (probe)':'ប៉ាន់ស្មានពីក្បាលម៉ាស៊ីន'),
+          metric('D1 អានជួរ / ថ្ងៃ',5000000,0,'ជួរ','day',resetDay,'provider មិនបង្ហាញ used'),
+          metric('D1 សរសេរជួរ / ថ្ងៃ',100000,0,'ជួរ','day',resetDay,'provider មិនបង្ហាញ used'),
+          metric('D1 ទំហំផ្ទុក',5,0,'GB','total',0,'5GB សរុប · 500MB/DB')];
+        if(st==='quota')quota[0].percent=100,quota[0].remaining=0;
+        return {id:b[0],name:b[1],kind:'old',status:st,http,ms:Date.now()-t0,
+          note:b[3],quota,reset_at:resetDay,
+          alert:st==='quota'?'exhausted':null};};
       const old=await Promise.all(OLD.map(probe));
-      const now=Date.now();
-      const supa=[1,2,3].map(id=>{const sh=(sb.shards||[]).find(x=>x.id===id);
-        if(!sh)return {id:'supabase'+id,name:'Supabase '+id,kind:'supabase',status:'not_configured'};
+      const supa=await Promise.all([1,2,3].map(async id=>{
+        const sh=(sb.shards||[]).find(x=>x.id===id);
+        if(!sh)return {id:'supabase'+id,name:'Supabase '+id,kind:'supabase',status:'not_configured',quota:[]};
+        let rows=null;try{const c=await Promise.all(['pandy_directory','pandy_records3','pandy_jobs3'].map(t=>sb.count(sh,t).catch(()=>null)));
+          if(c.every(x=>x!=null))rows=c.reduce((a,b)=>a+b,0)}catch(e){}
+        const estDbMB=rows!=null?rows*0.004:0; /* ~4KB/row estimate */
+        const quota=[
+          metric('Database / project',500,estDbMB,'MB','total',0,rows!=null?('ប៉ាន់ស្មានពី '+rows+' ជួរពិត'):'រាប់ជួរមិនបាន'),
+          metric('Egress / ខែ',5*1024,(sh.bytesOut||0)/1048576,'MB','month',resetMonth,'តាមដានពីក្បាលម៉ាស៊ីន (ប៉ាន់ស្មាន)'),
+          metric('Cached egress / ខែ',5*1024,0,'MB','month',resetMonth,'provider មិនបង្ហាញ used'),
+          metric('File storage',1024,0,'MB','total',0,'មិនទាន់ប្រើ Storage'),
+          metric('អ្នកប្រើសកម្ម / ខែ',50000,0,'នាក់','month',resetMonth,'មិនប្រើ Supabase Auth'),
+          metric('API requests',0,sh.calls||0,'សំណើ','month',resetMonth,'គ្មានកំណត់ (Unlimited)')];
+        const maxPct=Math.max(...quota.filter(q=>q.limit).map(q=>q.percent));
         return {id:'supabase'+id,name:'Supabase '+id,kind:'supabase',
           status:sh.badUntil>now?'quota':(sh.inflight>0?'busy':'free'),
           inflight:sh.inflight,parked_until:sh.badUntil>now?sh.badUntil:0,
-          avg_ms:Math.round(sh.ewmaMs||0)};});
+          avg_ms:Math.round(sh.ewmaMs||0),rows,quota,reset_at:resetMonth,
+          alert:sh.badUntil>now?'exhausted':maxPct>=90?'warn90':maxPct>=80?'warn80':null};}));
       const all=old.concat(supa);
-      return sendJSON(res,200,{ok:true,total:7,head:'ក្បាលម៉ាស៊ីន 1 · Website PANDY',
-        servers:all,free:all.filter(x=>x.status==='free').length,
+      const alerts=all.filter(x=>x.alert).map(x=>({server:x.name,level:x.alert,
+        text:x.alert==='exhausted'?x.name+' ជាប់កំណត់ Free ហើយ វិលទៅមួយទំនេរ':
+          x.name+' ប្រើជិតអស់ ('+x.alert.replace('warn','')+'%+)'}));
+      const data={ok:true,total:7,owner_only:true,head:'ក្បាលម៉ាស៊ីន 1 · Website PANDY',
+        servers:all,free:all.filter(x=>x.status==='free').length,alerts,
         last_rotation:globalThis.__pandyRotate7Last||null,
         groups:['Account / Profile','Feed / Post','Chat / Call','Friend / Notification / Search / QR',
-          'Ai Chat / Image / Song / Video','Ai Text / Translate / CV / Dub','Builder / Games',
+          'Ai Image / Song / Video','Ai Text / Translate / CV / Dub','Builder / Games',
           'Music / Channel','Video / Karaoke','Live / Gift','Purchase / Verify / Discount',
           'Admin / Report / Security / Update'],
-        keys_in_website:false,at:now});
+        note:'used ខ្លះជាប៉ាន់ស្មានពីក្បាលម៉ាស៊ីន ព្រោះ provider មិនបង្ហាញ used ពិតមក server នេះ',
+        keys_in_website:false,at:now};
+      globalThis.__pandyQuotaCache={at:now,data};
+      return sendJSON(res,200,data);
     } catch(e){ return sendJSON(res,200,{ok:false,total:7,servers:[],error:String(e&&e.message||e)}); }
   }
   if (urlPath === '/api/pandy/supabase3/status' && req.method === 'GET') {

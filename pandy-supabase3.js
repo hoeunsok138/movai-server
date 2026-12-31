@@ -10,7 +10,7 @@ class Supabase3{
   this.shards=SHARDS.map(id=>({id,
    url:String(env['PANDY_SUPABASE'+id+'_URL']||({1:'https://hvgemnlpxmwvjnrnkhde.supabase.co',2:'https://ucjfophjxkenxuvsgcct.supabase.co',3:'https://rtzbjwemvfbpxfokzqoh.supabase.co'}[id]||'')).replace(/\/+$/,''),
    key:String(env['PANDY_SUPABASE'+id+'_SERVICE_KEY']||''),
-   inflight:0,badUntil:0,ewmaMs:300})).filter(s=>s.url&&s.key);
+   inflight:0,badUntil:0,ewmaMs:300,calls:0,bytesOut:0,bytesIn:0,month:new Date().toISOString().slice(0,7)})).filter(s=>s.url&&s.key);
  }
  enabled(){return this.shards.length>0}
  status(){return {configured:this.shards.map(s=>s.id),total:3,healthy:this.shards.filter(s=>s.badUntil<=Date.now()).map(s=>s.id)}}
@@ -22,6 +22,12 @@ class Supabase3{
      'Content-Type':'application/json',Prefer:opts.prefer||'return=representation'},
      body:opts.body?JSON.stringify(opts.body):undefined});
    const text=await r.text();let data;try{data=text?JSON.parse(text):null}catch{data=text}
+   /* web329 quota: real tracked calls/bytes this month (estimate of
+      egress, labelled as tracked - provider total not exposed) */
+   const mk=new Date().toISOString().slice(0,7);
+   if(shard.month!==mk){shard.month=mk;shard.calls=0;shard.bytesOut=0;shard.bytesIn=0}
+   shard.calls++;shard.bytesOut+=text.length;
+   shard.bytesIn+=opts.body?JSON.stringify(opts.body).length:0;
    if(!r.ok){const e=new Error((data&&data.message)||('Supabase '+r.status));e.status=r.status;throw e}
    shard.ewmaMs=shard.ewmaMs*.8+(Date.now()-t0)*.2;return data;
   }catch(e){
@@ -41,6 +47,15 @@ class Supabase3{
   for(let i=0;i<this.shards.length;i++){const s=this.freest(tried);if(!s)break;tried.add(s.id);
    try{return await fn(s)}catch(e){last=e}}throw last||new Error('Supabase not configured')}
  shard(id){return this.shards.find(s=>s.id===id)}
+ /* web329: real row count via PostgREST exact count (light, 1 row) */
+ async count(shard,table){
+  const r=await this.fetch(shard.url+'/rest/v1/'+table+'?select=*&limit=1',
+   {headers:{apikey:shard.key,Authorization:'Bearer '+shard.key,
+    Prefer:'count=exact',Range:'0-0'}});
+  const cr=r.headers.get('content-range')||'';
+  const m=cr.match(/\/(\d+)$/);await r.text().catch(()=>'');
+  return m?Number(m[1]):null;
+ }
  // Small index replicated to every configured shard; one failure does not lose it.
  async upsertDirectory(u){const row={user_id:String(u.user_id),username:String(u.username),
    display_name:String(u.display_name||''),avatar_url:u.avatar_url||null,
