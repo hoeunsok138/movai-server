@@ -13956,6 +13956,22 @@ async function apiRoute(req, res, urlPath) {
         const body = await readJSONBody(req, 64 * 1024);
         const ptok = String((body && body.pandyToken) || '').trim();
         if (!ptok) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនី PANDY សិន' });
+        const act0 = urlPath.slice('/api/pandy/live/'.length);
+        /* web336 fast heartbeat/react: was 4x /me + Supabase writes every
+           8s per host, heavy/slow and a jump-out cause. Token-hash match
+           on the room serves instantly; full auth only create/join/list. */
+        if ((act0 === 'heartbeat' || act0 === 'react') && Array.isArray(data.pandyLiveRooms)) {
+          const th = crypto.createHash('sha256').update(ptok).digest('hex');
+          const rr = data.pandyLiveRooms.find((x) => x && !x.endedAt && x.id === String((body && body.roomId) || ''));
+          if (rr && (rr.hostHash === th || (rr.listenerHashes && rr.listenerHashes[th]))) {
+            const isH = rr.hostHash === th;
+            if (isH) rr.hostSeen = Date.now();
+            else if (rr.listenerHashes[th]) rr.listeners[rr.listenerHashes[th]] = Date.now();
+            if (act0 === 'react') { if (body.kind === 'heart') rr.hearts = (Number(rr.hearts) || 0) + 1; if (body.kind === 'gift') rr.gifts = (Number(rr.gifts) || 0) + 1; }
+            const pub0 = (r) => ({ id: r.id, hostId: r.hostId, hostName: r.hostName || '', hostUser: r.hostUser || '', hostAvatar: r.hostAvatar || '', title: r.title || '', createdAt: r.createdAt, listeners: Object.keys(r.listeners || {}).filter((uid) => Date.now() - (Number(r.listeners[uid]) || 0) < 30000).length, hearts: Number(r.hearts) || 0, gifts: Number(r.gifts) || 0 });
+            return sendJSON(res, 200, { ok: true, room: pub0(rr) });
+          }
+        }
         let puser = null;
         /* web320 auto-switch built in: try all 4 servers, one fails/limited
            -> working one serves in same tap. Parallel so no long wait. */
@@ -13975,6 +13991,7 @@ async function apiRoute(req, res, urlPath) {
            Never stuck on account-limit while any Supabase is free.
            Live-only identity; no account/chat/call access is granted. */
         try {
+          if (act0 === 'list' || act0 === 'heartbeat' || act0 === 'react') throw new Error('skip-sb');
           const { Supabase3 } = require('./pandy-supabase3');
           const sb = new Supabase3();
           if (sb.enabled()) {
@@ -14015,16 +14032,23 @@ async function apiRoute(req, res, urlPath) {
         if (act === 'list') return sendJSON(res, 200, { ok: true, configured, rooms: data.pandyLiveRooms.map(pub) });
         if (!configured) return sendJSON(res, 200, { ok: false, configured: false, error: 'Server Live (SFU) មិនទាន់រៀបចំទេ' });
         if (act === 'create') {
-          const r = { id: 'pl_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex'), hostId: String(puser.id), hostName: String(puser.name || 'PANDY').slice(0, 80), hostUser: String(puser.username || '').slice(0, 60), hostAvatar: String(puser.avatar || '').slice(0, 500), title: mcClean(body.title, 80), listeners: {}, hearts: 0, gifts: 0, createdAt: Date.now(), hostSeen: Date.now(), endedAt: 0 };
+          /* web336 stuck-live cleanup: old rooms of same host end now */
+          data.pandyLiveRooms.forEach((x) => { if (x && x.hostId === String(puser.id) && !x.endedAt) x.endedAt = Date.now(); });
+          const r = { id: 'pl_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex'), hostId: String(puser.id), hostName: String(puser.name || 'PANDY').slice(0, 80), hostUser: String(puser.username || '').slice(0, 60), hostAvatar: String(puser.avatar || '').slice(0, 500), title: mcClean(body.title, 80), listeners: {}, listenerHashes: {}, hostHash: crypto.createHash('sha256').update(ptok).digest('hex'), hearts: 0, gifts: 0, createdAt: Date.now(), hostSeen: Date.now(), endedAt: 0 };
           data.pandyLiveRooms.push(r); await mcSave();
-          return sendJSON(res, 200, { ok: true, configured: true, host: true, room: pub(r), url: cfg.url, token: mcLiveKitToken(cfg, 'pandy-live-' + r.id, 'pandy-' + puser.id, r.hostName, true) });
+          /* unique identity per session: same identity kicked the first
+             connection out, reconnect loop = Live jumps out repeatedly */
+          return sendJSON(res, 200, { ok: true, configured: true, host: true, room: pub(r), url: cfg.url, token: mcLiveKitToken(cfg, 'pandy-live-' + r.id, 'pandy-' + puser.id + '-' + crypto.randomBytes(4).toString('hex'), r.hostName, true) });
         }
         const r = data.pandyLiveRooms.find((x) => x.id === String((body && body.roomId) || ''));
         if (!r) return sendJSON(res, 200, { ok: false, configured, error: 'Live នេះចប់ហើយ' });
         const isHost = r.hostId === String(puser.id);
         if (act === 'join') {
-          if (!isHost) { if (!r.listeners) r.listeners = {}; r.listeners[String(puser.id)] = Date.now(); }
-          return sendJSON(res, 200, { ok: true, configured: true, host: isHost, room: pub(r), url: cfg.url, token: mcLiveKitToken(cfg, 'pandy-live-' + r.id, 'pandy-' + puser.id, String(puser.name || 'PANDY'), isHost) });
+          const th2 = crypto.createHash('sha256').update(ptok).digest('hex');
+          if (isHost) r.hostHash = th2;
+          else { if (!r.listeners) r.listeners = {}; r.listeners[String(puser.id)] = Date.now(); if (!r.listenerHashes) r.listenerHashes = {}; r.listenerHashes[th2] = String(puser.id); }
+          if (isHost) r.hostSeen = Date.now();
+          return sendJSON(res, 200, { ok: true, configured: true, host: isHost, room: pub(r), url: cfg.url, token: mcLiveKitToken(cfg, 'pandy-live-' + r.id, 'pandy-' + puser.id + '-' + crypto.randomBytes(4).toString('hex'), String(puser.name || 'PANDY'), isHost) });
         }
         if (act === 'heartbeat') {
           if (isHost) r.hostSeen = Date.now(); else { if (!r.listeners) r.listeners = {}; r.listeners[String(puser.id)] = Date.now(); }
