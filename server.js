@@ -10321,6 +10321,58 @@ async function apiRoute(req, res, urlPath) {
     }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
     return;
   }
+  // POST /api/gen/song/cover-analyze — {email, audioUrl, filename, title}.
+  // Song Ai (Oun 2027-01-03): uploading a song for Cover must catch the
+  // original song's STYLE and LYRICS and bring them into the form.
+  // Lyrics = Whisper transcription of the uploaded audio itself.
+  // Style = classified from the caught lyrics/title (editable in the
+  // form; the cover itself also follows the original audio at
+  // audioWeight 0.95). No credit deducted.
+  if (req.method === 'POST' && urlPath === '/api/gen/song/cover-analyze') {
+    readJSONBody(req, 64 * 1024).then(async (body) => {
+      try {
+        const _pid = await pandyResolveAiIdentity(req);
+        if (_pid && _pid.error) return sendJSON(res, 200, { ok: false, error: _pid.error, needLogin: !!_pid.needLogin });
+        const email = _pid ? _pid.email : normEmail(body && body.email ? body.email : '');
+        if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនីជាមុនសិន' });
+        const audioUrl = typeof (body && body.audioUrl) === 'string' ? body.audioUrl.trim() : '';
+        if (!audioUrl || !/^https?:\/\//i.test(audioUrl)) return sendJSON(res, 200, { ok: false, error: 'Link បទចម្រៀងមិនត្រឹមត្រូវទេ' });
+        const filename = typeof body.filename === 'string' ? body.filename.slice(0, 200) : '';
+        const titleIn = typeof body.title === 'string' ? body.title.slice(0, 200) : '';
+        let lyrics = '', language = '';
+        try {
+          const tr = await mvLyricsTranscribeSong(audioUrl);
+          if (tr && tr.ok && Array.isArray(tr.lyrics)) {
+            lyrics = tr.lyrics.map((x) => (x && x.text) || '').filter(Boolean).join('\n').trim().slice(0, 6000);
+            language = tr.language || '';
+            if (lyrics.replace(/[^\p{L}]/gu, '').length < 10) lyrics = '';
+          }
+        } catch (e) {}
+        let style = '';
+        try {
+          const seed = ('Title: ' + (titleIn || filename) + '\nLyrics:\n' + lyrics.slice(0, 1500)).trim();
+          if (seed.length > 20) {
+            style = await withProviderKeyRotation('groq', async (k) => {
+              const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json' },
+                body: JSON.stringify({ model: 'openai/gpt-oss-120b', temperature: 0.2, max_tokens: 120, messages: [
+                  { role: 'system', content: 'You classify a song from its title and lyrics. Reply with ONLY a short music style prompt in English, comma separated: genre, mood, tempo feel, main instruments, vocal type. Example: Khmer sad ballad, slow, piano and strings, emotional male vocal. No explanation.' },
+                  { role: 'user', content: seed }] }),
+                signal: AbortSignal.timeout(25000)
+              });
+              const j = await r.json().catch(() => null);
+              const c = j && j.choices && j.choices[0] && j.choices[0].message && typeof j.choices[0].message.content === 'string' ? j.choices[0].message.content.trim() : '';
+              if (!c) throw rotErr('Groq style: empty reply', r.status);
+              return c.replace(/\s+/g, ' ').slice(0, 300);
+            });
+          }
+        } catch (e) { style = ''; }
+        return sendJSON(res, 200, { ok: true, lyrics, style, language });
+      } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ចាប់ Style/ទំនុកមិនបាន៖ ' + ((e && e.message) || 'unknown') }); }
+    }).catch(() => sendJSON(res, 400, errBody('bad_request', 'ទិន្នន័យមិនត្រឹមត្រូវទេ', 'Bad request')));
+    return;
+  }
   // POST /api/gen/song/cover-vocal-check — {email, audioUrl}.
   // v2.2.46 (owner 2026-11-20 13:58): a cover MUST sing — the owner
   // got a cover with music only, no voice. After a cover completes,
