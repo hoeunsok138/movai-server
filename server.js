@@ -1323,7 +1323,7 @@ const PANDY_OWNER_MOVAI_EMAIL = 'hoeunsok138@gmail.com';
 async function pandyResolveAiIdentity(req) {
   const tok = String((req.headers && req.headers['x-pandy-token']) || '').trim();
   if (!tok) return null;
-  let data = null;
+  let data = null; let dataBase = '';
   // Oun 2026-12-29 web225: DB3 replaces old DB for non-video work.
   // Primary D1 daily-limited made /me fail, so direct fast image path
   // rejected DB3 sessions and fell into the 10-minute queue (>30 min).
@@ -1332,7 +1332,7 @@ async function pandyResolveAiIdentity(req) {
     try {
       const r = await fetch(base + '/me', { headers: { Authorization: 'Bearer ' + tok }, signal: AbortSignal.timeout(8000) });
       const d = await r.json().catch(() => null);
-      if (r.ok && d && d.ok && d.user && d.user.id) { data = d; break; }
+      if (r.ok && d && d.ok && d.user && d.user.id) { data = d; dataBase = base; break; }
     } catch (e) {}
   }
   if (!data) {
@@ -1365,7 +1365,26 @@ async function pandyResolveAiIdentity(req) {
     if (changed) u.updatedAt = new Date().toISOString();
   }
   if (changed) { await saveUsers(users); scheduleBackup('users.json'); }
-  return { email, pandyUserId: String(pu.id), isOwner: !!pu.is_owner, googleEmail };
+  return { email, pandyUserId: String(pu.id), isOwner: !!pu.is_owner, googleEmail, base: dataBase, token: tok };
+}
+/* Song Ai/PANDY song credits live in the account server
+   (account_data.song_credits, where Admin Approve grants and /ai/plan
+   displays). Generate must deduct/refund THERE with the user's token,
+   not this proxy's separate MovAi user store — that split made a
+   624 balance fail Generate as "not enough". */
+async function pandySongCredits(id, action, amount, ref) {
+  if (!id || !id.base || (!id.token && !id.ofRef)) return null;
+  try {
+    const r = await fetch(id.base + '/ai/song-credits', { method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(id.token ? { Authorization: 'Bearer ' + id.token } : {}) },
+      body: JSON.stringify({ action, amount, ref, ...(id.ofRef ? { ofRef: id.ofRef } : {}) }), signal: AbortSignal.timeout(15000) });
+    const j = await r.json().catch(() => null);
+    if (r.status === 404) return null; /* old worker without endpoint */
+    if (!j) return { ok: false, error: 'Song Credit server ' + r.status };
+    return { ok: !!j.ok, error: j.error, needBuy: !!j.needBuy,
+      balance: Math.floor(numOr(j.song_credits != null ? j.song_credits : j.balance, 0)),
+      songCredits: Math.floor(numOr(j.song_credits != null ? j.song_credits : j.balance, 0)) };
+  } catch (e) { return { ok: false, error: 'Song Credit server: ' + ((e && e.message) || 'unreachable') }; }
 }
 async function deductForGeneration(email, mediaCost, songCost, reason) {
   const em = normEmail(email);
@@ -1503,8 +1522,8 @@ async function coverPendingRefund(jobId) {
 // paid — never a hardcoded 12 — to the recorded owner, exactly once
 // (kv 'suno-refund:<jobId>' is the shared once-only guard, also set
 // by coverPendingRefund above so cover and song paths never double).
-async function sunoJobCostSave(jobId, email, cost, maxMode) {
-  try { await saveKvDoc('suno-job-cost:' + jobId, { email: normEmail(email), cost: cost === MAX_MODE_SONG_COST ? MAX_MODE_SONG_COST : 12, maxMode: maxMode === true, at: Date.now() }, 'suno-job-cost.json'); } catch (e) {}
+async function sunoJobCostSave(jobId, email, cost, maxMode, pandyRef) {
+  try { await saveKvDoc('suno-job-cost:' + jobId, { email: normEmail(email), cost: [12, 20, 24].includes(cost) ? cost : 12, maxMode: maxMode === true, pandyRef: pandyRef || null, at: Date.now() }, 'suno-job-cost.json'); } catch (e) {}
 }
 async function sunoJobCostLoad(jobId) {
   try { const j = await loadKvDoc('suno-job-cost:' + jobId, null); return (j && typeof j === 'object') ? j : null; } catch (e) { return null; }
@@ -1514,8 +1533,12 @@ async function sunoJobRefundOnce(jobId, fallbackEmail, reason) {
   const rec = await sunoJobCostLoad(jobId);
   const email = (rec && normEmail(rec.email)) || normEmail(fallbackEmail || '');
   if (!email) return { refunded: false, noRecord: true };
-  const cost = (rec && rec.cost === MAX_MODE_SONG_COST) ? MAX_MODE_SONG_COST : 12;
-  const rf = await refundForGeneration(email, 0, cost, reason || 'song:suno failed');
+  const cost = (rec && [12, 20, 24].includes(rec.cost)) ? rec.cost : 12;
+  let rf = null;
+  if (rec && rec.pandyRef && rec.pandyRef.base && rec.pandyRef.ofRef) {
+    rf = await pandySongCredits(rec.pandyRef, 'refund', cost, 'song-refund:' + jobId);
+  }
+  if (!rf) rf = await refundForGeneration(email, 0, cost, reason || 'song:suno failed');
   try { await saveKvDoc('suno-refund:' + jobId, { email, jobId, cost, at: Date.now(), refunded: !!(rf && rf.ok) }, 'suno-refund.json'); } catch (e) {}
   try {
     const a = await coverPendingLoad();
@@ -9300,7 +9323,7 @@ async function apiRoute(req, res, urlPath) {
         let SONG_COST = 12;
         let SONG_POOL = 'song';
         if (provider === 'suno' && maxModeReq) {
-          SONG_COST = MAX_MODE_SONG_COST;
+          SONG_COST = _pandyId ? 24 : MAX_MODE_SONG_COST;
         } else if (provider === 'musicapi') {
           SONG_COST = 20;
         } else if (provider === 'magichour') {
@@ -9315,8 +9338,23 @@ async function apiRoute(req, res, urlPath) {
           SONG_COST = _pandyId ? 0 : Math.max(15, Math.min(300, _secs));
           SONG_POOL = 'media';
         }
+        const _songDeduct = async () => {
+          if (_pandyId && SONG_POOL === 'song' && SONG_COST > 0) {
+            const ref = 'song-deduct:' + crypto.randomUUID();
+            const r = await pandySongCredits(_pandyId, 'deduct', SONG_COST, ref);
+            if (r) return Object.assign({}, r, { ref });
+          }
+          return deductForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : ''));
+        };
+        const _songRefund = async (ded) => {
+          if (ded && ded.ref && _pandyId) {
+            const r = await pandySongCredits(_pandyId, 'refund', SONG_COST, ded.ref + ':refund');
+            if (r) return r;
+          }
+          return refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : '') + ' failed');
+        };
         const _songEm = normEmail(body.email);
-        if (_songEm) {
+        if (_songEm && !(_pandyId && SONG_POOL === 'song')) {
           const _songUsers = await loadUsers();
           const _songU = _songUsers[_songEm];
           const _bal = SONG_POOL === 'media' ? Math.floor(numOr(_songU.credits, 0)) : Math.floor(numOr(_songU.songCredits, 0));
@@ -9354,7 +9392,7 @@ async function apiRoute(req, res, urlPath) {
           // Deduct FIRST (before the provider call) so the user account,
           // the server, and the Admin all show the same reduced balance
           // the moment Generate is tapped. Refunded below if the provider fails.
-          const _ded = await deductForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider);
+          const _ded = await _songDeduct();
           if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: SONG_POOL, balance: _ded.balance, cost: SONG_COST });
           let out;
           try {
@@ -9366,7 +9404,7 @@ async function apiRoute(req, res, urlPath) {
               throw rotErr('MusicAPI: ' + genErrText(j, 'HTTP ' + r.status), r.status);
             }, reqKey);
           } catch (e) {
-            await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + ' failed');
+            await _songRefund(_ded);
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ MusicAPI Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'MusicAPI: request failed' });
           }
@@ -9424,7 +9462,7 @@ async function apiRoute(req, res, urlPath) {
             genBody.personaModel = 'voice_persona';
             genBody.model = sunoApiModel(MY_VOICE_MODEL);
           }
-          const _ded = await deductForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : ''));
+          const _ded = await _songDeduct();
           if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: SONG_POOL, balance: _ded.balance, cost: SONG_COST });
           let out;
           try {
@@ -9461,12 +9499,12 @@ async function apiRoute(req, res, urlPath) {
             }
             if (!out) throw (_lastErr || new Error('Suno: request failed'));
           } catch (e) {
-            await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + (maxModeReq ? ':max' : '') + ' failed');
+            await _songRefund(_ded);
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed' });
           }
           // Record what was actually charged (12 or 20) so a later
           // failure/timeout refunds the exact amount to this user.
-          await sunoJobCostSave(out.jobId, body.email, SONG_COST, maxModeReq);
+          await sunoJobCostSave(out.jobId, body.email, SONG_COST, maxModeReq, (_ded && _ded.ref && _pandyId) ? { base: _pandyId.base, ofRef: _ded.ref } : null);
           return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: genBody.model, modelUsed: out.modelUsed || genBody.model, modelFallback: !!(out.modelUsed && out.modelUsed !== genBody.model), cost: SONG_COST, maxMode: maxModeReq });
         }
         if (provider === 'magichour') {
@@ -9500,7 +9538,7 @@ async function apiRoute(req, res, urlPath) {
               prompt: mhPrompt,
             },
           };
-          const _ded = await deductForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider);
+          const _ded = await _songDeduct();
           if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: SONG_POOL, balance: _ded.balance, cost: SONG_COST });
           let out;
           try {
@@ -9512,7 +9550,7 @@ async function apiRoute(req, res, urlPath) {
               throw rotErr('Magic Hour: ' + genErrText(j, 'HTTP ' + r.status), r.status);
             });
           } catch (e) {
-            await refundForGeneration(body.email, SONG_POOL === 'media' ? SONG_COST : 0, SONG_POOL === 'media' ? 0 : SONG_COST, 'song:' + provider + ' failed');
+            await _songRefund(_ded);
             if (e && e.noKey) return sendJSON(res, 200, { ok: false, error: 'Admin មិនទាន់ដាក់ Magic Hour Key ទេ' });
             return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Magic Hour: request failed' });
           }
