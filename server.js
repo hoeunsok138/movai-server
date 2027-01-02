@@ -2051,7 +2051,14 @@ function verifyTokenCheck(token) {
 // MOVAI_ADMIN_EMAILS=hoeunsok138@gmail.com on Render — never hard-code a
 // second deployment's Gmails here, or the next single-file push clobbers
 // them (this happened 2026-11-22 with the lockout-toggle push).
-const ADMIN_EMAILS = (process.env.MOVAI_ADMIN_EMAILS || 'sokhoeun7788@gmail.com,yemsokhoeun98@gmail.com,sokhoeun356@gmail.com').split(',').map(function (s) { return String(s || '').trim().toLowerCase(); }).filter(Boolean);
+// Owner Gmails (Oun 2027-01-02): BOTH of Oun's Gmails enter Song Ai
+// Admin with one Google tap. They are always allowed even when the
+// Render env MOVAI_ADMIN_EMAILS lists only hoeunsok138 (that env-only
+// list is why skhoeun75 got "Google sign-in failed"). Secure owner
+// only: Google ID token is verified (aud/iss/exp/email_verified)
+// before this list is checked; nobody else is added here.
+const OWNER_ADMIN_EMAILS = ['hoeunsok138@gmail.com', 'skhoeun75@gmail.com'];
+const ADMIN_EMAILS = [...new Set([...OWNER_ADMIN_EMAILS, ...(process.env.MOVAI_ADMIN_EMAILS || '').split(',').map(function (s) { return String(s || '').trim().toLowerCase(); }).filter(Boolean)])];
 // ---- Admin-key Google session (Admin website Google sign-in) ----
 // After Google sign-in the Admin app proves its Gmail with a Google ID
 // token; the server verifies it and issues a session token tied to
