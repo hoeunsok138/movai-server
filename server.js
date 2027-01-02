@@ -1504,7 +1504,10 @@ async function coverPendingRefund(jobId) {
     // refunding either would mint free credits. Legacy entries (no paid
     // flag): paid = a fresh cover, or a check job consumed at Generate.
     if (!(it.paid === true || (!it.vocalRetryOf && (!it.checked || it.used)))) return false;
-    const rf = await refundForGeneration(it.email, 0, it.cost === MAX_MODE_SONG_COST ? MAX_MODE_SONG_COST : 12, 'song:cover failed');
+    const _rc = [12, 20, 24].includes(it.cost) ? it.cost : 12;
+    let rf = null;
+    if (it.pandyRef && it.pandyRef.base && it.pandyRef.ofRef) rf = await pandySongCredits(it.pandyRef, 'refund', _rc, 'song-refund:' + jobId);
+    if (!rf) rf = await refundForGeneration(it.email, 0, _rc, 'song:cover failed');
     if (!(rf && rf.ok)) return false;
     it.refunded = true;
     await coverPendingSave(a);
@@ -1556,14 +1559,14 @@ async function coverPendingById(jobId, email) {
 }
 // Mark a check job as consumed (paid for at Generate) so a second
 // Generate can never reuse it for free.
-async function coverPendingMarkUsed(jobId, cost, maxMode) {
+async function coverPendingMarkUsed(jobId, cost, maxMode, pandyRef) {
   try {
     const a = await coverPendingLoad();
     const it = a.find((x) => x && x.jobId === jobId);
     if (!it) return false;
     it.used = true;
     it.paid = true;
-    if (cost) it.cost = cost === MAX_MODE_SONG_COST ? MAX_MODE_SONG_COST : 12;
+    if (cost) it.cost = [12, 20, 24].includes(cost) ? cost : 12; if (pandyRef) it.pandyRef = pandyRef;
     it.maxMode = maxMode === true;
     await coverPendingSave(a);
     return true;
@@ -6501,6 +6504,17 @@ async function myVoiceClear(email) {
   scheduleBackup('users.json');
   return true;
 }
+// Song Ai (2027-01-02): voice endpoints resolve the Song Ai account
+// token (DB1) when present and override any claimed email, so the
+// cloned voice is stored on the same account that generates songs.
+// The identity resolver also creates the proxy user stub myVoiceSave
+// needs. No token = legacy email behaviour (MovAi site).
+async function voiceEmail(req, bodyEmail) {
+  const id = await pandyResolveAiIdentity(req);
+  if (id && id.error) return { error: id.error, needLogin: !!id.needLogin };
+  if (id) return { email: id.email, pandyId: id };
+  return { email: normEmail(bodyEmail || '') };
+}
 // Call a sunoapi.org voice endpoint with key rotation. GET when body is
 // null. Returns the parsed JSON on code 200, else throws rotErr.
 async function sunoVoiceCall(path, method, body) {
@@ -9981,7 +9995,7 @@ async function apiRoute(req, res, urlPath) {
   // /uploads/ store + GitHub backup. Returns {ok, url}.
   if (req.method === 'POST' && urlPath === '/api/voice/upload') {
     readJSONBody(req, 30 * 1024 * 1024).then(async (body) => {
-      const email = normEmail(body && body.email);
+      const _ve = await voiceEmail(req, body && body.email); const email = _ve.email || '';
       if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
       const ext = uploadSafeExt('audio', body.filename);
       if (!ext) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើសឯកសារសំឡេង (MP3/WAV/M4A/OGG) · Please choose an audio file (MP3/WAV/M4A/OGG)' });
@@ -10015,7 +10029,7 @@ async function apiRoute(req, res, urlPath) {
   // FREE (no credit deducted).
   if (req.method === 'POST' && urlPath === '/api/voice/validate') {
     readJSONBody(req, 64 * 1024).then(async (body) => {
-      const email = normEmail(body && body.email);
+      const _ve = await voiceEmail(req, body && body.email); const email = _ve.email || '';
       if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
       const voiceUrl = typeof body.voiceUrl === 'string' ? body.voiceUrl.trim().slice(0, 2000) : '';
       if (!/^https:\/\//i.test(voiceUrl)) return sendJSON(res, 200, { ok: false, error: 'សូម Upload សំឡេងជាមុនសិន' });
@@ -10040,7 +10054,7 @@ async function apiRoute(req, res, urlPath) {
   if (req.method === 'GET' && urlPath === '/api/voice/validate-info') {
     (async () => {
       const qp = new URL(req.url, 'http://localhost').searchParams;
-      const email = normEmail(qp.get('email') || '');
+      const _ve = await voiceEmail(req, qp.get('email') || ''); const email = _ve.email || '';
       const taskId = String(qp.get('taskId') || '').trim().slice(0, 200);
       if (!email || !taskId) return sendJSON(res, 200, { ok: false, error: 'taskId មិនត្រឹមត្រូវទេ' });
       try {
@@ -10059,7 +10073,7 @@ async function apiRoute(req, res, urlPath) {
   // FREE (no credit deducted).
   if (req.method === 'POST' && urlPath === '/api/voice/generate') {
     readJSONBody(req, 64 * 1024).then(async (body) => {
-      const email = normEmail(body && body.email);
+      const _ve = await voiceEmail(req, body && body.email); const email = _ve.email || '';
       if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
       const taskId = typeof body.taskId === 'string' ? body.taskId.trim().slice(0, 200) : '';
       const verifyUrl = typeof body.verifyUrl === 'string' ? body.verifyUrl.trim().slice(0, 2000) : '';
@@ -10083,7 +10097,7 @@ async function apiRoute(req, res, urlPath) {
   if (req.method === 'GET' && urlPath === '/api/voice/record-info') {
     (async () => {
       const qp = new URL(req.url, 'http://localhost').searchParams;
-      const email = normEmail(qp.get('email') || '');
+      const _ve = await voiceEmail(req, qp.get('email') || ''); const email = _ve.email || '';
       const taskId = String(qp.get('taskId') || '').trim().slice(0, 200);
       if (!email || !taskId) return sendJSON(res, 200, { ok: false, error: 'taskId មិនត្រឹមត្រូវទេ' });
       try {
@@ -10107,7 +10121,7 @@ async function apiRoute(req, res, urlPath) {
   // (Suno check-voice) before a My Voice generation. Returns {ok, hasVoice, available}.
   if (req.method === 'POST' && urlPath === '/api/voice/check') {
     readJSONBody(req, 64 * 1024).then(async (body) => {
-      const email = normEmail(body && body.email);
+      const _ve = await voiceEmail(req, body && body.email); const email = _ve.email || '';
       if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
       const users = await loadUsers();
       const v = myVoiceGet(users[email]);
@@ -10128,7 +10142,7 @@ async function apiRoute(req, res, urlPath) {
   if (req.method === 'GET' && urlPath === '/api/voice/status') {
     (async () => {
       const qp = new URL(req.url, 'http://localhost').searchParams;
-      const email = normEmail(qp.get('email') || '');
+      const _ve = await voiceEmail(req, qp.get('email') || ''); const email = _ve.email || '';
       if (!email) return sendJSON(res, 200, { ok: false, error: 'email មិនត្រឹមត្រូវទេ' });
       const users = await loadUsers();
       const v = myVoiceGet(users[email]);
@@ -10140,7 +10154,7 @@ async function apiRoute(req, res, urlPath) {
   // POST /api/voice/delete — {email}. Removes the user's saved voice.
   if (req.method === 'POST' && urlPath === '/api/voice/delete') {
     readJSONBody(req, 64 * 1024).then(async (body) => {
-      const email = normEmail(body && body.email);
+      const _ve = await voiceEmail(req, body && body.email); const email = _ve.email || '';
       if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនេយ្យជាមុនសិន · Please sign in first', needLogin: true });
       await myVoiceClear(email);
       return sendJSON(res, 200, { ok: true });
@@ -10202,7 +10216,9 @@ async function apiRoute(req, res, urlPath) {
     try { coverPendingSweep().catch(function() {}); } catch (e) {}
     readJSONBody(req, 64 * 1024).then(async (body) => {
       try {
-        const email = normEmail(body.email || '');
+        const _pid = await pandyResolveAiIdentity(req);
+        if (_pid && _pid.error) return sendJSON(res, 200, { ok: false, error: _pid.error, needLogin: !!_pid.needLogin });
+        const email = _pid ? _pid.email : normEmail(body.email || '');
         if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនីជាមុនសិន' });
         const uploadUrl = typeof body.uploadUrl === 'string' ? body.uploadUrl.trim() : '';
         if (!uploadUrl) return sendJSON(res, 200, { ok: false, error: 'សូមជ្រើសរើសបទចម្រៀងជាមុនសិន · Please choose a song first' });
@@ -10353,7 +10369,9 @@ async function apiRoute(req, res, urlPath) {
     try { coverPendingSweep().catch(function() {}); } catch (e) {}
     readJSONBody(req, 64 * 1024).then(async (body) => {
       try {
-        const email = normEmail(body.email || '');
+        const _pid = await pandyResolveAiIdentity(req);
+        if (_pid && _pid.error) return sendJSON(res, 200, { ok: false, error: _pid.error, needLogin: !!_pid.needLogin });
+        const email = _pid ? _pid.email : normEmail(body.email || '');
         if (!email) return sendJSON(res, 200, { ok: false, error: 'សូមចូលគណនីជាមុនសិន' });
         const uploadUrl = typeof body.uploadUrl === 'string' ? body.uploadUrl.trim() : '';
         const taskId = typeof body.taskId === 'string' ? body.taskId.trim() : '';
@@ -10475,13 +10493,16 @@ async function apiRoute(req, res, urlPath) {
             if (_same) _reuseJob = _cand;
           }
         }
-        const COVER_COST = coverMaxMode ? MAX_MODE_SONG_COST : 12; // cover 12, Max Mode cover 20
+        const COVER_COST = coverMaxMode ? (_pid ? 24 : MAX_MODE_SONG_COST) : 12; // Song Ai cover 12, Max 24 (DB1)
         // v2.2.46: a vocal retry skips the deduction entirely (same attempt).
-        const _ded = _vocalRetryOk ? { ok: true } : await deductForGeneration(email, 0, COVER_COST, 'song:cover');
+        let _ded;
+        if (_vocalRetryOk) _ded = { ok: true };
+        else if (_pid) { const _ref = 'song-deduct:' + crypto.randomUUID(); const _r = await pandySongCredits(_pid, 'deduct', COVER_COST, _ref); _ded = _r ? Object.assign({}, _r, { ref: _ref }) : await deductForGeneration(email, 0, COVER_COST, 'song:cover'); }
+        else _ded = await deductForGeneration(email, 0, COVER_COST, 'song:cover');
         if (!_ded.ok) return sendJSON(res, 200, { ok: false, error: _ded.error || 'Credit មិនគ្រប់ទេ', needBuy: true, kind: 'song', balance: _ded.balance, cost: COVER_COST });
         if (_reuseJob) {
-          await coverPendingMarkUsed(_reuseJob.jobId, COVER_COST, coverMaxMode);
-          await sunoJobCostSave(_reuseJob.jobId, email, COVER_COST, coverMaxMode);
+          await coverPendingMarkUsed(_reuseJob.jobId, COVER_COST, coverMaxMode, (_ded && _ded.ref && _pid) ? { base: _pid.base, ofRef: _ded.ref } : null);
+          await sunoJobCostSave(_reuseJob.jobId, email, COVER_COST, coverMaxMode, (_ded && _ded.ref && _pid) ? { base: _pid.base, ofRef: _ded.ref } : null);
           return sendJSON(res, 200, { ok: true, jobId: _reuseJob.jobId, reused: true, credits: _ded.credits, songCredits: _ded.songCredits, cost: COVER_COST, maxMode: coverMaxMode });
         }
         // v2.2.48: the no-lyrics transcribe moved ABOVE the reuse match
@@ -10557,7 +10578,7 @@ async function apiRoute(req, res, urlPath) {
           let refunded = false;
           // v2.2.46: a vocal retry deducted nothing, so there is nothing
           // to refund — only refund a normal (paid) cover attempt.
-          if (!_vocalRetryOk) { try { const _rf = await refundForGeneration(email, 0, COVER_COST, 'song:cover failed'); refunded = !!(_rf && _rf.ok); } catch (re) {} }
+          if (!_vocalRetryOk) { try { let _rf = null; if (_ded && _ded.ref && _pid) _rf = await pandySongCredits(_pid, 'refund', COVER_COST, _ded.ref + ':refund'); if (!_rf) _rf = await refundForGeneration(email, 0, COVER_COST, 'song:cover failed'); refunded = !!(_rf && _rf.ok); } catch (re) {} }
           if (e && e.coverRejected) {
             return sendJSON(res, 200, { ok: false, code: 'cover_rejected_413', refunded, error: 'បទនេះ Cover មិនបានទេ — វាជាបទដែល Suno បង្កើតរួចហើយ។ សូម Cover បទដែលអ្នកថត/មានខ្លួនឯងវិញ។ មិនបានកាត់ Credit ទេ · This audio can\'t be covered — it was made by Suno. Try covering your own recording instead. No credits used.' });
           }
@@ -10566,8 +10587,8 @@ async function apiRoute(req, res, urlPath) {
           }
           return sendJSON(res, 200, { ok: false, error: (e && e.message) || 'Suno: request failed', refunded });
         }
-        await coverPendingAdd({ jobId: out.jobId, email, uploadUrl: hasUpload ? uploadUrl : ('task:' + taskId + ':' + audioId), at: Date.now(), refunded: false, paid: !_vocalRetryOk, vocalRetryOf: _vocalRetryOk ? _origJobId : '', cost: COVER_COST, maxMode: coverMaxMode });
-        if (!_vocalRetryOk) await sunoJobCostSave(out.jobId, email, COVER_COST, coverMaxMode);
+        await coverPendingAdd({ jobId: out.jobId, email, uploadUrl: hasUpload ? uploadUrl : ('task:' + taskId + ':' + audioId), at: Date.now(), refunded: false, paid: !_vocalRetryOk, vocalRetryOf: _vocalRetryOk ? _origJobId : '', cost: COVER_COST, maxMode: coverMaxMode, pandyRef: (_ded && _ded.ref && _pid) ? { base: _pid.base, ofRef: _ded.ref } : null });
+        if (!_vocalRetryOk) await sunoJobCostSave(out.jobId, email, COVER_COST, coverMaxMode, (_ded && _ded.ref && _pid) ? { base: _pid.base, ofRef: _ded.ref } : null);
         if (_vocalRetryOk) return sendJSON(res, 200, { ok: true, jobId: out.jobId, vocalRetry: true });
         return sendJSON(res, 200, { ok: true, jobId: out.jobId, credits: _ded.credits, songCredits: _ded.songCredits, model: model, modelUsed: out.modelUsed || model, modelFallback: !!(out.modelUsed && out.modelUsed !== model), cost: COVER_COST, maxMode: coverMaxMode });
       } catch (e) { return sendJSON(res, 200, { ok: false, error: 'ហៅ API មិនបានទេ៖ ' + (e && e.message ? e.message : 'unknown') }); }
